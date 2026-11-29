@@ -1651,9 +1651,12 @@ if (catalog && archive?.bale) {
           await archive.bale.connect().catch(() => undefined);
           if (!archive.bale.ready) break;
         }
-        const fresh = catalog.needsBaleBackup(ch, 2, maxBytes());
+        const now = Date.now();
+        const resting = (x) => (baleRest.get(x.videoId) || 0) > now;
+        const fresh = catalog.needsBaleBackup(ch, 4, maxBytes()).filter((x) => !resting(x)).slice(0, 2);
         const seen = new Set(fresh.map((x) => x.videoId));
-        const backlog = catalog.baleBacklog(ch, 8, maxBytes(), cursor).filter((x) => !seen.has(x.videoId));
+        const backlog = catalog.baleBacklog(ch, 8, maxBytes(), cursor).filter((x) => !seen.has(x.videoId) && !resting(x));
+        if (baleRest.size > 5000) for (const [k, t] of baleRest) if (t <= now) baleRest.delete(k);
         if (backlog.length) cursor = backlog[backlog.length - 1].cursor;
         else cursor = null; // walked to the end: next pass rechecks what failed
         const batch = [...fresh, ...backlog];
@@ -1666,6 +1669,7 @@ if (catalog && archive?.bale) {
           next = i + 1 < batch.length ? archive.localFile(batch[i + 1].videoId).catch(() => null) : null;
           if (!path) {
             failed++;
+            baleRest.set(item.videoId, Date.now() + 3600_000); // a song that failed rests an hour
             console.error(`[bale] ${item.videoId}: no local file`);
             continue;
           }
@@ -1674,6 +1678,7 @@ if (catalog && archive?.bale) {
             if (await archive.mirrorToBale(item.videoId, path, info, item.size)) baleMirrored++;
           } catch (e) {
             failed++;
+            baleRest.set(item.videoId, Date.now() + 3600_000);
             console.error(`[bale] ${item.videoId}:`, e.message);
           }
         }
@@ -1689,6 +1694,7 @@ if (catalog && archive?.bale) {
     }
   };
   let baleMirrored = 0;
+  const baleRest = new Map(); // video id -> no retry before (ms)
   setTimeout(() => void baleLoop(), 90_000).unref();
   setInterval(() => void baleLoop(), 60_000).unref();
 }

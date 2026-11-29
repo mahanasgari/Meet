@@ -6,6 +6,7 @@ scp -q mp-iran.conf bl-store:/etc/nginx/conf.d/mp-iran.conf
 scp -q mp-iran-ranges.conf bl-store:/etc/nginx/mp-iran-ranges.conf
 scp -q mp-backup-headers.conf bl-store:/etc/nginx/mp-backup-headers.conf
 scp -q mp-home-headers.conf bl-store:/etc/nginx/mp-home-headers.conf
+scp -q mp-us-headers.conf bl-store:/etc/nginx/mp-us-headers.conf
 ssh bl-store 'set -e
   mkdir -p /var/cache/mp/songs /var/cache/mp/art /var/cache/mp/static /var/www/acme
   rm -rf /var/cache/mp/auth

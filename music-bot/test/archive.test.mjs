@@ -614,18 +614,17 @@ test("jobTick: with nothing urgent waiting, background songs use the reserved pa
 test("jobTick: a song refused in this server's country doesn't use up the hour's budget", async () => {
   const home = fakeHome({ nextJobs: async () => [ID] });
   const archive = makeArchive({ home, jobsPerHour: 50 });
-  archive.download = async () => {
-    archive.lastRefused = true;
+  archive.download = async (id) => {
+    archive.refusedIds.add(id);
     return false;
   };
   await archive.jobTick();
+  await archive.jobsIdle();
   assert.equal(archive.jobTimes.length, 0, "refusal not counted");
   assert.equal(archive.refusedTimes.length, 1);
-  archive.download = async () => {
-    archive.lastRefused = false;
-    return true;
-  };
+  archive.download = async () => true;
   await archive.jobTick();
+  await archive.jobsIdle();
   assert.equal(archive.jobTimes.length, 1, "a real download counts");
 });
 
@@ -675,4 +674,22 @@ test("the stored index syncs from home in pages and comes back after a restart",
   assert.equal(b.stored.size, 5003);
   assert.equal(b.storedAt, 1000 + 5002);
   assert.deepEqual(b.stored.get(all[7].id), { msgId: 8, size: 10 });
+});
+
+
+test("jobTick: with parallel 2, two songs download side by side", async () => {
+  let n = 0;
+  const home = fakeHome({ nextJobs: async () => [`aaaaaaaaaa${++n}`] });
+  const archive = makeArchive({ home, jobsPerHour: 1000, parallel: 2 });
+  let running = 0, peak = 0;
+  archive.download = async () => {
+    running++;
+    peak = Math.max(peak, running);
+    await new Promise((r) => setTimeout(r, 30));
+    running--;
+    return true;
+  };
+  await archive.jobTick();
+  await archive.jobsIdle();
+  assert.equal(peak, 2);
 });

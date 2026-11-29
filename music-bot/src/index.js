@@ -770,6 +770,7 @@ const archive = ARCHIVE_ON
       ffmpegBin: FFMPEG_BIN,
       ytdlpArgs: () => [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
       jobsPerHour: Number(process.env.ARCHIVE_JOBS_PER_HOUR) || 50,
+      parallel: Number(process.env.ARCHIVE_PARALLEL) || 1,
     })
   : null;
 archive?.start();

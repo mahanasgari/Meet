@@ -342,10 +342,15 @@ export class Archive {
    * @param {string} o.ytdlpBin
    * @param {() => string[]} o.ytdlpArgs  network/cookie args shared with playback
    * @param {number} [o.jobsPerHour] background downloads per hour on this server
+   * @param {number} [o.parallel]    background downloads at once (default 1)
    */
   constructor(o) {
     Object.assign(this, o);
     this.jobsPerHour ??= 50;
+    this.parallel = Math.max(1, Math.min(Number(this.parallel) || 1, 4));
+    this.jobActive = 0;
+    this.refusedIds = new Set();
+    this.jobRuns = new Set();
     this.stallMs ??= STALL_MS;
     this.exitGraceMs ??= EXIT_GRACE_MS;
     this.queueDir = join(o.dir, "uploads");
@@ -729,6 +734,7 @@ export class Archive {
       // Refused on this server only: skip this server for the song, no cooldown.
       const refusedHere = !blocked && !unavailable && SERVER_REFUSED_RE.test(stderr);
       this.lastRefused = refusedHere;
+      if (refusedHere) this.refusedIds.add(id); // per song: downloads may run side by side
       if (blocked) {
         this.coolUntil = Date.now() + COOL_MS;
         this.counters.blocked++;
@@ -877,6 +883,7 @@ export class Archive {
         await this.upload(job);
         rmSync(p, { force: true });
         this.counters.uploads++;
+        this.log.log(`[archive] stored ${job.id}`); // yt-guard counts these
       } catch (e) {
         this.counters.uploadErrors++;
         job.tries++;
@@ -963,10 +970,19 @@ export class Archive {
 
   /** Background archiving: jobs the home server hands out (retries, prefetch). */
   async jobTick() {
-    if (this.jobRunning || this.cooling() || !this.tg.ready) return;
+    if (this.cooling() || !this.tg.ready) return;
+    // Up to [parallel] downloads at once: one at a time left the server idle
+    // while YouTube took 10-20 s to refuse a song.
+    while (this.jobActive < this.parallel) {
+      if (!(await this.#startJob())) break;
+    }
+  }
+
+  /** Claims one background song and starts downloading it. False: none now. */
+  async #startJob() {
     const hourAgo = Date.now() - 3600_000;
     this.jobTimes = this.jobTimes.filter((t) => t > hourAgo);
-    if (this.jobTimes.length >= this.jobsPerHour) return;
+    if (this.jobTimes.length >= this.jobsPerHour) return false;
     // Background downloads are spread over the hour and leave a quarter of
     // the budget for songs about to play; those may start right away.
     const sinceLast = Date.now() - (this.jobTimes.at(-1) || 0);
@@ -980,29 +996,41 @@ export class Archive {
       // download outside this budget anyway).
       if (!ids.length && reserved && !tooSoon) ids = await this.home.nextJobs(this.serverId, 1);
     } catch {
-      return;
+      return false;
     }
     const id = ids[0];
-    if (!id || this.inflight.has(id) || this.cache.has(id)) return;
-    this.jobRunning = true;
+    if (!id || this.inflight.has(id) || this.cache.has(id)) return false;
+    this.jobActive++;
     this.jobTimes.push(Date.now());
-    this.lastRefused = false;
-    try {
-      await this.download(id, `https://www.youtube.com/watch?v=${id}`);
-      // Refused in this server's country (Germany and Persian music): no
-      // download happened, so it doesn't use up the hour's budget. Capped,
-      // so a server refused everything doesn't keep asking YouTube.
-      if (this.lastRefused) {
-        this.refusedTimes = (this.refusedTimes || []).filter((t) => t > hourAgo);
-        if (this.refusedTimes.length < MAX_REFUSED_PER_HOUR) {
-          this.refusedTimes.push(Date.now());
-          this.jobTimes.pop();
-        }
+    const run = this.#runJob(id, hourAgo).finally(() => {
+      this.jobActive--;
+      this.jobRuns.delete(run);
+    });
+    this.jobRuns.add(run);
+    return true;
+  }
+
+  /** Resolves when the background downloads running now are done (tests). */
+  async jobsIdle() {
+    await Promise.allSettled([...this.jobRuns]);
+  }
+
+  async #runJob(id, hourAgo) {
+    this.refusedIds.delete(id);
+    await this.download(id, `https://www.youtube.com/watch?v=${id}`);
+    // Refused in this server's country (Germany and Persian music): no
+    // download happened, so it doesn't use up the hour's budget. Capped,
+    // so a server refused everything doesn't keep asking YouTube.
+    const refused = this.refusedIds.delete(id);
+    if (refused) {
+      this.refusedTimes = (this.refusedTimes || []).filter((t) => t > hourAgo);
+      if (this.refusedTimes.length < MAX_REFUSED_PER_HOUR) {
+        this.refusedTimes.push(Date.now());
+        this.jobTimes.pop();
       }
-    } finally {
-      this.jobRunning = false;
     }
   }
+
 
   /** Healthy peers, best first (from the home server's monitor). */
   async peerList() {

@@ -4,7 +4,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { Catalog } from "./catalog.js";
 
-const { file, days, channels } = workerData;
+const { file, days, channels, bale } = workerData;
 const c = new Catalog(file, { readOnly: true });
 try {
   parentPort.postMessage({
@@ -14,6 +14,7 @@ try {
       graph: c.graphStats(),
       videos: c.videoStats(),
       backups: c.backupStats(channels),
+      ...(bale ? { bale: c.baleStats(bale.channel, bale.maxBytes) } : {}),
     },
   });
 } catch (e) {

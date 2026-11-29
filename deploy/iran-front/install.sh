@@ -7,6 +7,7 @@ scp -q mp-iran-ranges.conf bl-store:/etc/nginx/mp-iran-ranges.conf
 scp -q mp-backup-headers.conf bl-store:/etc/nginx/mp-backup-headers.conf
 scp -q mp-home-headers.conf bl-store:/etc/nginx/mp-home-headers.conf
 scp -q mp-us-headers.conf bl-store:/etc/nginx/mp-us-headers.conf
+scp -q mp-edge-stats.py bl-store:/usr/local/bin/mp-edge-stats
 ssh bl-store 'set -e
   mkdir -p /var/cache/mp/songs /var/cache/mp/art /var/cache/mp/static /var/www/acme
   rm -rf /var/cache/mp/auth
@@ -15,6 +16,9 @@ ssh bl-store 'set -e
   mkdir -p /etc/letsencrypt/renewal-hooks/deploy
   printf "#!/bin/sh\nsystemctl reload nginx\n" > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
   chmod 755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
+  chmod 755 /usr/local/bin/mp-edge-stats
+  echo "* * * * * root /usr/local/bin/mp-edge-stats storage" > /etc/cron.d/mp-edge-stats
+  /usr/local/bin/mp-edge-stats storage
   nginx -t
   # A reload is refused at runtime when a cache path changed (nginx -t passes): restart then.
   : > /tmp/mp-reload.mark; systemctl reload nginx; sleep 2
@@ -23,10 +27,13 @@ ssh bl-store 'set -e
 # The 4 GB Iran server: the door (https://miniplayer.ir, 80/443) + the API
 # layer the storage server uses (9443). The VPN relay (docker ir-relay) keeps
 # its other ports; 80/443 were taken off it on 2026-11-29.
-for i in 1 2 3 4; do scp -q mp-iran-api.conf mp-iran-door.conf mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf bl-iran:/tmp/ && break; sleep 4; done
+for i in 1 2 3 4; do scp -q mp-edge-stats.py mp-iran-api.conf mp-iran-door.conf mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf bl-iran:/tmp/ && break; sleep 4; done
 for i in 1 2 3 4; do ssh bl-iran 'set -e
   cd /tmp
   mv mp-iran-api.conf mp-iran-door.conf /etc/nginx/conf.d/
+  mv mp-edge-stats.py /usr/local/bin/mp-edge-stats; chmod 755 /usr/local/bin/mp-edge-stats
+  echo "* * * * * root /usr/local/bin/mp-edge-stats door" > /etc/cron.d/mp-edge-stats
+  /usr/local/bin/mp-edge-stats door
   mv mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf /etc/nginx/
   rm -f /etc/nginx/sites-enabled/default
   mkdir -p /var/www/acme

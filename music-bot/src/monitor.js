@@ -11,6 +11,9 @@ const KEEP_DAYS = 30;
 const DOWN_AFTER = 2; // failed checks in a row before "down"
 const dayKey = (t) => new Date(t).toISOString().slice(0, 10);
 
+/** An Iran edge server (label "Iran", "Iran (storage)"): nginx, no music bot. */
+export const isEdge = (t) => /^iran\b/i.test(String(t?.label || ""));
+
 /** "Germany" → "germany", "United States" → "united-states". */
 export const slug = (s) =>
   String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "server";
@@ -237,6 +240,21 @@ export class Monitor {
     if (t.role === "home") {
       cur.raw = this.localStats();
       fresh = true;
+    } else if (t.role === "worker" && cur.ok && isEdge(t)) {
+      // An Iran edge (nginx in front of Germany): its own small status file;
+      // its /admin/stats would only be Germany's, counted twice.
+      try {
+        const r = await fetch(`${t.url}/edge-stats`, { signal: AbortSignal.timeout(15_000) });
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.edge) {
+            cur.raw = j;
+            fresh = true;
+          }
+        }
+      } catch {
+        // keep the last stats
+      }
     } else if (t.role === "worker" && cur.ok) {
       try {
         const r = await fetch(`${t.url}/admin/stats`, {

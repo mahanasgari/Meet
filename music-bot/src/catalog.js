@@ -861,6 +861,22 @@ export class Catalog {
     };
   }
 
+  /**
+   * Bale mirror of the archive: songs copied to [channel] (count, bytes,
+   * last 24 h, last copy) against the stored songs that fit Bale's download
+   * cap [maxBytes] (bigger ones are never copied). Walks songs: worker only.
+   */
+  baleStats(channel, maxBytes, now = Date.now()) {
+    const ch = String(channel);
+    const n = (sql, ...a) => this.#sql(sql).get(...a);
+    const copied = n("SELECT COUNT(*) n, COALESCE(SUM(size),0) bytes, MAX(at) last FROM backups WHERE kind='song' AND channel=?", ch);
+    const day = n("SELECT COUNT(*) n FROM backups WHERE kind='song' AND channel=? AND at>=?", ch, now - 864e5).n;
+    const fit = n(`SELECT COUNT(*) n FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL
+      AND tg_size > 0 AND tg_size <= ?`, maxBytes).n;
+    const big = n("SELECT COUNT(*) n FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL AND tg_size > ?", maxBytes).n;
+    return { channel: ch, copied: copied.n, bytes: copied.bytes, lastAt: copied.last ?? null, last24h: day, eligible: fit, tooBig: big, maxBytes };
+  }
+
   /** The matched music video for an audio track: {srcId|null, title, checkedAt} or null (never checked). */
   videoMapGet(videoId) {
     const r = this.#sql("SELECT src_id, title, checked_at, rejected_json FROM video_map WHERE video_id=?").get(videoId);

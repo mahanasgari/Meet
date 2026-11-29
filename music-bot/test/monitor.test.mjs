@@ -277,3 +277,22 @@ test("a server taken off the list leaves the panel and the bot (history and aler
   assert.deepEqual(m.recentAlerts(10).map((a) => a.text), ["general", "Home back"]);
   assert.equal(m.alerts.length, 3, "nothing deleted");
 });
+
+test("an Iran edge reports its own status file, not Germany's /admin/stats", async () => {
+  const asked = [];
+  const srv = createServer((req, res) => {
+    asked.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/x/edge-stats") res.end(JSON.stringify({ edge: true, role: "door", server: { mem: { total: 4e9, free: 3e9 }, disk: { total: 2e10, free: 1e10 } }, traffic: { requests1h: 5 } }));
+    else res.end(JSON.stringify({ ok: true, metrics: { requests: 999 } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/x`;
+  const m = new Monitor({ dir: tmp(), token: "t", targets: () => [{ id: "iran", label: "Iran", url, role: "worker" }], localStats: () => ({}), probes: false });
+  await m.checkAll();
+  srv.close();
+  const st = m.state.get("iran");
+  assert.equal(st.raw.edge, true);
+  assert.equal(st.raw.traffic.requests1h, 5);
+  assert.ok(!asked.includes("/x/admin/stats"), "never Germany's stats through the edge");
+});

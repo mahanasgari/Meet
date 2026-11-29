@@ -8,19 +8,7 @@
 import { Worker } from "node:worker_threads";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import {
-  mkdtempSync,
-  writeFileSync,
-  rmSync,
-  readFileSync,
-  mkdirSync,
-  appendFileSync,
-  statSync,
-  createReadStream,
-  readdirSync,
-  statfsSync,
-  existsSync,
-} from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, appendFileSync, statSync, createReadStream, readdirSync, statfsSync, existsSync, createWriteStream } from "node:fs";
 import { cpus, freemem, loadavg, tmpdir, totalmem, uptime as osUptime } from "node:os";
 import { join as joinPath } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -33,12 +21,12 @@ import { clipParams, makeClip } from "./clip.js";
 import { renderDownloadPage } from "./download_page.js";
 import { Metrics, routeKey } from "./metrics.js";
 import { appStats, listeningStats, playedIds, trafficStats, userStats } from "./analytics.js";
-import { Monitor, parseServices, slug } from "./monitor.js";
+import { Monitor, isEdge, parseServices, slug } from "./monitor.js";
 import { TelegramBot, escHtml } from "./telegram_bot.js";
 import { updateYtdlp } from "./ytdlp_update.js";
 import { dailyReport, weeklyReport } from "./reports.js";
 import { ReportStore } from "./error_reports.js";
-import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp } from "./archive.js";
+import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
@@ -742,7 +730,8 @@ const errorReports = catalog ? new ReportStore({ file: joinPath(SHARES, "reports
 function healthyPeers() {
   if (!monitor) return [];
   return [...monitor.state.values()]
-    .filter((s) => (s.role === "worker" || s.role === "home") && !s.down && s.ok && s.raw?.metrics?.yt?.[0]?.ok !== false)
+    // Iran edges are nginx in front of Germany: handing them a song loops back.
+    .filter((s) => (s.role === "worker" || s.role === "home") && !s.down && s.ok && !s.raw?.edge && !isEdge(s) && s.raw?.metrics?.yt?.[0]?.ok !== false)
     .filter((s) => !s.raw?.archive?.cooling)
     .sort((a, b) => (a.ms ?? 9e9) - (b.ms ?? 9e9))
     .map((s) => ({ id: s.id, url: s.url }));
@@ -1694,7 +1683,12 @@ function archiveStats(days) {
   if (!c.busy && Date.now() - c.at > 10 * 60_000) {
     c.busy = true;
     const w = new Worker(new URL("./stats_worker.js", import.meta.url), {
-      workerData: { file: joinPath(SHARES, "catalog", "catalog.db"), days, channels: backupChannels() },
+      workerData: {
+        file: joinPath(SHARES, "catalog", "catalog.db"),
+        days,
+        channels: backupChannels(),
+        bale: archive?.bale ? { channel: archive.bale.backupChannel, maxBytes: archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES } : null,
+      },
     });
     w.once("message", (m) => {
       if (m.ok) { c.data = m.data; c.at = Date.now(); dataCache.delete(days); }
@@ -1741,6 +1735,7 @@ function dashboardData(days) {
       uptime24h: up24[s.id] ?? null,
       uptime7d: up7[s.id] ?? null,
       stats: s.raw?.server || null,
+      edge: s.raw?.edge ? { role: s.raw.role, at: s.raw.at, cache: s.raw.cache, traffic: s.raw.traffic, relay: s.raw.relay, cert: s.raw.cert } : null,
       archive: s.raw?.archive || null,
       probes: s.probes || null,
       probeHistory: s.probeHistory || [],
@@ -1788,7 +1783,14 @@ function dashboardData(days) {
     alerts: monitor ? monitor.recentAlerts(200) : [],
     backup: backupStatus(),
     archive: catalog
-      ? { ...(archiveStats(days) ?? { computing: true }), backupChannel: backupChannels().length > 0 }
+      ? (() => {
+          const a = archiveStats(days) ?? { computing: true };
+          // Bale: the counts from the worker plus what the store says now.
+          const bale = archive?.bale
+            ? { ...(a.bale || {}), on: true, ready: Boolean(archive.bale.ready), served: archive.counters?.bale ?? 0 }
+            : { on: false };
+          return { ...a, bale, backupChannel: backupChannels().length > 0 };
+        })()
       : null,
   };
   dataCache.set(days, { at: Date.now(), data });
@@ -2206,7 +2208,14 @@ function headersToFfmpegArg(headers) {
  * Stream extracted audio to an HTTP client (yt-dlp stdout).
  * Used by MiniPlayer so playback is not tied to the server's googlevideo IP.
  */
-function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "") {
+/**
+ * Streams a song straight from YouTube. With [keep] (the archive) it is also
+ * written to the disk cache: songs the archive can't download (YouTube
+ * refuses its format, "Video unavailable") still play here, and were streamed
+ * again for every play, never seekable (no length). Kept, the next play comes
+ * from disk with a length and byte ranges. Whole songs only.
+ */
+function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "", keep = null) {
   const child = spawn(
     YTDLP_BIN,
     [
@@ -2226,6 +2235,21 @@ function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "")
 
   let stderr = "";
   let headersSent = false;
+  const keepId = keep && !userCookies && !quality ? videoIdFromUrl(pageUrl) : null;
+  const keepTmp = keepId && !keep.cache.has(keepId) ? keep.cache.tmpPath(keepId) : null;
+  const keepFile = keepTmp ? createWriteStream(keepTmp) : null;
+  if (keepFile) child.stdout?.on("data", (c) => keepFile.write(c));
+  const keepDone = (ok) => {
+    if (!keepFile) return;
+    keepFile.end(() => {
+      try {
+        if (ok && statSync(keepTmp).size > 50_000) keep.cache.commit(keepTmp, keepId);
+        else keep.cache.discard(keepTmp);
+      } catch {
+        keep.cache.discard(keepTmp);
+      }
+    });
+  };
   const timer = setTimeout(() => {
     killChild(child);
     if (!headersSent && !res.headersSent) {
@@ -2265,6 +2289,7 @@ function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "")
   child.on("close", () => userCookies?.cleanup());
   child.on("close", (code) => {
     clearTimeout(timer);
+    keepDone(code === 0);
     if (!headersSent && !res.headersSent) {
       sendJson(res, 502, {
         error: (stderr.trim().split("\n").pop() || "extractor_failed").slice(
@@ -6094,6 +6119,7 @@ const server = http.createServer(async (req, res) => {
         res,
         userCookieArgs(ytSessionHeader(req, "cookie")),
         url.searchParams.get("q") || "",
+        archive,
       );
       return;
     }

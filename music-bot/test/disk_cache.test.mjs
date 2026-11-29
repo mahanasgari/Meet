@@ -192,3 +192,17 @@ test("serveFile: full, partial, suffix, 416 and HEAD over HTTP", async () => {
     await new Promise((r) => server.close(r));
   }
 });
+
+test("mimeOf: WebM (EBML header) vs MP4 for songs kept from a live stream", async () => {
+  const { DiskCache } = await import("../src/disk_cache.js");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const d = mkdtempSync(join(tmpdir(), "mime-"));
+  writeFileSync(join(d, "a"), Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 1, 2]));
+  writeFileSync(join(d, "b"), Buffer.from("\0\0\0\x20ftypM4A "));
+  const assert = (await import("node:assert/strict")).default;
+  assert.equal(DiskCache.mimeOf(join(d, "a")), "audio/webm");
+  assert.equal(DiskCache.mimeOf(join(d, "b")), "audio/mp4");
+  assert.equal(DiskCache.mimeOf(join(d, "missing")), "audio/mp4");
+});

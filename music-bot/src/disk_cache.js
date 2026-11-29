@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync, openSync, readSync, closeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
@@ -41,6 +41,19 @@ export class DiskCache {
     renameSync(tmp, final);
     this.evict();
     return final;
+  }
+
+  /** "audio/webm" for a WebM/Opus file (EBML header), else "audio/mp4". */
+  static mimeOf(file) {
+    try {
+      const fd = openSync(file, "r");
+      const b = Buffer.alloc(4);
+      readSync(fd, b, 0, 4, 0);
+      closeSync(fd);
+      return b.readUInt32BE(0) === 0x1a45dfa3 ? "audio/webm" : "audio/mp4";
+    } catch {
+      return "audio/mp4";
+    }
   }
 
   discard(tmp) {

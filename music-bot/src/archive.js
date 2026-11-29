@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
-import { parseRange, serveFile } from "./disk_cache.js";
+import { DiskCache, parseRange, serveFile } from "./disk_cache.js";
 
 const ARCHIVE_FORMAT = "bestaudio[ext=m4a]/bestaudio";
 const COOL_MS = 20 * 60_000;
@@ -460,7 +460,7 @@ export class Archive {
 
     const fromDisk = () => {
       this.cache.touch(id);
-      serveFile(req, res, this.cache.path(id), { mime: "audio/mp4", extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
+      serveFile(req, res, this.cache.path(id), { mime: DiskCache.mimeOf(this.cache.path(id)), extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
       this.play(id, "disk", req);
       return true;
     };
@@ -522,7 +522,7 @@ export class Archive {
    */
   async serveForAnalysis(req, res, id) {
     if (this.cache.has(id)) {
-      serveFile(req, res, this.cache.path(id), { mime: "audio/mp4", extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
+      serveFile(req, res, this.cache.path(id), { mime: DiskCache.mimeOf(this.cache.path(id)), extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
       return true;
     }
     const song = await this.home.lookup(id).catch(() => null);

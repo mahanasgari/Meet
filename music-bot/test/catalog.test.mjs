@@ -731,3 +731,20 @@ test("analysis lease stops rescanning when nothing is new, until a song is store
   c.stored("n2", { msgId: 6, size: 1 }, NOW + 2);
   assert.deepEqual(c.leaseAnalysis("an", 1, NOW + 3).map((x) => x.videoId), ["n2"]);
 });
+
+test("baleStats: copied vs songs that fit Bale's cap, bytes, last 24 h", () => {
+  const c = new Catalog(tmp());
+  const NOW2 = Date.UTC(2026, 10, 29, 12);
+  c.stored("aaaaaaaaaa1", { title: "a", msgId: 1, size: 5_000_000 }, NOW2);
+  c.stored("aaaaaaaaaa2", { title: "b", msgId: 2, size: 8_000_000 }, NOW2);
+  c.stored("aaaaaaaaaa3", { title: "c", msgId: 3, size: 30_000_000 }, NOW2);
+  c.markBackupIn("song", "aaaaaaaaaa1", "777", 11, NOW2 - 3600_000, { fileId: "file-1", size: 5_000_000 });
+  c.markBackupIn("song", "aaaaaaaaaa2", "999", 12, NOW2 - 3600_000, { fileId: "file-2", size: 8_000_000 });
+  const b = c.baleStats("777", 20 * 1024 * 1024, NOW2);
+  assert.equal(b.copied, 1);
+  assert.equal(b.bytes, 5_000_000);
+  assert.equal(b.last24h, 1);
+  assert.equal(b.eligible, 2);
+  assert.equal(b.tooBig, 1);
+  c.close();
+});

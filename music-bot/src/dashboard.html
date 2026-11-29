@@ -691,12 +691,31 @@ function srvCard(s, data) {
       h += '<div><div class="sub-h">Disk ' + bytes(du) + " / " + bytes(st.disk.total) + ' used</div><div class="bar ' + (du / st.disk.total > 0.9 ? "badb" : "") + '"><i style="width:' + (du / st.disk.total * 100) + '%"></i></div></div>';
     }
   }
+  if (s.edge) h += edgeHtml(s.edge);
   h += '<div><div class="sub-h">Availability (7 days)</div>' + chart(function (w) { return timeline(w, hist); }) + "</div>";
   var rt = arr(hist);
   if (rt.length) h += '<div><div class="sub-h">Response time</div>' + chart(function (w) {
     return lineChart(w, { h: 150, labels: rt.map(function (p) { var d = new Date(p[0]); return MON[d.getMonth()] + " " + d.getDate() + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }), series: [{ name: "Response", color: COL[1], values: rt.map(function (p) { return p[1] ? p[2] : null; }) }], fy: function (v) { return short(v) + "ms"; }, ftip: msF });
   }) + "</div>";
   if (yh.length) h += '<div><div class="sub-h">YouTube tests (newest right)</div><div class="dots">' + yh.map(function (y) { return '<i class="' + (y.ok ? "" : "f") + '"' + tipAttr(fullTime(y.at) + " &middot; " + (y.ok ? "OK" : "Failed") + " &middot; " + msF(y.ms) + (y.detail ? "<br>" + esc(y.detail).slice(0, 140) : "")) + "></i>"; }).join("") + "</div></div>";
+  return h + "</div>";
+}
+/* Iran edge (nginx in front of Germany): library, caches and its own traffic. */
+function edgeHtml(E) {
+  var c = E.cache || {}, t = E.traffic || {}, h = '<div class="kv">';
+  h += "<div><span>Role</span>" + esc(E.role === "storage" ? "Song library + second door" : E.role === "door" ? "Iran door (miniplayer.ir) + API cache" : (E.role || "–")) + "</div>";
+  if (c.songs) h += "<div><span>Songs in library</span>" + fmt(c.songs.files) + " &middot; " + bytes(c.songs.bytes) + "</div>";
+  if (c.art) h += "<div><span>Covers cached</span>" + bytes(c.art.bytes) + "</div>";
+  if (c.api) h += "<div><span>API cache (RAM)</span>" + bytes(c.api.bytes) + "</div>";
+  h += "<div><span>Requests, last hour</span>" + fmt(t.requests1h) + (isNum(t.iran1h) && t.requests1h ? " &middot; " + pct(t.iran1h, t.requests1h) + " from Iran" : "") + "</div>";
+  var hm = (t.hits1h || 0) + (t.misses1h || 0);
+  h += "<div><span>Cache hits, last hour</span>" + (hm ? pct(t.hits1h, hm) + " (" + fmt(t.hits1h) + " of " + fmt(hm) + ")" : "–") + "</div>";
+  h += "<div><span>Songs played, last hour</span>" + fmt(t.audio1h) + "</div>";
+  h += "<div><span>Sent, last hour</span>" + bytes(t.bytes1h) + "</div>";
+  h += "<div><span>Errors (5xx), last hour</span>" + '<span class="' + (t.errors1h ? "bad" : "good") + '">' + fmt(t.errors1h || 0) + "</span></div>";
+  if (E.relay) h += "<div><span>VPN relay</span>" + '<span class="' + (E.relay.running ? "good" : "bad") + '">' + (E.relay.running ? "running" : "stopped") + "</span></div>";
+  if (E.cert && isNum(E.cert.daysLeft)) h += "<div><span>Certificate</span>" + '<span class="' + (E.cert.daysLeft < 14 ? "bad" : "good") + '">' + fmt(E.cert.daysLeft) + " days left</span></div>";
+  h += "<div><span>Status file</span>" + esc(rel(E.at)) + "</div>";
   return h + "</div>";
 }
 /* backup: fresh = ok and newer than 26 h */
@@ -876,6 +895,24 @@ function tgBackupCard(A) {
   });
   return card("Telegram backup", body);
 }
+/* Bale: a second copy of the archive in a Bale channel (Iran can reach Bale). */
+function baleCard(A) {
+  var B = A.bale || {};
+  if (!B.on) return card("Bale backup", '<div class="muted">' + esc("Bale is not set up (BALE_BOT_TOKEN / BALE_STORE_CHANNEL).") + "</div>");
+  if (!isNum(B.copied)) return card("Bale backup", '<div class="muted">' + esc("Counting…") + "</div>");
+  var p = B.eligible > 0 ? Math.min(100, B.copied / B.eligible * 100) : 0;
+  var h = '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="dot ' + (B.ready ? "up" : "down") + '"></span><span>' +
+    esc(B.ready ? "Connected" : "Not connected") + '</span><span class="muted">· channel <code>' + esc(B.channel || "–") + "</code></span></div>";
+  h += '<div class="sub-h">Songs copied to Bale</div><div style="margin:4px 0">' + esc(fmt(B.copied) + " of " + fmt(B.eligible) + " (" + fmt1(p, 1) + "%)") +
+    '</div><div class="bar"><i style="width:' + p.toFixed(1) + '%"></i></div>';
+  h += '<div class="grid kpis" style="margin-top:12px">';
+  h += kpi("Size in Bale", bytes(B.bytes), "");
+  h += kpi("Copied, last 24 h", fmt(B.last24h || 0), B.lastAt ? "last " + rel(new Date(B.lastAt).toISOString()) : "none yet");
+  h += kpi("Played from Bale", fmt(B.served || 0), "since the server started");
+  h += kpi("Too big for Bale", fmt(B.tooBig || 0), "over " + bytes(B.maxBytes) + " (Bale's download cap)", B.tooBig ? "warn" : "");
+  h += "</div>";
+  return card("Bale backup", h);
+}
 function pageArchive() {
   var d = D(), A = d.archive;
   if (!A || !A.totals) return card("Archive", empty("Archive not set up yet"));
@@ -904,6 +941,7 @@ function pageArchive() {
   h += kpi("Queue", fmt((q.queued || 0) + (q.running || 0)), fmt(q.failed || 0) + " failed", q.failed ? "warn" : "");
   h += "</div>";
   if (A.backupChannel !== undefined) h += '<div style="height:12px"></div>' + tgBackupCard(A);
+  if (A.bale) h += '<div style="height:12px"></div>' + baleCard(A);
 
   h += '<div class="grid cols2">' + card("Plays by source per day", arr(byDay).length ? chart(function (w) {
     return barChart(w, { labels: keys.map(dayLabel), series: srcDefs.map(function (s) {

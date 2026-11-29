@@ -615,11 +615,15 @@ export class Catalog {
       this.#reap(now);
       // The artist crawl's songs (hundreds of thousands) are looked at only
       // when nothing else waits, through their own index.
+      // LIMIT: tens of thousands wait (prefetch); reading them all on every
+      // call, for several servers at once, ran home out of memory (crash
+      // loop every ~40 s, 2026-11-29). A few hundred cover blocked/refused ones.
       const rows = this.#sql(`SELECT * FROM jobs INDEXED BY jobs_queued_main
         WHERE state='queued' AND next_at<=? AND reason IS NOT 'crawl'
         ${urgentOnly ? "AND reason IN ('play','retry','next')" : ""}
         ORDER BY ${JOB_PRIORITY},
-          CASE WHEN reason IN ('next','interest') THEN -created_at ELSE created_at END, rowid`).all(now);
+          CASE WHEN reason IN ('next','interest') THEN -created_at ELSE created_at END, rowid
+        LIMIT ?`).all(now, limit * 50 + 200);
       const picked = [];
       const take = (job) => {
         if (picked.length >= limit || this.#blocked(job, now).includes(server)) return;

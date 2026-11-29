@@ -20,7 +20,16 @@ if [ -f /root/music-bot.unset ]; then
   while IFS= read -r k; do [ -n "$k" ] && sed -i "/^$k=/d" /root/music-bot.next.env; done < /root/music-bot.unset
 fi
 mv /root/music-bot.next.env /root/music-bot.current.env
-sed -i '/^HOME_URL=/d' /root/music-bot.current.env; echo 'HOME_URL=https://music.cloudproducts.ir/extractor' >> /root/music-bot.current.env
+# Home lives on Germany. Mirrors reach it directly as hetzshib.buymepizza.ir
+# (miniplayer.ir is the Iran door since 2026-11-29, music.cloudproducts.ir
+# Cloudflare for users). Boxes with /root/music-bot.is-home
+# must not get HOME_URL (they ARE home). Everyone else points at Germany.
+if [ -f /root/music-bot.is-home ]; then
+  sed -i '/^HOME_URL=/d' /root/music-bot.current.env
+else
+  sed -i '/^HOME_URL=/d' /root/music-bot.current.env
+  echo 'HOME_URL=https://hetzshib.buymepizza.ir/extractor' >> /root/music-bot.current.env
+fi
 docker rm -f music-bot >/dev/null
 docker run -d --name music-bot --restart unless-stopped --memory "$MEM" \
   --log-opt max-size=20m --log-opt max-file=3 \

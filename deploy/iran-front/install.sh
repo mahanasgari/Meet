@@ -20,18 +20,25 @@ ssh bl-store 'set -e
   : > /tmp/mp-reload.mark; systemctl reload nginx; sleep 2
   if [ /var/log/nginx/error.log -nt /tmp/mp-reload.mark ] && tail -3 /var/log/nginx/error.log | grep -q emerg; then systemctl restart nginx; echo "storage: nginx restarted"; else echo "storage: nginx reloaded"; fi'
 
-# The 4 GB Iran server: API layer on 9443 only (80/443 = the VPN relay, untouched).
-for i in 1 2 3; do scp -q mp-iran-api.conf mp-home-headers.conf mp-backup-headers.conf bl-iran:/tmp/ && break; sleep 3; done
-for i in 1 2 3; do ssh bl-iran 'set -e
-  mv /tmp/mp-iran-api.conf /etc/nginx/conf.d/mp-iran-api.conf
-  mv /tmp/mp-home-headers.conf /tmp/mp-backup-headers.conf /etc/nginx/
-  rm -f /etc/nginx/sites-enabled/default        # it listens on 80: the VPN relay owns 80
+# The 4 GB Iran server: the door (https://miniplayer.ir, 80/443) + the API
+# layer the storage server uses (9443). The VPN relay (docker ir-relay) keeps
+# its other ports; 80/443 were taken off it on 2026-11-29.
+for i in 1 2 3 4; do scp -q mp-iran-api.conf mp-iran-door.conf mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf bl-iran:/tmp/ && break; sleep 4; done
+for i in 1 2 3 4; do ssh bl-iran 'set -e
+  cd /tmp
+  mv mp-iran-api.conf mp-iran-door.conf /etc/nginx/conf.d/
+  mv mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf /etc/nginx/
+  rm -f /etc/nginx/sites-enabled/default
+  mkdir -p /var/www/acme
   [ -f /etc/nginx/mp-lan.key ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -subj "/CN=mp-iran-api" -keyout /etc/nginx/mp-lan.key -out /etc/nginx/mp-lan.crt 2>/dev/null
+  if grep -qE "listen (80|443);" /root/ir-relay/nginx.conf; then echo "refusing: the VPN relay still uses 80/443"; exit 1; fi
+  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+  printf "#!/bin/sh\nsystemctl reload nginx\n" > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
+  chmod 755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
   nginx -t
-  if grep -rqE "listen +(\[::\]:)?(80|443)( |;)" /etc/nginx/conf.d /etc/nginx/sites-enabled; then echo "refusing: something listens on 80/443"; exit 1; fi
   systemctl enable nginx >/dev/null 2>&1
   systemctl restart nginx
   docker ps --format "{{.Names}} {{.Status}}" | grep ir-relay
-  ss -ltn | grep -E ":9443 "
-  echo "iran: API layer up"' && break; sleep 3; done
+  ss -ltn | grep -E ":(80|443|9443) " | awk "{print \$4}" | tr "\n" " "; echo
+  echo "iran: door + API layer up"' && break; sleep 4; done

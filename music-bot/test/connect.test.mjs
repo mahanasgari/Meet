@@ -54,3 +54,25 @@ test("a waiting poll also answers when another device's playing changes", async 
   const r = await waiting;
   assert.equal(r.devices[0].state.playing, true);
 });
+
+test("two devices polling while music plays don't wake each other (no tight loop)", async () => {
+  let t = 1_000_000;
+  const c = new Connect({ now: () => t });
+  const st = (pos, playing = true) => ({ track: { id: "aaaaaaaaaaa", title: "S" }, playing, positionMs: pos, durationMs: 200_000, volume: 80 });
+  c.hello("u", { id: "A", name: "Phone", platform: "android", state: st(10_000) });
+  c.hello("u", { id: "B", name: "PC", platform: "linux", state: null });
+  const keyB = (await c.poll("u", "B", { waitMs: 0 })).key;
+  // A keeps polling as the song plays on: B's view must not change.
+  t += 5_000;
+  c.hello("u", { id: "A", state: st(15_000) });
+  const r = await c.poll("u", "B", { waitMs: 50, known: keyB });
+  assert.equal(r.key, keyB, "playback moving on is not a change");
+  // A seek, a pause or another song is.
+  t += 1_000;
+  c.hello("u", { id: "A", state: st(90_000) });
+  assert.notEqual((await c.poll("u", "B", { waitMs: 0 })).key, keyB);
+  const k2 = (await c.poll("u", "B", { waitMs: 0 })).key;
+  t += 1_000;
+  c.hello("u", { id: "A", state: st(91_000, false) });
+  assert.notEqual((await c.poll("u", "B", { waitMs: 0 })).key, k2);
+});

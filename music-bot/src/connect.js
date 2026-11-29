@@ -28,6 +28,20 @@ function cleanState(s) {
   };
 }
 
+/**
+ * True when [b] differs from [a] (reported at [aAt]) more than playback moving
+ * on: another song, play/pause, volume, duration, or the position more than
+ * 3 s away from where [a] would be by [now] (a seek).
+ */
+export function changed(a, aAt, b, now) {
+  if (!a || !b) return a !== b;
+  if ((a.track?.id || "") !== (b.track?.id || "")) return true;
+  if (a.playing !== b.playing || a.volume !== b.volume || a.durationMs !== b.durationMs) return true;
+  if ((a.track?.title || "") !== (b.track?.title || "")) return true;
+  const expected = a.positionMs + (a.playing ? Math.max(0, now - aAt) : 0);
+  return Math.abs(b.positionMs - expected) > 3000;
+}
+
 export class Connect {
   constructor({ now = () => Date.now() } = {}) {
     this.now = now;
@@ -50,17 +64,28 @@ export class Connect {
     if (!devId) return null;
     const u = this.#user(uid);
     const before = u.devices.get(devId);
+    const now = this.now();
+    let next = state === undefined ? before?.state ?? null : cleanState(state);
+    let nextAt = state === undefined ? before?.stateAt ?? 0 : now;
+    // Only a real change counts (song, play/pause, volume, a seek), not the
+    // position moving on while it plays: the others work that out from
+    // positionMs + stateAt. Counting every poll's position made two devices
+    // wake each other in a tight loop (constant requests; phones got hot).
+    if (state !== undefined && before?.state && !changed(before.state, before.stateAt, next, now)) {
+      next = before.state;
+      nextAt = before.stateAt;
+    }
     const d = {
       id: devId,
       name: str(name, 60) || before?.name || "Device",
       platform: str(platform, 20) || before?.platform || "",
-      seen: this.now(),
-      state: state === undefined ? before?.state ?? null : cleanState(state),
-      stateAt: state === undefined ? before?.stateAt ?? 0 : this.now(),
+      seen: now,
+      state: next,
+      stateAt: nextAt,
     };
     u.devices.set(devId, d);
-    // A new device, or a playing state change: the others hear of it.
-    if (!before || JSON.stringify(before.state) !== JSON.stringify(d.state)) this.#wake(u);
+    // A new device, or a real playing change: the others hear of it.
+    if (!before || before.stateAt !== d.stateAt || before.name !== d.name) this.#wake(u);
     return d;
   }
 

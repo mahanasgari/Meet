@@ -742,7 +742,7 @@ const baleStore = BALE_ON
   ? new BaleStore({
       botToken: process.env.BALE_BOT_TOKEN,
       channelId: process.env.BALE_STORE_CHANNEL,
-      minUploadIntervalMs: Number(process.env.BALE_UPLOAD_INTERVAL_MS) || 8000,
+      minUploadIntervalMs: Number(process.env.BALE_UPLOAD_INTERVAL_MS) || 3000,
       maxDownloadBytes: Number(process.env.BALE_MAX_DOWNLOAD_BYTES) || BALE_MAX_DOWNLOAD_BYTES,
     })
   : null;
@@ -1631,37 +1631,66 @@ if (catalog && archive && process.env.TG_BACKUP_ENABLE === "1") {
 // --- Bale secondary archive: re-upload recent Telegram songs that fit the
 // Bot API getFile cap (~20 MB). Off when BALE_BOT_TOKEN / channel unset.
 if (catalog && archive?.bale) {
-  let baleBacking = false;
-  const baleTick = async () => {
-    if (baleBacking || !archive.bale) return;
-    if (!archive.bale.ready) {
-      archive.bale.connect().catch(() => undefined);
-      return;
-    }
-    baleBacking = true;
+  // Bale mirror of the whole archive. It used to copy 2 songs a minute and
+  // only songs from the last week (857 a day, 4% of the archive). Now one
+  // song after another: the newest songs first, then the backlog oldest
+  // first (a cursor, so a song that fails is passed over), the next song's
+  // Telegram copy downloading while the current one uploads. The Bale store
+  // spaces uploads (BALE_UPLOAD_INTERVAL_MS) and waits out Bale's 429s.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
+  const maxBytes = () => archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES;
+  let cursor = null; // backlog walk; back to the start once it reaches the end
+  let baleRunning = false;
+  const baleLoop = async () => {
+    if (baleRunning || !archive.bale) return;
+    baleRunning = true;
     const ch = archive.bale.backupChannel;
     try {
-      for (const item of catalog.needsBaleBackup(ch, 2, archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES)) {
-        try {
-          const path = await archive.localFile(item.videoId);
+      for (;;) {
+        if (!archive.bale.ready) {
+          await archive.bale.connect().catch(() => undefined);
+          if (!archive.bale.ready) break;
+        }
+        const fresh = catalog.needsBaleBackup(ch, 2, maxBytes());
+        const seen = new Set(fresh.map((x) => x.videoId));
+        const backlog = catalog.baleBacklog(ch, 8, maxBytes(), cursor).filter((x) => !seen.has(x.videoId));
+        if (backlog.length) cursor = backlog[backlog.length - 1].cursor;
+        else cursor = null; // walked to the end: next pass rechecks what failed
+        const batch = [...fresh, ...backlog];
+        if (!batch.length) break;
+        let failed = 0;
+        let next = archive.localFile(batch[0].videoId).catch(() => null);
+        for (let i = 0; i < batch.length; i++) {
+          const item = batch[i];
+          const path = await next;
+          next = i + 1 < batch.length ? archive.localFile(batch[i + 1].videoId).catch(() => null) : null;
           if (!path) {
+            failed++;
             console.error(`[bale] ${item.videoId}: no local file`);
-            break;
+            continue;
           }
-          const info = catalog.lookup(item.videoId) || {};
-          const ok = await archive.mirrorToBale(item.videoId, path, info, item.size);
-          if (ok) console.log(`[bale] mirrored ${item.videoId}`);
-        } catch (e) {
-          console.error(`[bale] ${item.videoId}:`, e.message);
+          try {
+            const info = catalog.lookup(item.videoId) || {};
+            if (await archive.mirrorToBale(item.videoId, path, info, item.size)) baleMirrored++;
+          } catch (e) {
+            failed++;
+            console.error(`[bale] ${item.videoId}:`, e.message);
+          }
+        }
+        if (baleMirrored && baleMirrored % 100 === 0) console.log(`[bale] ${baleMirrored} songs mirrored since start`);
+        // Everything in a batch failing (Bale or Telegram down): back off.
+        if (failed >= batch.length) {
+          await sleep(5 * 60_000);
           break;
         }
       }
     } finally {
-      baleBacking = false;
+      baleRunning = false;
     }
   };
-  setTimeout(() => void baleTick(), 90_000).unref();
-  setInterval(() => void baleTick(), 60_000).unref();
+  let baleMirrored = 0;
+  setTimeout(() => void baleLoop(), 90_000).unref();
+  setInterval(() => void baleLoop(), 60_000).unref();
 }
 
 let dashboardHtml = null;

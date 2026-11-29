@@ -748,3 +748,19 @@ test("baleStats: copied vs songs that fit Bale's cap, bytes, last 24 h", () => {
   assert.equal(b.tooBig, 1);
   c.close();
 });
+
+test("baleBacklog: whole archive oldest first, cursor passes over a failing song", () => {
+  const c = new Catalog(tmp());
+  const T = Date.UTC(2026, 0, 1);
+  c.stored("bbbbbbbbbb1", { title: "1", msgId: 1, size: 1_000_000 }, T);
+  c.stored("bbbbbbbbbb2", { title: "2", msgId: 2, size: 1_000_000 }, T + 1000);
+  c.stored("bbbbbbbbbb3", { title: "3", msgId: 3, size: 50_000_000 }, T + 2000); // too big
+  c.stored("bbbbbbbbbb4", { title: "4", msgId: 4, size: 1_000_000 }, T + 3000);
+  c.markBackupIn("song", "bbbbbbbbbb2", "bale:1", 9, T + 5000, { fileId: "f", size: 1 });
+  const first = c.baleBacklog("bale:1", 1, 20 * 1024 * 1024, null);
+  assert.deepEqual(first.map((x) => x.videoId), ["bbbbbbbbbb1"], "a year-old song is in the walk too");
+  // bbbbbbbbbb1 failed (not copied): the walk goes on after it.
+  const rest = c.baleBacklog("bale:1", 10, 20 * 1024 * 1024, first[0].cursor);
+  assert.deepEqual(rest.map((x) => x.videoId), ["bbbbbbbbbb4"], "copied and too-big songs are skipped");
+  c.close();
+});

@@ -837,6 +837,23 @@ export class Catalog {
     }));
   }
 
+  /**
+   * The whole archive for the Bale mirror, oldest first, after [cursor]
+   * ({at, rowid}; null = from the start): stored songs whose Telegram copy
+   * fits [maxBytes] and that [channel] doesn't have yet. Rows carry their
+   * cursor, so a song that fails is passed over instead of blocking the walk.
+   */
+  baleBacklog(channel, limit = 10, maxBytes = 20 * 1024 * 1024, cursor = null) {
+    const at = cursor?.at ?? -1;
+    const rowid = cursor?.rowid ?? -1;
+    return this.#sql(`SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
+      WHERE (stored_at > ? OR (stored_at = ? AND rowid > ?)) AND status='stored' AND tg_msg_id IS NOT NULL
+      AND tg_size > 0 AND tg_size <= ?
+      AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='song' AND b.video_id=s.video_id AND b.channel=?)
+      ORDER BY stored_at, rowid LIMIT ?`).all(at, at, rowid, maxBytes, String(channel), limit)
+      .map((r) => ({ kind: "song", videoId: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, cursor: { at: r.stored_at, rowid: r.rowid } }));
+  }
+
   /** Bale (or other Bot-API) copy of a song, if one was recorded. */
   baleCopy(videoId, channel) {
     const r = this.#sql(

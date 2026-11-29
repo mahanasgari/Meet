@@ -1,0 +1,17 @@
+[Unit]
+Description=MiniPlayer IPv6-rotating SOCKS proxy for yt-dlp (random source per connection)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/mp-v6proxy.env
+ExecStartPre=/sbin/sysctl -w net.ipv6.ip_nonlocal_bind=1
+ExecStartPre=/bin/sh -c 'ip -6 route replace local ${MP_V6_PREFIX} dev lo'
+ExecStart=/usr/bin/python3 /usr/local/bin/mp-v6proxy.py
+Restart=always
+RestartSec=3
+DynamicUser=no
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

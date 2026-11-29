@@ -1655,12 +1655,17 @@ if (catalog && archive?.bale) {
         const resting = (x) => (baleRest.get(x.videoId) || 0) > now;
         const fresh = catalog.needsBaleBackup(ch, 4, maxBytes()).filter((x) => !resting(x)).slice(0, 2);
         const seen = new Set(fresh.map((x) => x.videoId));
-        const backlog = catalog.baleBacklog(ch, 8, maxBytes(), cursor).filter((x) => !seen.has(x.videoId) && !resting(x));
-        if (baleRest.size > 5000) for (const [k, t] of baleRest) if (t <= now) baleRest.delete(k);
-        if (backlog.length) cursor = backlog[backlog.length - 1].cursor;
+        const walk = catalog.baleBacklog(ch, 8, maxBytes(), cursor);
+        // The walk moves on past resting songs too (from the unfiltered rows).
+        if (walk.length) cursor = walk[walk.length - 1].cursor;
         else cursor = null; // walked to the end: next pass rechecks what failed
+        const backlog = walk.filter((x) => !seen.has(x.videoId) && !resting(x));
+        if (baleRest.size > 5000) for (const [k, t] of baleRest) if (t <= now) baleRest.delete(k);
         const batch = [...fresh, ...backlog];
-        if (!batch.length) break;
+        if (!batch.length) {
+          if (walk.length) continue; // only resting songs here: keep walking
+          break;
+        }
         let failed = 0;
         let next = archive.localFile(batch[0].videoId).catch(() => null);
         for (let i = 0; i < batch.length; i++) {

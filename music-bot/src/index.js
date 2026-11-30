@@ -852,7 +852,8 @@ if (catalog) {
   });
   if (process.env.GRAPH !== "0") {
     setTimeout(() => void graph.tick(), 4 * 60_000).unref();
-    setInterval(() => void graph.tick(), (Number(process.env.GRAPH_EVERY_S) || 90) * 1000).unref();
+    // One song per server each tick (about 2 requests per server every 20 s).
+    setInterval(() => void graph.tick(), (Number(process.env.GRAPH_EVERY_S) || 20) * 1000).unref();
   }
 
   // Every artist's YouTube Music page and songs, in rounds that never end
@@ -923,6 +924,8 @@ if (catalog) {
           } catch {}
         }
         artistCrawler.addPeers(lanes);
+        // The song graph uses the same servers (GRAPH_PEERS=0: only here).
+        if (process.env.GRAPH_PEERS !== "0") graph.addPeers(lanes);
         console.log(`[artists] crawling through ${lanes.length + 1} servers: here${lanes.map((l) => ", " + l.id).join("")}`);
       }, 30_000).unref();
     }

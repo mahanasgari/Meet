@@ -105,3 +105,27 @@ test("tick crawls the next needed song and survives errors", async () => {
   assert.equal(c.graphStats().failed, 1);
   c.close();
 });
+
+test("tick: one song per server; a peer answering empty isn't saved and rests", async () => {
+  const c = open();
+  for (const [i, id] of ["a", "b", "c"].entries()) c.stored(id, {}, 1000 + i);
+  const empty = async () => ({});
+  let t = 0;
+  const g = new SongGraph({ catalog: c, transport, peers: [{ id: "p1", transport }, { id: "p2", transport: empty }], log: quiet, now: () => t });
+  await g.tick();
+  // Local and p1 saved theirs; p2's empty answer was dropped (its song stays to do).
+  assert.equal(c.graphStats().crawled, 2);
+  assert.equal(c.needsCrawl(5).length, 1);
+  const p2 = g.lanes.find((l) => l.id === "p2");
+  assert.equal(p2.strikes, 1);
+  await g.tick();
+  assert.equal(c.graphStats().crawled, 3);
+  // Five empty answers in a row: rests.
+  p2.strikes = 4;
+  c.stored("d", {}, 2000);
+  c.stored("e", {}, 2001);
+  c.stored("f", {}, 2002);
+  await g.tick();
+  assert.ok(p2.pauseUntil > t);
+  c.close();
+});

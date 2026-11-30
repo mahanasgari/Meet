@@ -404,7 +404,7 @@ test("v2 database upgrades to v3 in place and keeps data", () => {
   c2.close();
 });
 
-test("needsCrawl: never-crawled first, then stale by age", () => {
+test("needsCrawl: never crawled, stale or failed a day ago, in archive order", () => {
   const c = open();
   for (const id of ["a", "b", "c", "d", "e"]) c.stored(id, {}, NOW);
   c.enqueue(["p"], "prefetch", NOW); // pending, never listed
@@ -412,8 +412,16 @@ test("needsCrawl: never-crawled first, then stale by age", () => {
   c.markCrawl("b", true, null, NOW - 10 * DAY); // fresh
   c.markCrawl("c", false, "err", NOW - 2 * DAY); // stale failure
   c.markCrawl("d", false, "err", NOW - HOUR); // recent failure
-  assert.deepEqual(c.needsCrawl(10, NOW), ["e", "a", "c"]);
-  assert.deepEqual(c.needsCrawl(1, NOW), ["e"]);
+  assert.deepEqual(c.needsCrawl(10, NOW), ["a", "c", "e"]);
+  assert.deepEqual(c.needsCrawl(1, NOW), ["a"]);
+  c.markCrawl("a", true, null, NOW);
+  c.markCrawl("c", true, null, NOW);
+  assert.deepEqual(c.needsCrawl(5, NOW), ["e"]);
+  c.markCrawl("e", true, null, NOW);
+  assert.deepEqual(c.needsCrawl(5, NOW), []);
+  // Newly stored songs are found past the end.
+  c.stored("f", {}, NOW + 1);
+  assert.deepEqual(c.needsCrawl(5, NOW), ["f"]);
   assert.equal(c.graphStats().pending, 1);
   c.close();
 });

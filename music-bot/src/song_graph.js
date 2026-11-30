@@ -118,35 +118,83 @@ export function parseRelated(json) {
 }
 
 export class SongGraph {
-  constructor({ catalog, transport, log = console }) {
+  /**
+   * [transport]: YouTube Music InnerTube from this server. [peers]: other
+   * servers' relays ({ id, transport }), one more song at a time each; added
+   * later with addPeers. A peer that fails or answers empty rests a while.
+   */
+  constructor({ catalog, transport, peers = [], peerRestMs = 30 * 60_000, log = console, now = () => Date.now() }) {
     this.catalog = catalog;
     this.transport = transport;
     this.log = log;
+    this.now = now;
+    this.peerRestMs = peerRestMs;
+    this.lanes = [{ id: "local", transport, trusted: true, busy: false, pauseUntil: 0, strikes: 0 }];
+    this.inFlight = new Set();
+    this.addPeers(peers);
   }
 
-  async crawl(videoId) {
+  addPeers(peers) {
+    for (const p of peers) {
+      if (this.lanes.some((l) => l.id === p.id)) continue;
+      this.lanes.push({ id: p.id, transport: p.transport, trusted: false, busy: false, pauseUntil: 0, strikes: 0 });
+    }
+  }
+
+  async crawl(videoId, transport = this.transport, { trusted = true } = {}) {
     try {
-      const next = parseNext(await this.transport("next", { videoId, playlistId: "RDAMVM" + videoId, isAudioOnly: true }));
+      const next = parseNext(await transport("next", { videoId, playlistId: "RDAMVM" + videoId, isAudioOnly: true }));
       const rel = next.relatedBrowseId
-        ? parseRelated(await this.transport("browse", { browseId: next.relatedBrowseId }))
+        ? parseRelated(await transport("browse", { browseId: next.relatedBrowseId }))
         : { songs: [], artists: [], albums: [], description: null };
+      // A peer answering empty may be getting cut-down results: not saved.
+      if (!trusted && !next.upNext.length && !rel.songs.length) return null;
       this.catalog.saveGraph(videoId, {
         upNext: next.upNext, related: rel.songs, similarArtists: rel.artists,
         albums: rel.albums, description: rel.description,
       });
       return { upNext: next.upNext.length, related: rel.songs.length, artists: rel.artists.length };
     } catch (e) {
-      this.catalog.markCrawl(videoId, false, e?.message ?? String(e));
+      if (trusted) this.catalog.markCrawl(videoId, false, e?.message ?? String(e));
       throw e;
     }
   }
 
+  /** One song per free server. Resolves with the first result (null: nothing done). */
   async tick() {
-    const id = this.catalog.needsCrawl(1)[0];
-    if (!id) return null;
-    try { return await this.crawl(id); } catch (e) {
-      this.log.error?.(`song graph crawl ${id} failed: ${e?.message ?? e}`);
+    const now = this.now();
+    const free = this.lanes.filter((l) => !l.busy && now >= l.pauseUntil);
+    if (!free.length) return null;
+    const ids = this.catalog.needsCrawl(free.length + this.inFlight.size).filter((id) => !this.inFlight.has(id));
+    const runs = [];
+    for (const lane of free) {
+      const id = ids.shift();
+      if (!id) break;
+      runs.push(this.#run(lane, id));
+    }
+    const out = await Promise.all(runs);
+    return out.find(Boolean) ?? null;
+  }
+
+  async #run(lane, id) {
+    lane.busy = true;
+    this.inFlight.add(id);
+    try {
+      const r = await this.crawl(id, lane.transport, { trusted: lane.trusted });
+      if (r) lane.strikes = 0;
+      else if (++lane.strikes >= 5) {
+        lane.strikes = 0;
+        lane.pauseUntil = this.now() + this.peerRestMs;
+        this.log.error?.(`song graph: ${lane.id} keeps answering empty; resting it`);
+      }
+      return r;
+    } catch (e) {
+      if (!lane.trusted) lane.pauseUntil = this.now() + 10 * 60_000;
+      this.log.error?.(`song graph crawl ${id}${lane.trusted ? "" : ` via ${lane.id}`} failed: ${e?.message ?? e}`);
       return null;
+    } finally {
+      lane.busy = false;
+      this.inFlight.delete(id);
     }
   }
 }

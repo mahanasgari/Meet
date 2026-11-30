@@ -1100,13 +1100,45 @@ export class Catalog {
   }
 
   // Stored songs that still need a graph crawl: never crawled first, then oldest.
+  /**
+   * Stored songs the song graph should (re)crawl, in archive order: never
+   * crawled, crawled over 30 days ago, or failed over a day ago. Walks the
+   * stored_at index from a remembered spot (the first song still needed), a
+   * few thousand rows at most per call, and starts over at the end. (One
+   * query sorting every stored song took 3.8 s, freezing home each time.)
+   */
   needsCrawl(limit = 1, now = Date.now()) {
-    return this.#sql(`SELECT s.video_id FROM songs s LEFT JOIN crawl c ON c.video_id=s.video_id
-      WHERE s.status='stored' AND (c.video_id IS NULL
-        OR (c.ok=1 AND c.crawled_at<=?) OR (c.ok=0 AND c.crawled_at<=?))
-      ORDER BY (c.video_id IS NOT NULL), c.crawled_at, s.stored_at, s.rowid LIMIT ?`)
-      .all(now - CRAWL_OK_MS, now - CRAWL_FAIL_MS, limit).map((r) => r.video_id);
+    const page = this.#sql(`SELECT s.rowid r, s.video_id, s.stored_at, c.ok, c.crawled_at FROM songs s INDEXED BY songs_stored_at
+      LEFT JOIN crawl c ON c.video_id=s.video_id
+      WHERE s.stored_at IS NOT NULL AND (s.stored_at, s.rowid) > (?, ?) AND s.status='stored'
+      ORDER BY s.stored_at, s.rowid LIMIT 500`);
+    const out = [];
+    let [at, row] = this.#crawlFrom;
+    let wrapped = false;
+    for (let scanned = 0; out.length < limit && scanned < 4000;) {
+      const rows = page.all(at, row);
+      for (const r of rows) {
+        const need = r.crawled_at == null
+          || (r.ok === 1 && r.crawled_at <= now - CRAWL_OK_MS)
+          || (r.ok !== 1 && r.crawled_at <= now - CRAWL_FAIL_MS);
+        if (need) out.push(r.video_id);
+        // The spot stays just before the first song still needed.
+        else if (!out.length) this.#crawlFrom = [r.stored_at, r.r];
+        if (out.length >= limit) break;
+      }
+      scanned += rows.length;
+      if (rows.length < 500) {
+        if (wrapped || out.length) break;
+        wrapped = true; // the end: once more from the start (stale songs)
+        [at, row] = [-1, -1];
+        this.#crawlFrom = [-1, -1];
+        continue;
+      }
+      [at, row] = [rows.at(-1).stored_at, rows.at(-1).r];
+    }
+    return out;
   }
+  #crawlFrom = [-1, -1];
 
   markCrawl(videoId, ok, error = null, now = Date.now()) {
     this.#sql(`INSERT INTO crawl(video_id,crawled_at,ok,error,up_next,related) VALUES(?,?,?,?,0,0)

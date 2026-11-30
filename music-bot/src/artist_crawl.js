@@ -16,6 +16,8 @@
 // archive queue keep growing; when no new artist is left, it re-fetches
 // pages older than [refreshMs] for new releases.
 
+import { PERSIAN_WEIGHT } from "./persian.js";
+
 const isObj = (v) => v && typeof v === "object";
 const runsOf = (x) => (Array.isArray(x?.runs) ? x.runs : []);
 const textOf = (x) => runsOf(x).map((r) => r?.text ?? "").join("") || x?.simpleText || "";
@@ -262,12 +264,14 @@ export class ArtistCrawler {
       this.catalog.saveArtistPage(id, { ...page, songs }, this.now());
       // Official videos on the page → their songs' video matches, no search needed.
       this.catalog.matchArtistVideos(id, page.videos || [], this.now());
+      // Persian artists' songs go to the front (persian.js).
+      const boost = this.catalog.isPersianArtist?.(id) ? PERSIAN_WEIGHT : 0;
       this.catalog.enqueue(
         // Not concerts, mixes or full albums (over 15 minutes).
         songs.filter((s) => !(s.durationS > MAX_SONG_S)).map((s) => s.videoId),
         "crawl",
         this.now(),
-        new Map(songs.map((s, i) => [s.videoId, crawlWeight(page.subscribers, i)])),
+        new Map(songs.map((s, i) => [s.videoId, boost + crawlWeight(page.subscribers, i)])),
       );
       if (++this.done % 100 === 0) {
         const st = this.catalog.artistPageStats(this.cutoff);

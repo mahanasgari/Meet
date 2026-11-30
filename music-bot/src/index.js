@@ -880,7 +880,8 @@ if (catalog) {
       transport: async (path, body) => {
         const r = await fetch(`${base}/ytm/${path}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${MUSIC_API_TOKEN}`, "X-MP-Hop": "1" },
+          // X-MP-Crawl: not a listener, so the page's songs aren't queued as "interest".
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${MUSIC_API_TOKEN}`, "X-MP-Hop": "1", "X-MP-Crawl": "1" },
           body: JSON.stringify({ context: { client: { clientName: "WEB_REMIX", clientVersion: "1.20250101.01.00", hl: "en" } }, ...body }),
           signal: AbortSignal.timeout(30_000),
         });
@@ -1093,6 +1094,39 @@ if (catalog) {
   };
   setTimeout(() => void seedPlaylists(), 25 * 60_000).unref();
   setInterval(() => void seedPlaylists(), 6 * 3600_000).unref();
+
+  // Persian music first (persian.js): daily, find the Persian artists, then
+  // move their waiting songs to the front, a few hundred artists at a time.
+  if (process.env.PERSIAN_FIRST !== "0") {
+    const persianPass = () => {
+      const t = Date.now();
+      const w = new Worker(new URL("./persian_worker.js", import.meta.url), {
+        workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
+      });
+      w.once("message", async (m) => {
+        if (!m.ok) return console.error("[persian]", m.error);
+        try {
+          catalog.setPersianArtists(m.list);
+          const why = {};
+          for (const [, r] of m.list) why[r] = (why[r] || 0) + 1;
+          const ids = m.list.map(([id]) => id);
+          let boosted = 0, added = 0;
+          for (let i = 0; i < ids.length; i += 200) {
+            const r = catalog.boostPersian(ids.slice(i, i + 200));
+            boosted += r.boosted;
+            added += r.added;
+            await new Promise((ok) => setTimeout(ok, 50)); // let requests through
+          }
+          console.log(`[persian] ${ids.length} artists (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ")}); ${boosted} waiting songs moved up, ${added} queued, in ${Math.round((Date.now() - t) / 1000)} s`);
+        } catch (e) {
+          console.error("[persian]", e.message);
+        }
+      });
+      w.once("error", (e) => console.error("[persian]", e.message));
+    };
+    setTimeout(persianPass, (Number(process.env.PERSIAN_FIRST_DELAY_S) || 600) * 1000).unref();
+    setInterval(persianPass, 24 * 3600_000).unref();
+  }
 }
 
 // In-house recommender (home only): friends' plays + co-listening + the
@@ -5768,7 +5802,9 @@ const server = http.createServer(async (req, res) => {
           text = await r.text();
         }
         sendMaybeGzip(req, res, status, text);
-        if (status === 200 && archive) setImmediate(() => queueInterest(ytmMatch[1], body, text));
+        // The artist crawl borrowing this server (X-MP-Crawl) is no listener: it
+        // queued ~80k "interest" songs a day ahead of what friends opened.
+        if (status === 200 && archive && req.headers["x-mp-crawl"] !== "1") setImmediate(() => queueInterest(ytmMatch[1], body, text));
       } catch {
         sendJson(res, 502, { error: "ytm_upstream_failed" });
       }

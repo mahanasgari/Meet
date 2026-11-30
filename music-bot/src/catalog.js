@@ -7,6 +7,7 @@ import { similarity, splitUploadTitle } from "./song_meta.js";
 import { dirname } from "node:path";
 import { normSearch, cleanTag } from "./search_text.js";
 import { MoodModel, MOOD_FELT, FELT_TAG } from "./mood_model.js";
+import { PERSIAN_WEIGHT } from "./persian.js";
 
 const MIN = 6e4;
 const HOUR = 36e5;
@@ -227,6 +228,8 @@ const MIGRATIONS = [
   // v26: the artist crawl never ends: once every known artist is fetched, it
   // re-fetches the oldest pages for new releases (oldest first, no scan).
   `CREATE INDEX IF NOT EXISTS artists_page_old ON artists(page_at) WHERE page_ok=1;`,
+  // v27: Persian artists (persian.js), found daily: their songs and pages go first.
+  `CREATE TABLE IF NOT EXISTS persian_artists (artist_id TEXT PRIMARY KEY, why TEXT, found_at INTEGER);`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
@@ -632,7 +635,22 @@ export class Catalog {
           .run(server, now + LEASE_MS, now, job.video_id);
         picked.push(job.video_id);
       };
-      for (const job of rows) take(job);
+      // Persian songs (crawl jobs weighted PERSIAN_WEIGHT+, see persian.js):
+      // after what listeners asked for, before prefetch and the rest of the crawl.
+      let persianDone = urgentOnly;
+      const takePersian = () => {
+        persianDone = true;
+        if (picked.length >= limit) return;
+        const rows = this.#sql(`SELECT * FROM jobs INDEXED BY jobs_crawl
+          WHERE reason='crawl' AND state='queued' AND weight>=? AND next_at<=?
+          ORDER BY weight DESC LIMIT ?`).all(PERSIAN_WEIGHT, now, (limit - picked.length) * 10 + 20);
+        for (const job of rows) take(job);
+      };
+      for (const job of rows) {
+        if (!persianDone && jobPriority(job.reason) >= jobPriority("prefetch")) takePersian();
+        take(job);
+      }
+      if (!persianDone) takePersian();
       if (picked.length < limit && !urgentOnly) {
         // Straight down the (reason, state, weight) index: stops after a few rows.
         const crawl = this.#sql(`SELECT * FROM jobs INDEXED BY jobs_crawl
@@ -1129,8 +1147,63 @@ export class Catalog {
 
   /** Artists known since before [cutoff] whose page hasn't been fetched. */
   nextArtistPages(limit = 1, cutoff = Date.now()) {
-    return this.#sql(`SELECT id FROM artists INDEXED BY artists_page_todo WHERE page_at IS NULL AND first_seen<=?
-      ORDER BY first_seen, rowid LIMIT ?`).all(cutoff, limit).map((r) => r.id);
+    // Persian artists first (persian.js).
+    const persian = this.#sql(`SELECT p.artist_id id FROM persian_artists p JOIN artists a ON a.id=p.artist_id
+      WHERE a.page_at IS NULL AND a.first_seen<=? LIMIT ?`).all(cutoff, limit).map((r) => r.id);
+    if (persian.length >= limit) return persian;
+    return [...persian, ...this.#sql(`SELECT id FROM artists INDEXED BY artists_page_todo WHERE page_at IS NULL AND first_seen<=?
+      ORDER BY first_seen, rowid LIMIT ?`).all(cutoff, limit).map((r) => r.id).filter((id) => !persian.includes(id))].slice(0, limit);
+  }
+
+  // ---- Persian artists (persian.js) ----
+
+  /** Replace the Persian artist list: [[id, why], ...]. */
+  setPersianArtists(list, now = Date.now()) {
+    this.#tx(() => {
+      this.#sql("DELETE FROM persian_artists").run();
+      const ins = this.#sql("INSERT OR IGNORE INTO persian_artists(artist_id,why,found_at) VALUES(?,?,?)");
+      for (const [id, why] of list) ins.run(id, why, now);
+    });
+  }
+
+  isPersianArtist(id) {
+    return !!this.#sql("SELECT 1 FROM persian_artists WHERE artist_id=?").get(id);
+  }
+
+  persianArtistIds() {
+    return this.#sql("SELECT artist_id FROM persian_artists").all().map((r) => r.artist_id);
+  }
+
+  /**
+   * Move these artists' waiting songs to the front: queued crawl/prefetch
+   * jobs become Persian crawl jobs (PERSIAN_WEIGHT + the artist's size), and
+   * known songs with no job yet (up to [maxS] long) are queued that way.
+   * One transaction per call: pass a few hundred artists at a time.
+   */
+  boostPersian(artistIds, now = Date.now(), { maxS = 900 } = {}) {
+    let boosted = 0, added = 0;
+    this.#tx(() => {
+      const artist = this.#sql("SELECT subscribers FROM artists WHERE id=?");
+      const songs = this.#sql(`SELECT sa.video_id, j.state, j.reason, j.weight, t.duration_s FROM song_artists sa
+        LEFT JOIN jobs j ON j.video_id=sa.video_id LEFT JOIN tracks t ON t.video_id=sa.video_id
+        WHERE sa.artist_id=?`);
+      const up = this.#sql("UPDATE jobs SET reason='crawl', weight=?, updated_at=? WHERE video_id=? AND state='queued'");
+      const ins = this.#sql(`INSERT OR IGNORE INTO jobs(video_id,state,reason,created_at,updated_at,weight)
+        VALUES(?, 'queued', 'crawl', ?, ?, ?)`);
+      for (const id of artistIds) {
+        const w = PERSIAN_WEIGHT + Math.round(100 * Math.log10((artist.get(id)?.subscribers || 0) + 10));
+        for (const s of songs.all(id)) {
+          if (s.state == null) {
+            if (s.duration_s > maxS) continue;
+            this.#ensureSong(s.video_id, now);
+            added += Number(ins.run(s.video_id, now, now, w).changes);
+          } else if (s.state === "queued" && (s.reason === "crawl" || s.reason === "prefetch") && s.weight < PERSIAN_WEIGHT) {
+            boosted += Number(up.run(w, now, s.video_id).changes);
+          }
+        }
+      }
+    });
+    return { boosted, added };
   }
 
   /** Fetched artist pages last fetched before [before], oldest first. */

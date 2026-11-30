@@ -864,11 +864,12 @@ export class Catalog {
   baleBacklog(channel, limit = 10, maxBytes = 20 * 1024 * 1024, cursor = null) {
     const at = cursor?.at ?? -1;
     const rowid = cursor?.rowid ?? -1;
+    // Row value: walks the index from the cursor (an OR form scanned all of it, ~1.5 s).
     return this.#sql(`SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
-      WHERE (stored_at > ? OR (stored_at = ? AND rowid > ?)) AND status='stored' AND tg_msg_id IS NOT NULL
+      WHERE (stored_at, rowid) > (?, ?) AND status='stored' AND tg_msg_id IS NOT NULL
       AND tg_size > 0 AND tg_size <= ?
       AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='song' AND b.video_id=s.video_id AND b.channel=?)
-      ORDER BY stored_at, rowid LIMIT ?`).all(at, at, rowid, maxBytes, String(channel), limit)
+      ORDER BY stored_at, rowid LIMIT ?`).all(at, rowid, maxBytes, String(channel), limit)
       .map((r) => ({ kind: "song", videoId: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, cursor: { at: r.stored_at, rowid: r.rowid } }));
   }
 
@@ -1917,8 +1918,10 @@ export class Catalog {
         const rows = [];
         for (let i = 0; i < ids.length; i += 500) {
           const part = ids.slice(i, i + 500);
+          // +s.status: look the ids up by key. Past ~30 ids SQLite chose the
+          // status index instead, walking every stored song (2-5 s on home).
           rows.push(...this.#sql(`SELECT s.video_id, s.duration_s, s.plays FROM songs s
-            WHERE s.video_id IN (${part.map(() => "?").join(",")}) AND s.status = 'stored'
+            WHERE s.video_id IN (${part.map(() => "?").join(",")}) AND +s.status = 'stored'
               AND (s.duration_s IS NULL OR s.duration_s <= ?)
               AND NOT EXISTS (SELECT 1 FROM song_analysis x WHERE x.video_id = s.video_id)`).all(...part, ANALYSIS_MAX_S));
         }

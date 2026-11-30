@@ -1127,8 +1127,21 @@ if (catalog) {
       });
       w.once("error", (e) => console.error("[persian]", e.message));
     };
-    setTimeout(persianPass, (Number(process.env.PERSIAN_FIRST_DELAY_S) || 600) * 1000).unref();
-    setInterval(persianPass, 24 * 3600_000).unref();
+    // It reads the whole catalog (~9 min of heavy disk reads that slow the
+    // server's own queries): daily at a quiet hour (PERSIAN_HOUR_UTC, default
+    // 01:00 = 04:30 in Tehran); right after start only if no list yet.
+    if (!catalog.db.prepare("SELECT 1 FROM persian_artists LIMIT 1").get()) {
+      setTimeout(persianPass, (Number(process.env.PERSIAN_FIRST_DELAY_S) || 600) * 1000).unref();
+    }
+    const hour = Number(process.env.PERSIAN_HOUR_UTC ?? 1);
+    const untilHour = () => {
+      const d = new Date();
+      d.setUTCHours(hour, 0, 0, 0);
+      if (d <= new Date()) d.setUTCDate(d.getUTCDate() + 1);
+      return d - Date.now();
+    };
+    const daily = () => setTimeout(() => { persianPass(); daily(); }, untilHour()).unref();
+    daily();
   }
 }
 

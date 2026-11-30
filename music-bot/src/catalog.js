@@ -1180,7 +1180,9 @@ export class Catalog {
   /** Artists known since before [cutoff] whose page hasn't been fetched. */
   nextArtistPages(limit = 1, cutoff = Date.now()) {
     // Persian artists first (persian.js).
-    const persian = this.#sql(`SELECT p.artist_id id FROM persian_artists p JOIN artists a ON a.id=p.artist_id
+    // CROSS JOIN: walk the (short) Persian list, not every artist without a
+    // page (a plain JOIN took 721 ms on home, every 8 s).
+    const persian = this.#sql(`SELECT p.artist_id id FROM persian_artists p CROSS JOIN artists a ON a.id=p.artist_id
       WHERE a.page_at IS NULL AND a.first_seen<=? LIMIT ?`).all(cutoff, limit).map((r) => r.id);
     if (persian.length >= limit) return persian;
     return [...persian, ...this.#sql(`SELECT id FROM artists INDEXED BY artists_page_todo WHERE page_at IS NULL AND first_seen<=?

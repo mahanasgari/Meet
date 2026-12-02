@@ -74,3 +74,13 @@ test("registerOpen and google link", () => {
     /google_taken/,
   );
 });
+
+test("admin sets a password without the current one", () => {
+  const s = store();
+  s.signup({ username: "erin", password: "password1", uid: U });
+  assert.throws(() => s.adminSetPassword({ username: "nobody", newPassword: "password2" }), /no_account/);
+  assert.throws(() => s.adminSetPassword({ username: "erin", newPassword: "short" }), /bad_password/);
+  s.adminSetPassword({ username: " Erin ", newPassword: "password2" });
+  assert.equal(s.login({ username: "erin", password: "password1" }), null);
+  assert.equal(s.login({ username: "erin", password: "password2" }), U);
+});

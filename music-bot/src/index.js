@@ -4335,6 +4335,22 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "not_here" });
         return;
       }
+      // Admin: set a user's password (master token only; see set_password_cli.mjs).
+      if (req.method === "POST" && sub === "admin/password") {
+        if (!isMasterToken(req)) {
+          sendJson(res, 403, { error: "forbidden" });
+          return;
+        }
+        const body = await readBody(req, 8_000).catch(() => ({}));
+        try {
+          accounts.adminSetPassword({ username: body.username, newPassword: body.password });
+          console.log(`[accounts] admin set the password of ${String(body.username).slice(0, 40)}`);
+          sendJson(res, 200, { ok: true });
+        } catch (e) {
+          sendJson(res, 400, { error: e.message });
+        }
+        return;
+      }
       if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "link/google"].includes(sub)) {
         if (!accountLimiter.hit(clientIp(req))) {
           sendJson(res, 429, { error: "too_many_attempts" });

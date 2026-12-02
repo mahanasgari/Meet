@@ -161,6 +161,22 @@ export class AccountStore {
     return true;
   }
 
+  /**
+   * Admin: set a user's password without the current one (a friend locked
+   * out with no recovery code). Master token only (POST /account/admin/password).
+   */
+  adminSetPassword({ username, newPassword }) {
+    const u = this.data.users[cleanName(username)];
+    if (!u) throw new Error("no_account");
+    const pw = String(newPassword ?? "");
+    if (pw.length < 8 || pw.length > 200) throw new Error("bad_password");
+    const salt = randomBytes(16).toString("hex");
+    u.salt = salt;
+    u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
+    this.#save();
+    return true;
+  }
+
   /** Issue a new recovery code; old one stops working. Shown once. */
   rotateRecovery({ uid, password }) {
     const name = this.usernameOf(uid);

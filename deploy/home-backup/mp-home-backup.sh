@@ -1,6 +1,7 @@
 #!/bin/bash
 # Nightly on Germany (home since 2026-11): the real home data -> private
-# Telegram backup channel, plus the last 2 copies kept here.
+# Telegram backup channel and bl-store (Iran, 500 GB; keeps 14 nights).
+# Nothing stays on Germany's small disk.
 #
 #   catalog-<stamp>.db.zst   the song catalog (consistent copy, checked)
 #   data-<stamp>.tar.zst     accounts, users, invites, shared docs, explore,
@@ -18,8 +19,8 @@ CHANNEL=${MP_BACKUP_TG_CHANNEL:--1004441859458}
 C=music-bot
 V=/var/lib/docker/volumes/music_shares/_data
 W=$V/dbbak                       # = /shares/dbbak inside the container
-KEEP_DIR=/root/mp-home-backups
-KEEP=2
+STORE=root@109.122.251.51          # bl-store: forced command mp-store-receive.sh
+STORE_KEY=/root/.ssh/mp_store_ed25519
 STATUS=$V/monitor/backup.json
 LOG=/var/log/mp-home-backup.log
 STAMP=$(date -u +%Y%m%d-%H%M%S)
@@ -29,8 +30,7 @@ FILES=""
 say() { echo "$(date -u '+%F %T') $*"; }
 
 status() { # <true|false> <detail>
-  local kept
-  kept=$(ls "$KEEP_DIR" 2>/dev/null | grep -c '^catalog-' || true)
+  local kept=0
   python3 -I -c 'import json,sys,datetime
 ok,b,f,k,d=sys.argv[1:6]
 print(json.dumps({"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -106,12 +106,13 @@ for f in "$CAT" "$DATA"; do
   echo "$out" | grep -q '^SENT' || fail "Telegram upload of $(basename "$f"): $out"
 done
 
-# 5. Keep the last $KEEP nights here too.
-mkdir -p "$KEEP_DIR"; chmod 700 "$KEEP_DIR"
-mv "$CAT" "$DATA" "$KEEP_DIR/"
-ls -1 "$KEEP_DIR"/catalog-*.db.zst | sort | head -n -"$KEEP" | while read -r old; do
-  s=${old##*/catalog-}; s=${s%.db.zst}
-  rm -f "$old" "$KEEP_DIR/data-$s.tar.zst"
+# 5. To bl-store (keeps 14 nights), then nothing left here.
+for f in "$CAT" "$DATA"; do
+  out=$(ssh -i "$STORE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 \
+    "$STORE" "$(basename "$f")" < "$f" 2>&1 | tail -1)
+  say "bl-store: $out"
+  echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$f"): $out"
+  rm -f "$f"
 done
 
 status true ""

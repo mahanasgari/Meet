@@ -503,6 +503,15 @@ export class Archive {
     } catch (e) {
       this.log.error("[archive] claim:", e.message);
     }
+    // YouTube won't give this one (18+, removed): home found another archived
+    // copy of the same song (Catalog.standInFor), so that plays instead.
+    if (c?.action === "unavailable" && c.standIn?.msgId && c.standIn.videoId) {
+      res.setHeader("X-MP-Stand-In", c.standIn.videoId);
+      if (await this.serveFromTelegram(req, res, c.standIn.videoId, c.standIn)) {
+        this.play(c.standIn.videoId, "telegram", req);
+        return true;
+      }
+    }
     if (c?.action === "stored" && c.song?.msgId) {
       if (await this.serveFromTelegram(req, res, id, c.song)) {
         this.play(id, "telegram", req);

@@ -291,6 +291,19 @@ const JOB_ORDER = ["play", "retry", "next", "interest", "prefetch", "crawl"];
 const JOB_PRIORITY = `CASE reason ${JOB_ORDER.map((r, i) => `WHEN '${r}' THEN ${i >= 1 ? i - 1 : 0}`).join(" ")} ELSE 9 END`;
 const jobPriority = (reason) => Math.max(0, JOB_ORDER.indexOf(reason) - 1);
 
+/**
+ * A song's title without "(feat. ...)", "[Official Video]", "ft ..." or the
+ * artist's own name ("Artist - Title", "Title - Artist"), for comparing copies.
+ */
+export function baseTitle(title, artistNames = new Set()) {
+  const s = String(title ?? "").replace(/[([{【].*?[)\]}】]/g, " ").replace(/[([{].*$/, " ");
+  const parts = s.split(/\s[-–—|:]\s|\s[-–—]|[-–—]\s/)
+    .map((p) => normSearch(p.replace(/\b(ft|feat|featuring|prod|by)\b.*$/i, " ")))
+    .filter(Boolean);
+  const kept = parts.filter((p) => !artistNames.has(p));
+  return (kept[0] ?? parts[0] ?? "").trim();
+}
+
 const OTHER_VERSION_RE = /\b(live|unplugged|acoustic|remix|cover|karaoke|teaser|trailer|behind the scenes)\b|لایو|آنپلاگد|ریمیکس|کاور|تیزر/i;
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
@@ -464,6 +477,65 @@ export class Catalog {
     return this.#song(this.#sql("SELECT * FROM songs WHERE video_id=?").get(videoId));
   }
 
+  /**
+   * An archived copy of the same song, for one YouTube won't give (18+,
+   * removed): same artist, same title once "(feat. ...)", "[Official ...]"
+   * and the artist's name are taken out, length within 5 s, and not a
+   * live/remix/cover unless the song itself is one. Closest length wins.
+   */
+  standInFor(videoId, now = Date.now()) {
+    // ~100 ms of lookups: remembered an hour per song (it's asked on every play).
+    const hit = this.#standIns.get(videoId);
+    if (hit && now - hit.at < 3600_000) return hit.song;
+    const song = this.#findStandIn(videoId);
+    if (this.#standIns.size > 500) this.#standIns.clear();
+    this.#standIns.set(videoId, { at: now, song });
+    return song;
+  }
+  #standIns = new Map();
+
+  #findStandIn(videoId) {
+    const me = this.#sql(`SELECT s.title, s.artist, s.duration_s, t.title t_title, t.artists_json, t.duration_s t_dur
+      FROM songs s LEFT JOIN tracks t ON t.video_id=s.video_id WHERE s.video_id=?`).get(videoId)
+      ?? this.#sql("SELECT NULL title, NULL artist, NULL duration_s, title t_title, artists_json, duration_s t_dur FROM tracks WHERE video_id=?").get(videoId);
+    if (!me) return null;
+    const artists = parse(me.artists_json, []);
+    const names = new Set([me.artist, ...artists.map((a) => a?.name)].filter(Boolean).map((n) => normSearch(n)));
+    const ids = new Set([
+      ...artists.map((a) => a?.id).filter(Boolean),
+      ...this.#sql("SELECT artist_id FROM song_artists WHERE video_id=?").all(videoId).map((r) => r.artist_id),
+    ]);
+    const title = me.t_title || me.title;
+    const want = baseTitle(title, names);
+    if (want.length < 2) return null;
+    const dur = me.duration_s ?? me.t_dur;
+    const other = OTHER_VERSION_RE.test(title || "");
+    const seen = new Set([videoId]);
+    let best = null;
+    const consider = (r) => {
+      if (seen.has(r.video_id)) return;
+      seen.add(r.video_id);
+      if (r.status !== "stored" || !r.tg_msg_id) return;
+      const t = r.t_title || r.title;
+      if (!t || OTHER_VERSION_RE.test(t) !== other) return;
+      if (baseTitle(t, names) !== want) return;
+      const d = r.duration_s ?? r.t_dur;
+      const diff = dur != null && d != null ? Math.abs(d - dur) : 0;
+      if (diff > 5) return;
+      if (!best || diff < best.diff) best = { id: r.video_id, diff };
+    };
+    const cols = `s.video_id, s.status, s.tg_msg_id, s.title, s.duration_s, t.title t_title, t.duration_s t_dur`;
+    for (const id of ids) {
+      for (const r of this.#sql(`SELECT ${cols} FROM song_artists sa JOIN songs s ON s.video_id=sa.video_id
+        LEFT JOIN tracks t ON t.video_id=s.video_id WHERE sa.artist_id=? LIMIT 3000`).all(id)) consider(r);
+    }
+    for (const n of new Set([me.artist, ...artists.map((a) => a?.name)].filter(Boolean))) {
+      for (const r of this.#sql(`SELECT ${cols} FROM songs s LEFT JOIN tracks t ON t.video_id=s.video_id
+        WHERE s.artist=? LIMIT 3000`).all(n)) consider(r);
+    }
+    return best ? { ...this.lookup(best.id), standInFor: videoId } : null;
+  }
+
   /** Which of [videoIds] are stored in the channel (at most 200 asked). */
   archivedIds(videoIds) {
     const ids = [...new Set(videoIds)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 200);
@@ -528,7 +600,8 @@ export class Catalog {
       this.#reap(now);
       const song = this.lookup(videoId);
       if (song?.status === "stored") return { action: "stored", song };
-      if (song?.status === "unavailable") return { action: "unavailable" };
+      // YouTube won't give it (18+, removed): another archived copy of the same song plays instead.
+      if (song?.status === "unavailable") return { action: "unavailable", standIn: this.standInFor(videoId) };
       const job = this.#sql("SELECT * FROM jobs WHERE video_id=?").get(videoId);
       if (job?.state === "running" && job.lease_until > now && job.server !== server) {
         return { action: "wait", server: job.server };

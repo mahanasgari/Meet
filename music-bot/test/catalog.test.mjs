@@ -39,7 +39,7 @@ test("claim: stored and unavailable short-circuit", () => {
   assert.equal(r.action, "stored");
   assert.equal(r.song.msgId, 5);
   c.failed("b", "s1", "gone", { unavailable: true }, NOW);
-  assert.deepEqual(c.claim("b", "s2", NOW), { action: "unavailable" });
+  assert.deepEqual(c.claim("b", "s2", NOW), { action: "unavailable", standIn: null });
   c.close();
 });
 

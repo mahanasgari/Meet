@@ -3,7 +3,10 @@
 # Telegram backup channel and bl-store (Iran, 500 GB; keeps 14 nights).
 # Nothing stays on Germany's small disk.
 #
-#   catalog-<stamp>.db.zst   the song catalog (consistent copy, checked)
+#   catalog-<stamp>.tar.zst  the song catalog: catalog.db + catalog.db-wal,
+#                            read while a read transaction holds them steady
+#                            (no full copy on Germany's disk); bl-store
+#                            unpacks and checks it
 #   data-<stamp>.tar.zst     accounts, users, invites, shared docs, explore,
 #                            song links, monitor alerts, usage/metrics
 #
@@ -11,7 +14,9 @@
 # thumbnails (rebuilt), app/ and web/ (republished by scripts/release.sh)
 # and youtube_cookies.txt (a login secret).
 #
-# Restore: zstd -d catalog-*.db.zst -o catalog.db ; zstd -dc data-*.tar.zst | tar -x
+# Restore: zstd -dc catalog-*.tar.zst | tar -x  (catalog.db + catalog.db-wal:
+#          SQLite replays the WAL on first open; keep both files together)
+#          zstd -dc data-*.tar.zst | tar -x
 # Writes monitor/backup.json: the panel and the bot alert on a failure or
 # when the last backup is over 26 h old.
 set -Eeo pipefail
@@ -41,40 +46,50 @@ print(json.dumps({"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y
 fail() { say "FAILED: $*"; status false "$*"; exit 1; }
 cleanup() {
   rm -rf "$W"
-  docker exec -u 0 "$C" rm -f /app/tg-upload.mjs /app/mp-snap.mjs 2>/dev/null || true
+  docker exec -u 0 "$C" rm -f /app/tg-upload.mjs /app/mp-hold.mjs 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'fail "step failed (line $LINENO): $BASH_COMMAND"' ERR
 
 say "start $STAMP"
 docker inspect -f '{{.State.Running}}' "$C" | grep -q true || fail "music-bot is not running"
-# Room for the catalog copy plus the compressed files.
-need=$(( $(stat -c %s "$V/catalog/catalog.db") * 13 / 10 + 1024 * 1024 * 1024 ))
+# Room for the compressed files only (about a quarter of the catalog).
+need=$(( $(stat -c %s "$V/catalog/catalog.db") * 4 / 10 + 1024 * 1024 * 1024 ))
 free=$(( $(stat -f -c '%a*%S' "$V" ) ))
 [ "$free" -gt "$need" ] || fail "not enough disk: $((free >> 20)) MB free, need $((need >> 20)) MB"
 
 rm -rf "$W"; mkdir -p "$W"; chown 1000:1000 "$W"
 
-# 1. Consistent catalog copy (SQLite online backup: the bot keeps running),
-#    then a check, in the container's own Node.
-cat > "$W/mp-snap.mjs" <<'JS'
-import { DatabaseSync, backup } from "node:sqlite";
-const src = new DatabaseSync("/shares/catalog/catalog.db", { readOnly: true });
-await backup(src, "/shares/dbbak/catalog.db", { rate: 256 });
-src.close();
-const d = new DatabaseSync("/shares/dbbak/catalog.db");
-d.exec("PRAGMA journal_mode=DELETE");
-const check = d.prepare("PRAGMA quick_check").get().quick_check;
+# 1. The catalog, without a copy on this disk: a read transaction in the
+#    container's own Node holds a snapshot, so WAL frames up to it stay in
+#    catalog.db-wal (a checkpoint only writes pages the WAL still has, and the
+#    WAL can't restart under a reader). The two files read together replay to
+#    that snapshot or later. A frame cut off at the end is ignored by SQLite.
+cat > "$W/mp-hold.mjs" <<'JS'
+import { DatabaseSync } from "node:sqlite";
+const d = new DatabaseSync("/shares/catalog/catalog.db");
+d.exec("BEGIN");
 const songs = d.prepare("SELECT COUNT(*) n FROM songs").get().n;
 const stored = d.prepare("SELECT COUNT(*) n FROM songs WHERE status='stored'").get().n;
-d.close();
-console.log(`quick_check ${check} songs ${songs} stored ${stored}`);
+console.log(`held songs ${songs} stored ${stored}`);
+process.stdin.resume();
+process.stdin.on("end", () => { d.exec("COMMIT"); d.close(); process.exit(0); });
 JS
-docker cp "$W/mp-snap.mjs" "$C:/app/mp-snap.mjs"
-rm -f "$W/mp-snap.mjs"
-check=$(docker exec "$C" nice node /app/mp-snap.mjs 2>&1 | grep -v Experimental | tail -1)
-say "$check"
-echo "$check" | grep -q "quick_check ok" || fail "catalog copy check: $check"
+docker cp "$W/mp-hold.mjs" "$C:/app/mp-hold.mjs"
+rm -f "$W/mp-hold.mjs"
+CAT=$W/catalog-$STAMP.tar.zst
+coproc HOLD { docker exec -i "$C" node /app/mp-hold.mjs 2>/dev/null; }
+read -r -t 120 held <&"${HOLD[0]}" || held=""
+case "$held" in held\ *) ;; *) fail "catalog hold did not start: $held" ;; esac
+check="quick_check ok ${held#held }"
+say "catalog held: ${held#held }"
+files=(catalog.db); [ -f "$V/catalog/catalog.db-wal" ] && files+=(catalog.db-wal)
+# tar exit 1 = "file changed as we read it" (the WAL grows): expected.
+{ tar -C "$V/catalog" --warning=no-file-changed -cf - "${files[@]}" || [ $? -le 1 ]; } \
+  | nice ionice -c3 zstd -q -10 -T2 -o "$CAT"
+hold_in=${HOLD[1]}; exec {hold_in}>&-
+wait "$HOLD_PID" 2>/dev/null || true
+docker exec -u 0 "$C" rm -f /app/mp-hold.mjs 2>/dev/null || true
 
 # 2. The small data files that exist.
 items=()
@@ -84,10 +99,7 @@ done
 tar -C "$V" -cf "$W/data.tar" --exclude='monitor/*.tmp' "${items[@]}"
 
 # 3. Compress.
-CAT=$W/catalog-$STAMP.db.zst
 DATA=$W/data-$STAMP.tar.zst
-nice ionice -c3 zstd -q -10 -T2 "$W/catalog.db" -o "$CAT"
-rm -f "$W/catalog.db"
 nice zstd -q -10 "$W/data.tar" -o "$DATA"
 rm -f "$W/data.tar"
 chown 1000:1000 "$CAT" "$DATA"
@@ -112,6 +124,8 @@ for f in "$CAT" "$DATA"; do
     "$STORE" "$(basename "$f")" < "$f" 2>&1 | tail -1)
   say "bl-store: $out"
   echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$f"): $out"
+  # bl-store unpacks the catalog and checks it (its disk has room).
+  case "$out" in *check=FAILED*) fail "catalog check on bl-store: $out" ;; esac
   rm -f "$f"
 done
 

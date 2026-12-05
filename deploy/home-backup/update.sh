@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Puts the current backup scripts in place (after install-store.sh ran once)
+# and runs one backup now; prints its log when done.
+set -euo pipefail
+cd "$(dirname "$0")"
+scp -q mp-store-receive.sh bl-store:/usr/local/bin/mp-store-receive.sh
+scp -q mp-catalog-check.py bl-store:/usr/local/lib/mp-catalog-check.py
+ssh bl-store 'chmod 755 /usr/local/bin/mp-store-receive.sh; chmod 644 /usr/local/lib/mp-catalog-check.py'
+scp -q mp-home-backup.sh bl-de:/usr/local/bin/mp-home-backup.sh
+ssh bl-de 'chmod 755 /usr/local/bin/mp-home-backup.sh; setsid -f /usr/local/bin/mp-home-backup.sh </dev/null >/dev/null 2>&1; echo "   backup started (about 15 min): ssh bl-de tail /var/log/mp-home-backup.log"'

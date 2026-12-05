@@ -123,37 +123,65 @@ test("backfill copies old lastfm and analysis rows in windows, remembers progres
   assert.ok(JSON.parse(cat.db.prepare("SELECT value FROM meta WHERE key='song_tags_backfill'").get().value).d);
 });
 
-const odesliBody = { pageUrl: "https://song.link/y/abc", linksByPlatform: {
-  spotify: { url: "https://open.spotify.com/track/1" }, appleMusic: { url: "https://music.apple.com/x" },
-  youtube: { url: "https://youtube.com/watch?v=a" }, napster: { url: "https://n" } } };
+// "Listen on" links: exact Deezer / Apple when a free lookup finds the song,
+// search pages for the rest, YouTube always.
+const linkFetch = (calls, { deezer = [], apple = [] } = {}) => async (url) => {
+  calls.push(url);
+  if (url.includes("api.deezer.com")) return res(200, { data: deezer });
+  if (url.includes("itunes.apple.com")) return res(200, { results: apple });
+  return res(404, {});
+};
 
-test("odesli: fetch, cache 30 days, empty on 404, no key", async () => {
+test("song links: exact Deezer and Apple when they match, search pages otherwise, cached 30 days", async () => {
   const cat = seeded(), c = clock(), calls = [];
-  const f = async (url) => { calls.push(new URL(url)); return url.includes(B) ? res(404, {}) : res(200, odesliBody); };
+  const f = linkFetch(calls, {
+    deezer: [{ title: "Seed Song", artist: { name: "Art" }, duration: 101, link: "https://www.deezer.com/track/7" }],
+    apple: [{ trackName: "Another Song", artistName: "Someone", trackTimeMillis: 300000, trackViewUrl: "https://music.apple.com/us/album/x/1?i=2&uo=4" }],
+  });
   const s = new SongLinks({ catalog: cat, fetch: f, sleep: c.sleep, now: c.now });
   const r = await s.get(A);
-  assert.equal(r.pageUrl, "https://song.link/y/abc");
-  assert.deepEqual(Object.keys(r.links).sort(), ["appleMusic", "spotify", "youtube"]);
-  assert.equal(calls[0].searchParams.get("url"), `https://music.youtube.com/watch?v=${A}`);
-  assert.equal(calls[0].searchParams.get("key"), null);
+  assert.equal(r.links.deezer, "https://www.deezer.com/track/7");
+  assert.equal(r.links.appleMusic, undefined); // a different song is not linked
+  assert.equal(r.links.youtube, `https://www.youtube.com/watch?v=${A}`);
+  assert.equal(r.links.spotify, "https://open.spotify.com/search/Art%20Seed%20Song");
+  assert.deepEqual(r.search.sort(), ["amazonMusic", "soundcloud", "spotify", "tidal"]);
+  assert.equal(calls.length, 2);
   await s.get(A);
-  assert.equal(calls.length, 1); // cached
+  assert.equal(calls.length, 2); // cached
   c.t += 31 * DAY;
   await s.get(A);
-  assert.equal(calls.length, 2); // expired
-  assert.deepEqual((await s.get(B)).links, {});
-  await s.get(B);
-  assert.equal(calls.length, 3); // empty result cached too
+  assert.equal(calls.length, 4); // expired
 });
 
-test("odesli: calls are 6 s apart; too long a queue gives busy", async () => {
+test("song links: known Deezer / iTunes ids are used without asking; old song.link answers kept", async () => {
+  const cat = seeded(), c = clock(), calls = [];
+  cat.db.prepare("INSERT INTO song_info(video_id, deezer_id, itunes_id, checked_at) VALUES(?,?,?,?)").run(A, 55, 66, 1);
+  const s = new SongLinks({ catalog: cat, fetch: linkFetch(calls), sleep: c.sleep, now: c.now });
+  const r = await s.get(A);
+  assert.equal(r.links.deezer, "https://www.deezer.com/track/55");
+  assert.equal(r.links.appleMusic, "https://music.apple.com/us/song/66");
+  assert.equal(calls.length, 0);
+  cat.saveLinksExt(B, "https://song.link/y/b", { spotify: "https://open.spotify.com/track/1" }, c.now());
+  assert.deepEqual(await s.get(B), { pageUrl: "https://song.link/y/b", links: { spotify: "https://open.spotify.com/track/1" }, search: [] });
+});
+
+test("song links: a failed lookup isn't cached; lookups are paced, too long a queue gives busy", async () => {
   const cat = seeded(), c = clock(), at = [];
-  const f = async () => { at.push(c.t); return res(200, odesliBody); };
-  const s = new SongLinks({ catalog: cat, fetch: f, sleep: c.sleep, now: c.now });
-  const ids = ["a", "b", "c", "d"].map((x) => x.repeat(11));
-  const first = [s.get(ids[0]), s.get(ids[1]), s.get(ids[2]), s.get(ids[3])]; // waits 0, 6, 12, 18 s
-  await assert.rejects(s.get("e".repeat(11)), (e) => e instanceof OdesliBusy); // would wait 24 s
-  await Promise.all(first);
-  assert.equal(at.length, 4);
-  for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] >= 6000);
+  let fail = true;
+  const f = async (url) => {
+    at.push(c.t);
+    if (fail) return res(500, {});
+    return url.includes("deezer") ? res(200, { data: [] }) : res(200, { results: [] });
+  };
+  const s = new SongLinks({ catalog: cat, fetch: f, sleep: c.sleep, now: c.now, maxWaitMs: 1500 });
+  const r = await s.get(A);
+  assert.ok(r.links.youtube);
+  assert.equal(cat.linksExt(A), null);
+  fail = false;
+  await s.get(A);
+  assert.ok(cat.linksExt(A));
+  for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] >= 1000);
+  const many = [B, C, "d".repeat(11)].map((v) => s.get(v).catch((e) => e));
+  const out = await Promise.all(many);
+  assert.ok(out.some((x) => x instanceof OdesliBusy));
 });

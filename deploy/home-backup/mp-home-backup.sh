@@ -138,7 +138,7 @@ done
 
 # 5. To bl-store (keeps 14 nights), then nothing left here.
 for f in "$CAT" "$DATA"; do
-  out=$(ssh -i "$STORE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 \
+  out=$(ssh -i "$STORE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
     "$STORE" "$(basename "$f")" < "$f" 2>&1 | tail -1)
   say "bl-store: $out"
   echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$f"): $out"

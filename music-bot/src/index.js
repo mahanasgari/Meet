@@ -51,6 +51,8 @@ import { moodShelf, isMood } from "./mood_songs.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
+import { handleUploads } from "./upload_routes.js";
+import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
 import {
@@ -786,6 +788,15 @@ const archive = ARCHIVE_ON
     })
   : null;
 archive?.start();
+// Listeners' own songs: home only, kept in the archive's channel.
+const uploads = catalog && archive
+  ? new Uploads({
+      dir: joinPath(SHARES, "uploads"),
+      store: { uploadAudio: (p, m) => archive.tg.uploadAudio(p, m), delete: (id) => archive.tg.delete(id) },
+      ffmpeg: FFMPEG_BIN,
+      ffprobe: process.env.FFPROBE_PATH || "ffprobe",
+    })
+  : null;
 if (baleStore) console.log(`[archive] bale secondary store on channel ${process.env.BALE_STORE_CHANNEL}`);
 
 if (catalog) {
@@ -4003,7 +4014,9 @@ const server = http.createServer(async (req, res) => {
         isMaster: isMasterToken(req),
         ip: clientIp(req),
         fallback: local,
-        timeoutMs: local ? 12_000 : 30_000,
+        timeoutMs: local ? 12_000 : url.pathname === "/uploads" ? 300_000 : 30_000,
+        // A song upload (60 MB at most) is passed on whole.
+        ...(url.pathname === "/uploads" && req.method === "POST" ? { bodyLimit: 64 * 1024 * 1024 } : {}),
       });
       if (sent) return;
       catalog = replica;
@@ -4689,6 +4702,13 @@ const server = http.createServer(async (req, res) => {
     // workers (MUSIC_API_TOKEN).
     if (url.pathname.startsWith("/analysis/")) {
       await handleAnalysis({ req, res, url, catalog, archive, isMaster: isMasterToken(req), readBody, sendJson });
+      return;
+    }
+
+    // --- Listeners' own songs (home only; mirrors forward these).
+    if (url.pathname === "/uploads" || url.pathname.startsWith("/uploads/")) {
+      if (!requireApiToken(req, res)) return;
+      await handleUploads({ req, res, url, uploads, archive, uid: req.mpUser || null, readBody, sendJson });
       return;
     }
 

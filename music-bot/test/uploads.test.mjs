@@ -1,0 +1,130 @@
+import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
+import { createReadStream, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import { Uploads, nameToTitle } from "../src/uploads.js";
+import { handleUploads } from "../src/upload_routes.js";
+
+const work = mkdtempSync(join(tmpdir(), "up-"));
+const tone = (name, secs, extra = []) => {
+  const f = join(work, name);
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=440:duration=${secs}`, ...extra, f]);
+  return f;
+};
+const MP3 = tone("song.mp3", 12, ["-metadata", "title=Khalij", "-metadata", "artist=Ebi", "-metadata", "album=Live", "-b:a", "128k"]);
+const FLAC = tone("lossless.flac", 12);
+const SHORT = tone("blip.mp3", 3);
+const TEXT = join(work, "notes.mp3");
+writeFileSync(TEXT, "not a song at all ".repeat(200));
+
+function fakeStore() {
+  const s = { uploads: [], deleted: [], next: 100 };
+  s.uploadAudio = async (path, meta) => {
+    s.uploads.push({ path, meta, exists: existsSync(path) });
+    return { msgId: s.next++, size: 5000, mime: path.endsWith(".m4a") ? "audio/mp4" : "audio/mpeg" };
+  };
+  s.delete = async (id) => s.deleted.push(id);
+  return s;
+}
+const open = (store, limits) => new Uploads({ dir: mkdtempSync(join(tmpdir(), "upd-")), store, log: { error() {} }, ...(limits ? { limits } : {}) });
+
+test("nameToTitle: Artist - Title from the file name", () => {
+  assert.deepEqual(nameToTitle("Ebi - Khalij.mp3"), { artist: "Ebi", title: "Khalij" });
+  assert.deepEqual(nameToTitle("C:\\Music\\my_song.flac"), { artist: null, title: "my song" });
+});
+
+test("an mp3 is kept as is, with its tags; the same file again is the same song", async () => {
+  const store = fakeStore();
+  const u = open(store);
+  const a = await u.add("user1", createReadStream(MP3), { filename: "x.mp3" });
+  assert.equal(a.existed, false);
+  assert.match(a.song.id, /^up_[a-f0-9]{12}$/);
+  assert.equal(a.song.title, "Khalij");
+  assert.equal(a.song.artist, "Ebi");
+  assert.equal(a.song.album, "Live");
+  assert.ok(a.song.durationS > 11 && a.song.durationS < 13);
+  assert.equal(a.song.visibility, "private");
+  assert.equal(store.uploads.length, 1);
+  assert.ok(store.uploads[0].path.endsWith("/in"));
+  const again = await u.add("user1", createReadStream(MP3), { filename: "x.mp3" });
+  assert.equal(again.existed, true);
+  assert.equal(again.song.id, a.song.id);
+  assert.equal(store.uploads.length, 1);
+  // Another listener, same file: own song, no second channel upload.
+  const b = await u.add("user2", createReadStream(MP3), { title: "My title" });
+  assert.notEqual(b.song.id, a.song.id);
+  assert.equal(b.song.title, "My title");
+  assert.equal(store.uploads.length, 1);
+  assert.equal(u.get(b.song.id).tg_msg_id, u.get(a.song.id).tg_msg_id);
+  // Owners only.
+  assert.equal(u.canPlay(a.song.id, "user1"), true);
+  assert.equal(u.canPlay(a.song.id, "user2"), false);
+  assert.deepEqual(u.list("user1").songs.map((s) => s.id), [a.song.id]);
+  // Deleting one copy keeps the channel message while the other listener has it.
+  assert.equal(await u.remove("user2", a.song.id), false);
+  assert.equal(await u.remove("user1", a.song.id), true);
+  assert.deepEqual(store.deleted, []);
+  assert.equal(await u.remove("user2", b.song.id), true);
+  assert.deepEqual(store.deleted, [100]);
+  u.close();
+});
+
+test("flac becomes AAC; the file name gives the title without tags", async () => {
+  const store = fakeStore();
+  const u = open(store);
+  const { song } = await u.add("u", createReadStream(FLAC), { filename: "Moein - Delam.flac" });
+  assert.equal(song.title, "Delam");
+  assert.equal(song.artist, "Moein");
+  assert.equal(song.mime, "audio/mp4");
+  assert.ok(store.uploads[0].path.endsWith("out.m4a"));
+  assert.equal(store.uploads[0].exists, true);
+  const edited = u.edit("u", song.id, { title: "  Delam Tange ", album: "" });
+  assert.equal(edited.title, "Delam Tange");
+  assert.equal(edited.album, null);
+  assert.equal(edited.artist, "Moein");
+  assert.equal(u.edit("someone", song.id, { title: "x" }), null);
+  u.close();
+});
+
+test("refused: not audio, too short, too big, over the limits", async () => {
+  const u = open(fakeStore(), { maxFileBytes: 300_000, maxSongs: 1, maxBytes: 1e9, minSeconds: 10, maxSeconds: 7200 });
+  await assert.rejects(u.add("u", createReadStream(TEXT)), { code: "not_audio" });
+  await assert.rejects(u.add("u", createReadStream(SHORT)), { code: "too_short" });
+  await assert.rejects(u.add("u", Readable.from([Buffer.alloc(400_000)])), { code: "too_large" });
+  await assert.rejects(u.add("u", createReadStream(MP3), { length: 500_000 }), { code: "too_large" });
+  await u.add("u", createReadStream(MP3));
+  await assert.rejects(u.add("u", createReadStream(FLAC)), { code: "quota_songs" });
+  await assert.rejects(u.add(null, createReadStream(MP3)), { code: "no_user" });
+  u.close();
+});
+
+test("/uploads: needs a signed-in listener; explains refusals", async () => {
+  const u = open(fakeStore());
+  const answers = [];
+  const sendJson = (_res, code, body) => answers.push([code, body]);
+  const call = (method, path, uid, stream = Readable.from([])) =>
+    handleUploads({ req: Object.assign(stream, { method, headers: {} }), res: {}, url: new URL(`http://x${path}`), uploads: u, archive: null, uid, readBody: async () => ({}), sendJson });
+  await call("GET", "/uploads", null);
+  assert.equal(answers.pop()[0], 401);
+  await call("POST", "/uploads?name=a.mp3", "u1", createReadStream(TEXT));
+  const [code, body] = answers.pop();
+  assert.equal(code, 415);
+  assert.equal(body.error, "not_audio");
+  assert.match(body.message, /isn't a song/);
+  await call("POST", "/uploads?name=a.mp3", "u1", createReadStream(MP3));
+  const [c2, b2] = answers.pop();
+  assert.equal(c2, 201);
+  await call("GET", `/uploads/audio?id=${b2.song.id}`, "u2");
+  assert.equal(answers.pop()[0], 404);
+  await call("GET", "/uploads", "u1");
+  const [, list] = answers.pop();
+  assert.equal(list.songs.length, 1);
+  assert.equal(list.used.songs, 1);
+  assert.equal(list.limits.songs, 1000);
+  await call("POST", "/uploads/delete?id=../x", "u1");
+  assert.equal(answers.pop()[0], 400);
+  u.close();
+});

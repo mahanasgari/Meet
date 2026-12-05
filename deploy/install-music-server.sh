@@ -153,6 +153,16 @@ if [ "$WEB" = 1 ] && [ -n "$DOMAIN" ]; then
 import re, sys
 p = sys.argv[1]; s = open(p).read()
 block = """    # MiniPlayer music API (local music-bot). Not logged.
+    # Listeners' song uploads (the bot allows 60 MB a file and checks it).
+    location = /extractor/uploads {
+        proxy_pass http://127.0.0.1:4100/uploads$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        client_max_body_size 64m;
+    }
     location /extractor/ {
         access_log off;
         proxy_pass http://127.0.0.1:4100/;

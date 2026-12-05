@@ -8,6 +8,7 @@
 #                            (no full copy on Germany's disk); bl-store
 #                            unpacks and checks it
 #   data-<stamp>.tar.zst     accounts, users, invites, shared docs, explore,
+#                            uploaded-song list + covers,
 #                            song links, monitor alerts, usage/metrics
 #
 # Left out: the song cache (songs are in Telegram already), chords and HD
@@ -93,10 +94,11 @@ docker exec -u 0 "$C" rm -f /app/mp-hold.mjs 2>/dev/null || true
 
 # 2. The small data files that exist.
 items=()
-for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor; do
+for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor uploads; do
   [ -e "$V/$f" ] && items+=("$f")
 done
-tar -C "$V" -cf "$W/data.tar" --exclude='monitor/*.tmp' "${items[@]}"
+# uploads/: listeners' song list (uploads.db) and covers; the songs are in Telegram.
+tar -C "$V" -cf "$W/data.tar" --exclude='monitor/*.tmp' --exclude='uploads/tmp' "${items[@]}"
 
 # 3. Compress.
 DATA=$W/data-$STAMP.tar.zst

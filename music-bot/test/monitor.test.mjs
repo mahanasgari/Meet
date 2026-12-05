@@ -152,27 +152,27 @@ test("resourceAlerts: memory between thresholds from OK does not trip", () => {
   assert.deepEqual(r.alerts, []);
 });
 
-test("resourceAlerts: disk low below max(3 GB, 8%), recovers above max(4.5 GB, 12%)", () => {
-  // 100 GB total: low = max(3, 8) = 8 GB; recover = max(4.5, 12) = 12 GB
-  let r = resourceAlerts({ diskLow: false }, diskSrv(9 * GB), "Worker");
+test("resourceAlerts: disk low below max(3 GB, 15%), recovers above max(4.5 GB, 20%)", () => {
+  // 100 GB total: low = 15 GB; recover = 20 GB
+  let r = resourceAlerts({ diskLow: false }, diskSrv(16 * GB), "Worker");
   assert.equal(r.state.diskLow, false);
   assert.deepEqual(r.alerts, []);
 
-  r = resourceAlerts({ diskLow: false }, diskSrv(7 * GB), "Worker");
+  r = resourceAlerts({ diskLow: false }, diskSrv(14 * GB), "Worker");
   assert.equal(r.state.diskLow, true);
-  assert.deepEqual(r.alerts, [{ level: "warn", text: "Disk almost full on Worker: 7.0 GB left" }]);
+  assert.deepEqual(r.alerts, [{ level: "warn", text: "Disk almost full on Worker: 14.0 GB left" }]);
 
-  r = resourceAlerts(r.state, diskSrv(10 * GB), "Worker");
+  r = resourceAlerts(r.state, diskSrv(18 * GB), "Worker");
   assert.equal(r.state.diskLow, true, "between thresholds stays low");
   assert.deepEqual(r.alerts, []);
 
-  r = resourceAlerts(r.state, diskSrv(12.5 * GB), "Worker");
+  r = resourceAlerts(r.state, diskSrv(20.5 * GB), "Worker");
   assert.equal(r.state.diskLow, false);
-  assert.deepEqual(r.alerts, [{ level: "up", text: "Disk space OK again on Worker (12.5 GB free)" }]);
+  assert.deepEqual(r.alerts, [{ level: "up", text: "Disk space OK again on Worker (20.5 GB free)" }]);
 });
 
 test("resourceAlerts: small disks use the 3 GB / 4.5 GB floors", () => {
-  // 10 GB total: 8% = 0.8 GB, so the 3 GB floor applies
+  // 10 GB total: 15% = 1.5 GB, so the 3 GB floor applies
   const r = resourceAlerts({ diskLow: false }, diskSrv(1 * GB, 10 * GB), "S");
   assert.equal(r.state.diskLow, true);
   assert.equal(r.alerts.length, 1);

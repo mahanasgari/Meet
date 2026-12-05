@@ -62,9 +62,16 @@ export class ChangeFeed {
     this.keepMs = keepMs;
     mkdirSync(dirname(outFile), { recursive: true });
     this.out = new DatabaseSync(outFile);
-    this.out.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+    this.out.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864;
       CREATE TABLE IF NOT EXISTS out (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, tbl TEXT NOT NULL, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS out_at ON out(at);`);
+    // Pruned rows used to stay inside the file as free pages (Germany's
+    // outbox sat at 2.3 GB). Once: drop old rows and rewrite the file with
+    // incremental auto-vacuum; afterwards each prune hands the space back.
+    if (this.out.prepare("PRAGMA auto_vacuum").get().auto_vacuum !== 2) {
+      this.prune();
+      this.out.exec("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+    }
     this.tables = syncTables(db);
     this.sessions = [];
     this.#open();
@@ -132,7 +139,9 @@ export class ChangeFeed {
   }
 
   prune(now = Date.now()) {
-    return Number(this.out.prepare("DELETE FROM out WHERE at < ?").run(now - this.keepMs).changes);
+    const n = Number(this.out.prepare("DELETE FROM out WHERE at < ?").run(now - this.keepMs).changes);
+    if (n) this.out.exec("PRAGMA incremental_vacuum");
+    return n;
   }
 
   /**

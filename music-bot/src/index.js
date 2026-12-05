@@ -50,6 +50,7 @@ import { songRelated } from "./song_related.js";
 import { moodShelf, isMood } from "./mood_songs.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
+import { handlePrefill } from "./prefill_routes.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
 import {
@@ -582,7 +583,14 @@ const ALL_PEERS = parsePeers(process.env.SYNC_PEERS, [
 ]);
 const SYNC_PEERS = ALL_PEERS.filter((p) => p.origin !== (process.env.ARCHIVE_SERVER_ID || (HOME_URL ? "worker" : "home")).toLowerCase());
 const catalogFeed = syncDb
-  ? new ChangeFeed({ db: syncDb.db, outFile: joinPath(SHARES, "catalog", "sync-out.db"), origin: SYNC_ORIGIN })
+  ? new ChangeFeed({
+      db: syncDb.db,
+      outFile: joinPath(SHARES, "catalog", "sync-out.db"),
+      origin: SYNC_ORIGIN,
+      // 2 days of changes (a mirror away longer starts from a fresh copy):
+      // 7 days took 2.3 GB of Germany's 38 GB disk.
+      keepMs: (Number(process.env.SYNC_KEEP_DAYS) || 2) * 864e5,
+    })
   : null;
 // A consistent copy for the nightly backup (the live file is in WAL mode).
 // VACUUM INTO takes minutes on home's disk: on a worker thread with its own
@@ -4677,6 +4685,12 @@ const server = http.createServer(async (req, res) => {
     // workers (MUSIC_API_TOKEN).
     if (url.pathname.startsWith("/analysis/")) {
       await handleAnalysis({ req, res, url, catalog, archive, isMaster: isMasterToken(req), readBody, sendJson });
+      return;
+    }
+
+    // --- The Iran storage server filling its song cache (own key, PREFILL_KEY).
+    if (url.pathname.startsWith("/prefill/")) {
+      await handlePrefill({ req, res, url, catalog, archive, key: process.env.PREFILL_KEY || "", isMaster: isMasterToken(req), sendJson });
       return;
     }
 

@@ -83,6 +83,8 @@ services:
       dockerfile: Dockerfile
     image: meet-music-bot:local
     restart: unless-stopped
+    logging: # a crash loop once wrote GBs of log (2026-12-04)
+      options: { max-size: "20m", max-file: "3" }
     environment:
       PORT: "4100"
       # Internal LiveKit URL (browser uses LIVEKIT_URL on the app service).

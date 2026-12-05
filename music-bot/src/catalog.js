@@ -396,7 +396,9 @@ export class Catalog {
     // (only checkpoints do). On home's slow disk those syncs froze the whole
     // server for ~30 s, cutting audio. A power cut can lose the last commits,
     // never corrupt the database.
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+    // journal_size_limit: after a checkpoint the WAL file shrinks back to
+    // 64 MB (it stayed at its biggest ever, 438 MB, on Germany's 38 GB disk).
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 67108864;");
     watchSlowQueries(this.db);
     this.#migrate();
     this.#initFts(ftsTokenizer);
@@ -1280,6 +1282,49 @@ export class Catalog {
 
   persianArtistIds() {
     return this.#sql("SELECT artist_id FROM persian_artists").all().map((r) => r.artist_id);
+  }
+
+  /**
+   * Archived songs for the Iran storage server to keep ahead of listeners
+   * (GET /prefill/list), a page at a time: [phase] "played" (most played
+   * first), "persian" (Persian artists' songs), "all" (oldest archived
+   * first, so songs archived later still come up). A song can appear in more
+   * than one phase (the store already has it then). [after]: the last
+   * page's next. Returns { ids: [{id, size}], next } (next null: phase done).
+   */
+  prefillList(phase, after = "", limit = 500) {
+    const n = Math.max(1, Math.min(1000, Number(limit) || 500));
+    const row = (r) => ({ id: r.video_id, size: r.tg_size ?? null });
+    if (phase === "played") {
+      const offset = Math.max(0, Number(after) || 0);
+      const rows = this.#sql(`SELECT video_id, tg_size FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL
+        AND plays>0 ORDER BY plays DESC, video_id LIMIT ? OFFSET ?`).all(n, offset);
+      return { ids: rows.map(row), next: rows.length === n ? String(offset + n) : null };
+    }
+    if (phase === "persian") {
+      // Whole artists per page (a page can run a little over [limit]).
+      const artists = this.#sql("SELECT artist_id FROM persian_artists WHERE artist_id > ? ORDER BY artist_id");
+      const songs = this.#sql(`SELECT s.video_id, s.tg_size FROM song_artists sa CROSS JOIN songs s ON s.video_id=sa.video_id
+        WHERE sa.artist_id=? AND s.status='stored' AND s.tg_msg_id IS NOT NULL`);
+      const ids = [];
+      let last = null;
+      for (const a of artists.iterate(String(after || ""))) {
+        for (const r of songs.all(a.artist_id)) ids.push(row(r));
+        last = a.artist_id;
+        if (ids.length >= n) return { ids, next: last };
+      }
+      return { ids, next: null };
+    }
+    if (phase === "all") {
+      const [at, rid] = String(after || "0:0").split(":").map((x) => Number(x) || 0);
+      // +status: walk songs_stored_at in order rather than all stored songs by status.
+      const rows = this.#sql(`SELECT rowid r, video_id, tg_size, stored_at FROM songs
+        WHERE +status='stored' AND tg_msg_id IS NOT NULL AND (stored_at, rowid) > (?, ?)
+        ORDER BY stored_at, rowid LIMIT ?`).all(at, rid, n);
+      const end = rows.at(-1);
+      return { ids: rows.map(row), next: rows.length === n ? `${end.stored_at}:${end.r}` : null };
+    }
+    throw new Error("invalid_phase");
   }
 
   /**

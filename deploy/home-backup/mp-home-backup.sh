@@ -142,8 +142,8 @@ for f in "$CAT" "$DATA"; do
     "$STORE" "$(basename "$f")" < "$f" 2>&1 | tail -1)
   say "bl-store: $out"
   echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$f"): $out"
-  # bl-store unpacks the catalog and checks it (its disk has room).
-  case "$out" in *check=FAILED*) fail "catalog check on bl-store: $out" ;; esac
+  # bl-store checks each catalog after answering; this reports last night's.
+  case "$out" in *check=FAILED*) fail "last night's catalog check on bl-store: $out" ;; esac
   rm -f "$f"
 done
 

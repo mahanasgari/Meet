@@ -11,7 +11,7 @@ bash -n mp-home-backup.sh; bash -n mp-store-receive.sh
 
 echo "== bl-store: backup receiver"
 scp -q mp-store-receive.sh bl-store:/usr/local/bin/mp-store-receive.sh
-scp -q mp-catalog-check.py bl-store:/usr/local/lib/mp-catalog-check.py
+scp -q mp-catalog-check.py mp-catalog-check.sh bl-store:/usr/local/lib/
 ssh bl-store 'chmod 755 /usr/local/bin/mp-store-receive.sh; mkdir -p /srv/mp-backups; chmod 700 /srv/mp-backups'
 
 echo "== Germany: its own key for bl-store (can only drop backup files)"

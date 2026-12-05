@@ -12,8 +12,7 @@ die() { echo "error $*" >&2; exit 1; }
 [[ "$NAME" =~ ^(catalog-[0-9]{8}-[0-9]{6}\.(db|tar)|data-[0-9]{8}-[0-9]{6}\.tar)\.zst$ ]] || die "bad name"
 mkdir -p "$DIR"; chmod 700 "$DIR"
 TMP="$DIR/.incoming-$$"
-CHK="$DIR/.check-$$"
-trap 'rm -rf "$TMP" "$CHK"' EXIT
+trap 'rm -f "$TMP"' EXIT
 head -c "$((MAX_BYTES + 1))" > "$TMP" || die "write failed"
 BYTES=$(stat -c %s -- "$TMP")
 [ "$BYTES" -gt 0 ] || die "empty upload"
@@ -21,19 +20,21 @@ BYTES=$(stat -c %s -- "$TMP")
 zstd -q -t -- "$TMP" || die "not a valid zstd file"
 chmod 600 "$TMP"
 # The catalog comes as catalog.db + catalog.db-wal (Germany keeps no full
-# copy): unpack it here and check it. SQLite replays the WAL on open.
+# copy). It's checked after this answers (mp-catalog-check.sh: unpack +
+# quick_check, ~1-3 h on this busy disk); the answer carries the result of
+# the previous night's check, so a bad backup still fails a night later.
 CHECK=""
 if [[ "$NAME" == catalog-*.tar.zst ]]; then
-  mkdir -p "$CHK"
-  zstd -q -dc -- "$TMP" | tar -C "$CHK" -x || die "catalog archive unreadable"
-  [ -f "$CHK/catalog.db" ] || die "no catalog.db in the archive"
-  CHECK=$(nice ionice -c3 python3 -I /usr/local/lib/mp-catalog-check.py "$CHK/catalog.db" 2>&1 | tail -1)
-  rm -rf "$CHK"
+  prev=$(ls -1t "$DIR"/catalog-*.tar.zst.check 2>/dev/null | head -1 || true)
+  CHECK="check=pending prev=$( [ -n "$prev" ] && head -c 120 "$prev" | tr -d '\n' || echo none)"
 fi
 mv -f -- "$TMP" "$DIR/$NAME"
 # Keep the newest $KEEP nights (catalog + data share a stamp).
-ls -1 "$DIR" | grep -E '^catalog-' | sort | head -n -"$KEEP" | while read -r old; do
+ls -1 "$DIR" | grep -E '^catalog-.*\.zst$' | sort | head -n -"$KEEP" | while read -r old; do
   s=${old#catalog-}; s=${s%.zst}; s=${s%.db}; s=${s%.tar}
-  rm -f -- "$DIR/$old" "$DIR/data-$s.tar.zst"
+  rm -f -- "$DIR/$old" "$DIR/$old.check" "$DIR/data-$s.tar.zst"
 done
+if [[ "$NAME" == catalog-*.tar.zst ]]; then
+  setsid -f nice -n 10 ionice -c2 -n7 /usr/local/lib/mp-catalog-check.sh "$DIR/$NAME" </dev/null >/dev/null 2>&1
+fi
 echo "stored $NAME $BYTES${CHECK:+ $CHECK}"

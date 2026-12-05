@@ -8,10 +8,13 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 read -r -d '' ADD <<'PY'
-import re, sys, glob
-block = '''    # Listeners' song uploads (the bot allows 60 MB a file and checks it).
+import re, glob, os, shutil
+# Backups outside sites-enabled (nginx loads every file there).
+bak = '/root/nginx-pre-uploads'
+os.makedirs(bak, exist_ok=True)
+block = """    # Listeners' song uploads (the bot allows 60 MB a file and checks it).
     location = /extractor/uploads {
-        proxy_pass http://127.0.0.1:4100/uploads$is_args$args;
+        proxy_pass http://127.0.0.1:%s/uploads$is_args$args;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -19,20 +22,24 @@ block = '''    # Listeners' song uploads (the bot allows 60 MB a file and checks
         proxy_read_timeout 300s;
         client_max_body_size 64m;
     }
-'''
-for f in glob.glob('/etc/nginx/sites-enabled/*'):
+"""
+for f in sorted(glob.glob('/etc/nginx/sites-enabled/*')):
     s = open(f).read()
-    if 'location /extractor/ {' not in s or 'location = /extractor/uploads' in s:
+    if 'location = /extractor/uploads' in s:
         continue
-    open(f + '.pre-uploads', 'w').write(s)
-    s = s.replace('    location /extractor/ {', block + '    location /extractor/ {')
+    m = re.search(r'\n([ \t]*)location /extractor/ \{[^}]*?proxy_pass http://127\.0\.0\.1:(\d+)/;', s)
+    if not m:
+        continue
+    shutil.copy(f, os.path.join(bak, os.path.basename(f)))
+    at = m.start() + 1
+    s = s[:at] + block % m.group(2) + s[at:]
     open(f, 'w').write(s)
-    print('   ' + f)
+    print('   %s (port %s)' % (f, m.group(2)))
 PY
 
 for h in bl-de bl-tr bl-us; do
   echo "== $h"
-  ssh $h "python3 -c \"\$(cat)\" && if nginx -t 2>/dev/null; then systemctl reload nginx && echo '   reloaded'; else for b in /etc/nginx/sites-enabled/*.pre-uploads; do [ -f \"\$b\" ] && mv \"\$b\" \"\${b%.pre-uploads}\"; done; nginx -t; echo '   FAILED: restored'; fi; rm -f /etc/nginx/sites-enabled/*.pre-uploads" <<<"$ADD" 2>&1
+  ssh $h "python3 -c \"\$(cat)\" && if nginx -t 2>/dev/null; then systemctl reload nginx && echo '   reloaded'; else for b in /root/nginx-pre-uploads/*; do [ -f \"\$b\" ] && cp \"\$b\" /etc/nginx/sites-enabled/; done; nginx -t; echo '   FAILED: restored'; fi" <<<"$ADD" 2>&1
 done
 
 echo "== Iran storage"

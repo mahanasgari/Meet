@@ -59,6 +59,9 @@ import {
   detectSource,
   parseCsv,
   parseSpotifyPlaylistId,
+  parseSpotifyLink,
+  fetchSpotifyEmbed,
+  expandSpotifyLink,
   parseApplePlaylist,
   flatPlaylistViaYtdlp,
   fetchSpotifyPlaylist,
@@ -4028,7 +4031,7 @@ const server = http.createServer(async (req, res) => {
         isMaster: isMasterToken(req),
         ip: clientIp(req),
         fallback: local,
-        timeoutMs: local ? 12_000 : url.pathname === "/uploads" ? 300_000 : 30_000,
+        timeoutMs: local ? 12_000 : url.pathname === "/uploads" ? 300_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
         // A song upload (60 MB at most) is passed on whole.
         ...(url.pathname === "/uploads" && req.method === "POST" ? { bodyLimit: 64 * 1024 * 1024 } : {}),
       });
@@ -4268,16 +4271,18 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           if (source === "spotify") {
-            const id = parseSpotifyPlaylistId(body.url);
-            if (!id) {
+            const link = parseSpotifyLink(await expandSpotifyLink(body.url).catch(() => body.url));
+            if (!link) {
               sendJson(res, 400, { error: "bad_spotify_url" });
               return;
             }
-            if (!spotifyImportClient) {
-              sendJson(res, 503, { error: "spotify_disabled" });
-              return;
+            // API keys when set (all songs, ISRC codes); otherwise, or when
+            // the API refuses, the public embed page (no keys needed).
+            let got = null;
+            if (spotifyImportClient && link.kind === "playlist") {
+              got = await fetchSpotifyPlaylist(spotifyImportClient, link.id).catch(() => null);
             }
-            out = { source, ...(await fetchSpotifyPlaylist(spotifyImportClient, id)) };
+            out = { source, ...(got || (await fetchSpotifyEmbed(link))) };
           } else if (source === "apple") {
             const ref = parseApplePlaylist(body.url);
             if (!ref) {
@@ -4302,6 +4307,9 @@ const server = http.createServer(async (req, res) => {
                 limit: IMPORT_LIMIT,
                 ytdlpBin: YTDLP_BIN,
                 extraArgs: [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
+                // SoundCloud: every song's details (~0.4 s each), inside the
+                // Iran door's 120 s.
+                ...(source === "soundcloud" ? { full: true, timeoutMs: 105_000 } : {}),
               })),
             };
           } else {

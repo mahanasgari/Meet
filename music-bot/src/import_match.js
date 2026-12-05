@@ -17,7 +17,7 @@ export function detectSource(url) {
     return null;
   }
   if (/(^|\.)(youtube|music\.youtube)\.com$/.test(host) || host === "youtu.be") return "youtube";
-  if (/(^|\.)spotify\.com$/.test(host)) return "spotify";
+  if (/(^|\.)spotify\.com$/.test(host) || host === "spotify.link" || host === "spotify.app.link") return "spotify";
   if (/(^|\.)soundcloud\.com$/.test(host)) return "soundcloud";
   if (/(^|\.)music\.apple\.com$/.test(host)) return "apple";
   return null;
@@ -30,6 +30,93 @@ export function parseSpotifyPlaylistId(url) {
     /spotify\.com\/(?:intl-[a-z]{2}\/)?playlist\/([A-Za-z0-9]+)/i.exec(s) ||
     /spotify:playlist:([A-Za-z0-9]+)/i.exec(s);
   return m?.[1] || null;
+}
+
+/** Spotify playlist or album: { kind, id } from open.spotify.com / spotify:… links. */
+export function parseSpotifyLink(url) {
+  const s = String(url || "").trim();
+  const m =
+    /spotify\.com\/(?:intl-[a-z]{2}\/)?(?:embed\/)?(playlist|album)\/([A-Za-z0-9]+)/i.exec(s) ||
+    /spotify:(playlist|album):([A-Za-z0-9]+)/i.exec(s);
+  return m ? { kind: m[1].toLowerCase(), id: m[2] } : null;
+}
+
+/**
+ * The phone app shares short links (spotify.link/…): their redirect gives
+ * the open.spotify.com address. Other links come back unchanged.
+ */
+export async function expandSpotifyLink(url, { fetchImpl = fetch } = {}) {
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return url;
+  }
+  if (host !== "spotify.link" && host !== "spotify.app.link") return url;
+  let next = url;
+  for (let i = 0; i < 3; i++) {
+    const res = await fetchImpl(next, { redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "User-Agent": "Mozilla/5.0" } });
+    const loc = res.headers.get("location");
+    if (loc && parseSpotifyLink(loc)) return loc;
+    if (!loc) {
+      // Some short links answer a page that holds the address.
+      const m = /https:\/\/open\.spotify\.com\/(?:playlist|album)\/[A-Za-z0-9]+/.exec(await res.text().catch(() => ""));
+      return m ? m[0] : url;
+    }
+    next = new URL(loc, next).toString();
+    if (!/^(spotify\.link|spotify\.app\.link)$/.test(new URL(next).hostname)) return next;
+  }
+  return next;
+}
+
+/**
+ * A public Spotify playlist or album without API keys: the embed page
+ * (open.spotify.com/embed/…) carries its name and songs (title, artists,
+ * length) in its page data. Up to the first ~100 songs.
+ */
+export async function fetchSpotifyEmbed({ kind, id }, { fetchImpl = fetch } = {}) {
+  const res = await fetchImpl(`https://open.spotify.com/embed/${kind}/${id}`, {
+    headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36", "Accept-Language": "en" },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (res.status === 404) throw Object.assign(new Error("spotify_not_found"), { status: 404 });
+  if (!res.ok) throw Object.assign(new Error(`spotify_${res.status}`), { status: 502 });
+  const html = await res.text();
+  const m = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+  if (!m) throw Object.assign(new Error("spotify_unreadable"), { status: 502 });
+  let entity;
+  try {
+    entity = JSON.parse(m[1])?.props?.pageProps?.state?.data?.entity;
+  } catch {
+    entity = null;
+  }
+  const list = Array.isArray(entity?.trackList) ? entity.trackList : null;
+  if (!list) throw Object.assign(new Error("spotify_unreadable"), { status: 502 });
+  const tracks = [];
+  for (const t of list) {
+    const title = typeof t?.title === "string" ? t.title.trim() : "";
+    if (!title) continue;
+    tracks.push({
+      title: title.slice(0, 200),
+      artist: String(t.subtitle || "").replace(/\u00a0/g, " ").trim().slice(0, 200),
+      durationS: Number.isFinite(t.duration) ? Math.round(t.duration / 1000) : null,
+      isrc: null,
+      externalId: typeof t.uri === "string" ? t.uri.split(":").pop() : null,
+      videoId: null,
+    });
+    if (tracks.length >= IMPORT_LIMIT) break;
+  }
+  return { name: String(entity.name || entity.title || (kind === "album" ? "Spotify album" : "Spotify playlist")).slice(0, 200), tracks };
+}
+
+/**
+ * SoundCloud titles are often "Artist - Title" uploaded by a label or
+ * channel: split them so matching sees the real artist.
+ */
+export function splitSoundcloudTitle(title, uploader) {
+  const m = /^(.{1,80}?)\s+[-–—]\s+(.+)$/.exec(String(title || "").trim());
+  if (!m) return { title, artist: uploader };
+  return { title: m[2].trim(), artist: m[1].trim() };
 }
 
 /** Apple Music catalog playlist: { storefront, id } from music.apple.com URL. */
@@ -121,25 +208,28 @@ export function parseCsv(text) {
 /**
  * Flat playlist via yt-dlp (YouTube + SoundCloud). Returns rows with optional videoId.
  */
-export function flatPlaylistViaYtdlp(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [] } = {}) {
+export function flatPlaylistViaYtdlp(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [], full = false, timeoutMs = 90_000 } = {}) {
   const lim = Math.min(Math.max(Number(limit) || IMPORT_LIMIT, 1), IMPORT_LIMIT);
   return new Promise((resolve, reject) => {
     const child = spawnFn(
       ytdlpBin,
-      [pageUrl, "--flat-playlist", "-J", "--no-warnings", "--no-download", "--yes-playlist", `--playlist-end=${lim}`, ...extraArgs],
+      // [full]: each song's own page (SoundCloud lists only song numbers in a
+      // flat read; songs that can't be played here still give their details).
+      [pageUrl, ...(full ? ["--skip-download", "--ignore-no-formats-error", "--ignore-errors"] : ["--flat-playlist"]), "-J", "--no-warnings", "--no-download", "--yes-playlist", `--playlist-end=${lim}`, ...extraArgs],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     let stdout = "", stderr = "";
     const timer = setTimeout(() => {
       try { child.kill("SIGKILL"); } catch { /* */ }
       reject(Object.assign(new Error("playlist_timeout"), { status: 504 }));
-    }, 90_000);
+    }, timeoutMs);
     child.stdout?.on("data", (c) => { stdout += c; });
     child.stderr?.on("data", (c) => { stderr += c; });
     child.on("error", (err) => { clearTimeout(timer); reject(err); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code !== 0) {
+      // --ignore-errors exits 1 when some songs failed but the list is fine.
+      if (code !== 0 && !(full && stdout.trim().startsWith("{"))) {
         reject(Object.assign(new Error((stderr.trim().split("\n").pop() || "playlist_failed").slice(0, 200)), { status: 502 }));
         return;
       }
@@ -152,13 +242,17 @@ export function flatPlaylistViaYtdlp(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin =
           const id = typeof entry.id === "string" ? entry.id : typeof entry.id === "number" ? String(entry.id) : null;
           const videoId = id && YT_ID.test(id) ? id
             : (typeof entry.url === "string" && YT_ID.test(entry.url) ? entry.url : null);
-          const title = (typeof entry.title === "string" && entry.title.trim()) ? entry.title.trim() : (videoId || id || "");
+          let title = (typeof entry.title === "string" && entry.title.trim()) ? entry.title.trim() : (videoId || id || "");
           if (!title) continue;
-          const artist =
-            (typeof entry.uploader === "string" && entry.uploader)
+          // A bare song number (flat SoundCloud read) can't be matched.
+          if (!videoId && /^\d+$/.test(title)) continue;
+          let artist =
+            (typeof entry.artist === "string" && full && entry.artist)
+            || (typeof entry.uploader === "string" && entry.uploader)
             || (typeof entry.channel === "string" && entry.channel)
             || (typeof entry.creator === "string" && entry.creator)
             || "";
+          if (full && /soundcloud\.com/i.test(pageUrl)) ({ title, artist } = splitSoundcloudTitle(title, artist));
           const durationS = typeof entry.duration === "number" && Number.isFinite(entry.duration)
             ? Math.round(entry.duration) : null;
           tracks.push({

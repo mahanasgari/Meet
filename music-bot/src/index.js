@@ -2474,6 +2474,22 @@ function parseDurationText(text) {
  * @param {string} query
  * @param {{ limit?: number, offset?: number }} [opts]
  */
+/**
+ * Song search for the import / link matcher: YouTube Music's songs, else
+ * plain YouTube videos. YouTube Music answers some servers with nothing (the
+ * US mirror is seen as being in Iran, where it isn't offered).
+ */
+async function songSearchForMatch(query, opts = {}) {
+  let rows = [];
+  try {
+    rows = await searchYouTubeMusicSongs(query, opts);
+  } catch {
+    // fall through to YouTube
+  }
+  if (rows.length) return rows;
+  return searchYouTube(query, { limit: opts.limit, type: "video" });
+}
+
 async function searchYouTubeMusicSongs(query, opts = {}) {
   const limit = Math.min(Math.max(Number(opts.limit) || SEARCH_LIMIT_DEFAULT, 1), SEARCH_LIMIT_MAX);
   const offset = Math.max(Number(opts.offset) || 0, 0);
@@ -4336,7 +4352,7 @@ const server = http.createServer(async (req, res) => {
       try {
         sendJson(res, 200, await resolveLink(String(body?.url || body?.text || "").slice(0, 2000), {
           catalog,
-          searchYtm: (q, opts) => searchYouTubeMusicSongs(q, opts),
+          searchYtm: songSearchForMatch,
           ytdlpBin: YTDLP_BIN,
           ytdlpArgs: [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
         }));
@@ -4353,7 +4369,7 @@ const server = http.createServer(async (req, res) => {
         const result = await matchTracks({
           tracks,
           catalog,
-          searchYtm: (q, opts) => searchYouTubeMusicSongs(q, opts),
+          searchYtm: songSearchForMatch,
         });
         sendJson(res, 200, result);
       } catch (e) {

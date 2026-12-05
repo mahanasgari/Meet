@@ -52,6 +52,7 @@ import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
 import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
+import { resolveLink } from "./link_resolve.js";
 import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
@@ -4324,6 +4325,23 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         const status = e?.status || 502;
         sendJson(res, status, { error: e?.message || "import_fetch_failed" });
+      }
+      return;
+    }
+    // --- One song from a link on any music app (Spotify, Apple Music, Shazam,
+    // Deezer, SoundCloud, YouTube, Tidal…): read it, match it to a video.
+    if (req.method === "POST" && url.pathname === "/resolve-link") {
+      if (!requireApiToken(req, res)) return;
+      const body = await readBody(req, 8_000).catch(() => ({}));
+      try {
+        sendJson(res, 200, await resolveLink(String(body?.url || body?.text || "").slice(0, 2000), {
+          catalog,
+          searchYtm: (q, opts) => searchYouTubeMusicSongs(q, opts),
+          ytdlpBin: YTDLP_BIN,
+          ytdlpArgs: [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
+        }));
+      } catch (e) {
+        sendJson(res, e?.status || 502, { error: e?.message || "resolve_failed" });
       }
       return;
     }

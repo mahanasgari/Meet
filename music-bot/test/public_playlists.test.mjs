@@ -40,7 +40,7 @@ test("bad input is refused", () => {
   assert.throws(() => p.publish({ owner: "u", ownerName: "a", name: "", tag: "happy", tracks: tr(1) }), /bad_name/);
   assert.throws(() => p.publish({ owner: "u", ownerName: "a", name: "x", tag: "nope", tracks: tr(1) }), /bad_tag/);
   assert.throws(() => p.publish({ owner: "u", ownerName: "a", name: "x", tag: "happy", tracks: [] }), /no_tracks/);
-  assert.equal(p.publish({ owner: "u", ownerName: "a", name: "big", tag: "happy", tracks: tr(400) }) && p.list()[0].count, 300);
+  assert.equal(p.publish({ owner: "u", ownerName: "a", name: "big", tag: "happy", tracks: tr(600) }) && p.list()[0].count, 500);
   for (let i = 1; i < MAX_PER_OWNER; i++) p.publish({ owner: "u", ownerName: "a", name: `p${i}`, tag: "sad", tracks: tr(1) });
   assert.throws(() => p.publish({ owner: "u", ownerName: "a", name: "one more", tag: "sad", tracks: tr(1) }), /too_many/);
 });

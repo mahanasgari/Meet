@@ -116,10 +116,18 @@ test("splitSoundcloudTitle: Artist - Title uploads", () => {
 test("SoundCloud full read: details per song, failed songs skipped, bare numbers dropped", async () => {
   let args = null;
   const spawnFn = (_bin, a) => {
-    args = a;
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
+    if (a.includes("--flat-playlist")) {
+      // The quick count: song numbers only.
+      setImmediate(() => {
+        child.stdout.emit("data", JSON.stringify({ title: "Chill Guitar", entries: [{ id: "1", title: "1" }, { id: "2", title: "2" }, { id: "3", title: "3" }, { id: "4", title: "4" }] }));
+        child.emit("close", 0);
+      });
+      return child;
+    }
+    args = a;
     setImmediate(() => {
       child.stdout.emit("data", JSON.stringify({ title: "Chill Guitar", entries: [
         { id: "1", title: "Hina's favorite toy", uploader: "aisake", artist: "Aisake", duration: 99.8 },
@@ -135,6 +143,7 @@ test("SoundCloud full read: details per song, failed songs skipped, bare numbers
   const out = await flatPlaylistViaYtdlp("https://soundcloud.com/x/sets/y", { spawnFn, full: true });
   assert.ok(args.includes("--ignore-no-formats-error"));
   assert.ok(!args.includes("--flat-playlist"));
+  assert.ok(args.includes("--playlist-items=1-4"));
   assert.equal(out.name, "Chill Guitar");
   assert.deepEqual(out.tracks.map((t) => [t.title, t.artist, t.durationS]), [["Hina's favorite toy", "Aisake", 100], ["Delam", "Moein", 200]]);
 });
@@ -177,4 +186,32 @@ test("a match by another artist is left for the listener (unmatched)", async () 
   assert.equal(matches[0].alternatives[0].artistOk, undefined);
   assert.equal(matches[1].status, "matched");
   assert.equal(matches[1].videoId, "bbbbbbbbbbb");
+});
+
+test("SoundCloud full read of a long set: in parts at once, in order", async () => {
+  const calls = [];
+  const spawnFn = (_bin, a) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    const flat = a.includes("--flat-playlist");
+    const items = (a.find((x) => x.startsWith("--playlist-items=")) || "").split("=")[1];
+    calls.push(flat ? "flat" : items);
+    setImmediate(() => {
+      let entries;
+      if (flat) entries = Array.from({ length: 450 }, (_, i) => ({ id: String(i + 1), title: String(i + 1) }));
+      else {
+        const [from, to] = items.split("-").map(Number);
+        entries = Array.from({ length: to - from + 1 }, (_, i) => ({ id: `s${from + i}`, title: `Song ${from + i}`, uploader: "A" }));
+      }
+      child.stdout.emit("data", JSON.stringify({ title: "Long", entries }));
+      child.emit("close", 0);
+    });
+    return child;
+  };
+  const out = await flatPlaylistViaYtdlp("https://soundcloud.com/x/sets/long", { spawnFn, full: true });
+  assert.deepEqual(calls, ["flat", "1-113", "114-226", "227-339", "340-450"]);
+  assert.equal(out.tracks.length, 450);
+  assert.equal(out.tracks[0].title, "Song 1");
+  assert.equal(out.tracks[449].title, "Song 450");
 });

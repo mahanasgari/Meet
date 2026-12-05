@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { norm } from "./spotify.js";
 
-const IMPORT_LIMIT = 200;
+const IMPORT_LIMIT = 500;
 const YT_ID = /^[\w-]{11}$/;
 
 // --- Matching an imported song to a YouTube Music result -------------------
@@ -279,14 +279,34 @@ export function parseCsv(text) {
 /**
  * Flat playlist via yt-dlp (YouTube + SoundCloud). Returns rows with optional videoId.
  */
-export function flatPlaylistViaYtdlp(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [], full = false, timeoutMs = 90_000 } = {}) {
+export async function flatPlaylistViaYtdlp(pageUrl, opts = {}) {
+  if (!opts.full) return ytdlpPlaylistRun(pageUrl, opts);
+  // Full read (SoundCloud): count the songs with a quick flat read, then
+  // read them in up to 4 parts at once (~0.4 s a song each), in order.
+  const lim = Math.min(Math.max(Number(opts.limit) || IMPORT_LIMIT, 1), IMPORT_LIMIT);
+  const flat = await ytdlpPlaylistRun(pageUrl, { ...opts, full: false, keepNumbers: true, timeoutMs: 30_000 });
+  const n = Math.min(flat.tracks.length, lim);
+  if (n === 0) return { name: flat.name, tracks: [] };
+  const parts = Math.min(4, Math.ceil(n / 60));
+  const size = Math.ceil(n / parts);
+  const runs = [];
+  for (let i = 0; i < parts; i++) {
+    const from = i * size + 1, to = Math.min(n, (i + 1) * size);
+    if (from > to) break;
+    runs.push(ytdlpPlaylistRun(pageUrl, { ...opts, items: `${from}-${to}` }).catch(() => ({ tracks: [] })));
+  }
+  const tracks = (await Promise.all(runs)).flatMap((r) => r.tracks);
+  return { name: flat.name, tracks: tracks.slice(0, lim) };
+}
+
+function ytdlpPlaylistRun(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [], full = false, timeoutMs = 90_000, items = null, keepNumbers = false } = {}) {
   const lim = Math.min(Math.max(Number(limit) || IMPORT_LIMIT, 1), IMPORT_LIMIT);
   return new Promise((resolve, reject) => {
     const child = spawnFn(
       ytdlpBin,
       // [full]: each song's own page (SoundCloud lists only song numbers in a
       // flat read; songs that can't be played here still give their details).
-      [pageUrl, ...(full ? ["--skip-download", "--ignore-no-formats-error", "--ignore-errors"] : ["--flat-playlist"]), "-J", "--no-warnings", "--no-download", "--yes-playlist", `--playlist-end=${lim}`, ...extraArgs],
+      [pageUrl, ...(full ? ["--skip-download", "--ignore-no-formats-error", "--ignore-errors"] : ["--flat-playlist"]), "-J", "--no-warnings", "--no-download", "--yes-playlist", ...(items ? [`--playlist-items=${items}`] : [`--playlist-end=${lim}`]), ...extraArgs],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     let stdout = "", stderr = "";
@@ -316,7 +336,7 @@ export function flatPlaylistViaYtdlp(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin =
           let title = (typeof entry.title === "string" && entry.title.trim()) ? entry.title.trim() : (videoId || id || "");
           if (!title) continue;
           // A bare song number (flat SoundCloud read) can't be matched.
-          if (!videoId && /^\d+$/.test(title)) continue;
+          if (!videoId && /^\d+$/.test(title) && !keepNumbers) continue;
           let artist =
             (typeof entry.artist === "string" && full && entry.artist)
             || (typeof entry.uploader === "string" && entry.uploader)

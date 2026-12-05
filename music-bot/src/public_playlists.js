@@ -10,7 +10,7 @@ export const EXPLORE_TAGS = [
   "happy", "sad", "chill", "romantic", "party", "workout", "focus", "sleep",
   "persian-pop", "persian-classic", "rap", "rock", "electronic", "jazz", "classical", "other",
 ];
-export const MAX_TRACKS = 300;
+export const MAX_TRACKS = 500;
 export const MAX_PER_OWNER = 20;
 const DAY = 864e5;
 const WEEK = 7 * DAY;

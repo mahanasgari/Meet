@@ -2836,7 +2836,7 @@ function fetchVideoMeta(pageUrl) {
  * @param {{ limit?: number }} [opts]
  */
 function listPlaylistEntries(pageUrl, opts = {}) {
-  const limit = Math.min(Math.max(Number(opts.limit) || 40, 1), 80);
+  const limit = Math.min(Math.max(Number(opts.limit) || 40, 1), 500);
   return new Promise((resolve, reject) => {
     const child = spawn(
       YTDLP_BIN,
@@ -4216,9 +4216,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/share") {
       if (!requireApiToken(req, res)) return;
-      const body = await readJsonMaybeGzip(req, 200_000);
+      const body = await readJsonMaybeGzip(req, 600_000);
       const tracks = (Array.isArray(body.tracks) ? body.tracks : [])
-        .slice(0, 300)
+        .slice(0, 500)
         .map(cleanShareTrack)
         .filter(Boolean);
       if (!tracks.length) {
@@ -5675,7 +5675,7 @@ const server = http.createServer(async (req, res) => {
             sendJson(res, 403, { error: "account_needed" });
             return;
           }
-          const body = (await readJsonMaybeGzip(req, 400_000)) || {};
+          const body = (await readJsonMaybeGzip(req, 800_000)) || {};
           const id = publicPlaylists.publish({
             owner: uid, ownerName: account, id: isPublicId(body.id) ? body.id : null,
             name: body.name, description: body.description, tag: body.tag, tracks: body.tracks,

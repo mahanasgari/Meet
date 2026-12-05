@@ -157,3 +157,24 @@ test("import matching: several artists, spellings, version tags, covers", () => 
   // A live version asked for is fine.
   assert.ok(scoreImportMatch(want("Delaram (Live)", "Puzzle Band"), { title: "Delaram (Live)", artist: "Puzzle Band", durationS: 200 }) >= 0.75);
 });
+
+test("a match by another artist is left for the listener (unmatched)", async () => {
+  const searchYtm = async () => [
+    { id: "aaaaaaaaaaa", title: "Ki Behtar Az Tow", channel: "Shahab", duration: 210 },
+    { id: "bbbbbbbbbbb", title: "Delaram", channel: "Hamid Hiraad & Puzzle Band", duration: 200 },
+  ];
+  const { matches } = await matchTracks({
+    tracks: [
+      { title: "Ki Behtar Az To", artist: "Aref", durationS: 210 },
+      { title: "Delaram", artist: "Puzzle Band, Hamid Hiraad", durationS: 200 },
+    ],
+    catalog: null,
+    searchYtm,
+  });
+  assert.equal(matches[0].status, "unmatched");
+  assert.equal(matches[0].videoId, null); // nothing added by itself
+  assert.equal(matches[0].alternatives[0].videoId, "aaaaaaaaaaa"); // still offered
+  assert.equal(matches[0].alternatives[0].artistOk, undefined);
+  assert.equal(matches[1].status, "matched");
+  assert.equal(matches[1].videoId, "bbbbbbbbbbb");
+});

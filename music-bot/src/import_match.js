@@ -55,6 +55,11 @@ function nameScore(a, b) {
  * the import didn't ask for loses half its title score.
  */
 export function scoreImportMatch(want, cand) {
+  return importMatchParts(want, cand).score;
+}
+
+/** The score and its artist part (0..1), see [scoreImportMatch]. */
+export function importMatchParts(want, cand) {
   const wt = norm(cleanImportTitle(want.title)), ct = norm(cleanImportTitle(cand.title));
   let title = nameScore(wt, ct);
   if (OTHER_TAKE.test(cand.title || "") && !OTHER_TAKE.test(want.title || "")) title *= 0.5;
@@ -69,7 +74,7 @@ export function scoreImportMatch(want, cand) {
     const d = Math.abs(cand.durationS - want.durationS);
     dur = d <= 3 ? 1 : d <= 8 ? 0.7 : d <= 20 ? 0.3 : 0;
   }
-  return Math.round((0.45 * title + 0.35 * artist + 0.2 * dur) * 1000) / 1000;
+  return { score: Math.round((0.45 * title + 0.35 * artist + 0.2 * dur) * 1000) / 1000, artist };
 }
 
 /** Detect which source a playlist URL belongs to. */
@@ -485,6 +490,7 @@ export async function matchTracks({ tracks, catalog, searchYtm }) {
               title: r.title,
               artist: r.channel || "",
               score,
+              artistOk: importMatchParts(base, { title: r.title, artist: r.channel || "", durationS: r.duration ?? null }).artist >= 0.7,
             });
           }
           alts.sort((a, b) => b.score - a.score);
@@ -504,15 +510,21 @@ export async function matchTracks({ tracks, catalog, searchYtm }) {
       hit = alts[0];
       status = hit.score >= 0.45 ? "ambiguous" : "unmatched";
     }
+    // Someone else's song (same title, other artist) is never added on its
+    // own: the listener picks it from the alternatives if it's right.
+    if (hit?.artistOk === false) status = "unmatched";
 
+    // Unmatched: no song is chosen (apps add a chosen one), the guess is
+    // offered first among the alternatives.
+    const chosen = hit?.videoId && status !== "unmatched" ? hit : null;
     matches.push({
       input: base,
-      videoId: hit?.videoId || null,
-      title: hit?.title || base.title,
-      artist: hit?.artist || base.artist,
-      score: hit?.score ?? 0,
-      status: hit?.videoId ? status : "unmatched",
-      alternatives: alts.slice(0, 5).filter((a) => a.videoId !== hit?.videoId),
+      videoId: chosen?.videoId || null,
+      title: chosen?.title || base.title,
+      artist: chosen?.artist || base.artist,
+      score: chosen?.score ?? hit?.score ?? 0,
+      status: chosen ? status : "unmatched",
+      alternatives: alts.slice(0, 5).filter((a) => a.videoId !== chosen?.videoId).map(({ artistOk, ...a }) => a),
     });
   }
   return { matches };

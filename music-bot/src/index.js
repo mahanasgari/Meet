@@ -601,14 +601,18 @@ function snapshotCatalog() {
   const out = joinPath(SHARES, "catalog", "catalog-snapshot.db");
   const src = joinPath(SHARES, "catalog", "catalog.db");
   // The snapshot is as big as the catalog and is written beside the old one.
-  // Short of room: the old one goes first; still short (under 2 GB left
-  // after writing): no snapshot. A full disk stops the music bot itself.
+  // Short of room: the old one goes first; still short: no snapshot. Room
+  // means a fifth of the disk still free after writing it (at least 2 GB):
+  // on Germany's 38 GB disk a 6 GB snapshot took the space the nightly
+  // backup needed (2026-12-05). Turkey and the US keep snapshots too.
   try {
+    const fsNow = () => statfsSync(SHARES);
     const free = () => {
-      const fs = statfsSync(SHARES);
+      const fs = fsNow();
       return fs.bavail * fs.bsize;
     };
-    const need = statSync(src).size * 1.1 + 2 * 1024 ** 3;
+    const total = fsNow().blocks * fsNow().bsize;
+    const need = statSync(src).size * 1.1 + Math.max(2 * 1024 ** 3, 0.2 * total);
     if (free() < need + (existsSync(out) ? statSync(out).size : 0)) rmSync(out, { force: true });
     if (free() < need) {
       console.log(`[archive] no catalog snapshot: ${Math.round(free() / 1024 ** 2)} MB free`);

@@ -107,15 +107,33 @@ BYTES=$(( $(stat -c %s "$CAT") + $(stat -c %s "$DATA") ))
 FILES="$(basename "$CAT") + $(basename "$DATA")"
 say "compressed: $FILES ($((BYTES >> 20)) MB)"
 
-# 4. Upload both to the private backup channel (as the store bot, MTProto: up to 2 GB a file).
+# 4. Upload both to the private backup channel (as the store bot, MTProto: up
+#    to 2 GB a file; bigger ones go as 1900 MB parts: cat the parts to restore).
+#    A failed upload doesn't stop the copy to bl-store; the backup still
+#    reports the failure at the end.
 docker cp /usr/local/lib/tg-upload.mjs "$C:/app/tg-upload.mjs"
 info="${check#quick_check ok }"
+TG_ERR=""
+tg_send() { # <file> <caption>
+  local out
+  out=$(docker exec -w /app "$C" node tg-upload.mjs "$CHANNEL" "/shares/dbbak/$(basename "$1")" "$2" 2>&1 \
+    | grep -v Experimental | tail -3 | tr '\n' ' ') || true
+  say "telegram $(basename "$1"): $out"
+  echo "$out" | grep -q 'SENT' || TG_ERR="${TG_ERR}$(basename "$1"): ${out:0:200}; "
+}
 for f in "$CAT" "$DATA"; do
   sum=$(sha256sum "$f" | cut -c1-16)
-  out=$(docker exec -w /app "$C" node tg-upload.mjs "$CHANNEL" "/shares/dbbak/$(basename "$f")" \
-    "MiniPlayer home backup $STAMP UTC (Germany): $(basename "$f"), $info. zstd; sha256 starts $sum." 2>&1 | grep -v Experimental | tail -1)
-  say "$out"
-  echo "$out" | grep -q '^SENT' || fail "Telegram upload of $(basename "$f"): $out"
+  cap="MiniPlayer home backup $STAMP UTC (Germany): $(basename "$f"), $info. zstd; sha256 starts $sum."
+  if [ "$(stat -c %s "$f")" -le $((1900 * 1024 * 1024)) ]; then
+    tg_send "$f" "$cap"
+  else
+    split -b 1900M -d -a 2 "$f" "$f.part"
+    chown 1000:1000 "$f".part*
+    for p in "$f".part*; do
+      tg_send "$p" "$cap Part $(basename "$p"): cat the parts in order."
+      rm -f "$p"
+    done
+  fi
 done
 
 # 5. To bl-store (keeps 14 nights), then nothing left here.
@@ -129,6 +147,7 @@ for f in "$CAT" "$DATA"; do
   rm -f "$f"
 done
 
+[ -z "$TG_ERR" ] || fail "Telegram upload (bl-store copy is fine): $TG_ERR"
 status true ""
 say "DONE"
 tail -n 300 "$LOG" > "$LOG.tmp" && cat "$LOG.tmp" > "$LOG" && rm -f "$LOG.tmp"

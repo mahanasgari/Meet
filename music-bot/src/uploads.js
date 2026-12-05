@@ -7,6 +7,7 @@
 //
 // Own database (shares/uploads/uploads.db): not part of the catalog, so it
 // doesn't sync to the mirrors. Covers in shares/uploads/art/<id>.jpg.
+import { normSearch } from "./search_text.js";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
@@ -57,6 +58,9 @@ function run(bin, args, { timeoutMs = 120_000 } = {}) {
   });
 }
 
+const MAX_PENDING = 20;
+const searchText = ({ title, artist, album }) => normSearch([title, artist, album].filter(Boolean).join(" "));
+
 export class Uploads {
   /**
    * [dir]: shares/uploads. [store]: { uploadAudio(path, meta) → {msgId,size,mime}, delete(msgId) }
@@ -82,6 +86,12 @@ export class Uploads {
         visibility TEXT NOT NULL DEFAULT 'private', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS uploads_owner ON uploads(owner, created_at);
       CREATE INDEX IF NOT EXISTS uploads_sha ON uploads(sha256);`);
+    // Step 3 (public): review fields, added to databases from step 2.
+    const cols = new Set(this.db.prepare("PRAGMA table_info(uploads)").all().map((c) => c.name));
+    for (const [c, type] of [["requested_at", "INTEGER"], ["reviewed_at", "INTEGER"], ["review_note", "TEXT"], ["matched_id", "TEXT"], ["owner_note", "TEXT"], ["search", "TEXT"]]) {
+      if (!cols.has(c)) this.db.exec(`ALTER TABLE uploads ADD COLUMN ${c} ${type}`);
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS uploads_vis ON uploads(visibility, requested_at)");
     // Half-finished uploads from a restart.
     rmSync(join(dir, "tmp"), { recursive: true, force: true });
     mkdirSync(join(dir, "tmp"), { recursive: true });
@@ -102,8 +112,15 @@ export class Uploads {
       mime: r.mime,
       hasArt: !!r.has_art,
       visibility: r.visibility,
+      reviewNote: r.review_note ?? null,
+      matchedId: r.matched_id ?? null,
       createdAt: r.created_at,
     };
+  }
+
+  /** What anyone sees of a published song (no owner, no file details). */
+  #publicRow(r) {
+    return { id: r.id, title: r.title, artist: r.artist, album: r.album, durationS: r.duration_s, hasArt: !!r.has_art, visibility: "public" };
   }
 
   /** The owner's songs (newest first) and how much of the limit they use. */
@@ -122,10 +139,85 @@ export class Uploads {
     return this.db.prepare("SELECT * FROM uploads WHERE id=?").get(id) || null;
   }
 
-  /** May [uid] play / see [id]? (step 2: the owner only). */
+  /** May [uid] play / see [id]? The owner always; anyone once it's public. */
   canPlay(id, uid) {
     const r = this.get(id);
-    return Boolean(r && uid && r.owner === uid);
+    return Boolean(r && ((uid && r.owner === uid) || r.visibility === "public"));
+  }
+
+  /**
+   * The owner asks for their song to be public: it waits for review
+   * ("pending"). From private or after a refusal; [note] goes to the reviewer.
+   */
+  requestPublish(owner, id, { note } = {}) {
+    const r = this.get(id);
+    if (!r || r.owner !== owner) return { error: "not_found" };
+    if (r.visibility === "public" || r.visibility === "pending") return { song: this.#row(r) };
+    const waiting = this.db.prepare("SELECT COUNT(*) n FROM uploads WHERE owner=? AND visibility='pending'").get(owner).n;
+    if (waiting >= MAX_PENDING) return { error: "too_many_pending" };
+    this.db.prepare("UPDATE uploads SET visibility='pending', requested_at=?, owner_note=?, review_note=NULL, matched_id=NULL, updated_at=? WHERE id=?")
+      .run(this.now(), clean(note)?.slice(0, 300) ?? null, this.now(), id);
+    return { song: this.#row(this.get(id)) };
+  }
+
+  /** The owner takes it back: cancels the request, or unpublishes it. */
+  makePrivate(owner, id) {
+    const r = this.get(id);
+    if (!r || r.owner !== owner) return null;
+    this.db.prepare("UPDATE uploads SET visibility='private', requested_at=NULL, updated_at=? WHERE id=?").run(this.now(), id);
+    return this.#row(this.get(id));
+  }
+
+  /** Published songs matching [q] (every word in title, artist or album). */
+  searchPublic(q, limit = 10) {
+    const words = normSearch(q).split(" ").filter((w) => w.length >= 2).slice(0, 6);
+    if (!words.length) return [];
+    const where = words.map(() => "search LIKE ?").join(" AND ");
+    return this.db.prepare(`SELECT * FROM uploads WHERE visibility='public' AND ${where} ORDER BY reviewed_at DESC LIMIT ?`)
+      .all(...words.map((w) => `%${w}%`), Math.min(Math.max(limit, 1), 50))
+      .map((r) => this.#publicRow(r));
+  }
+
+  /** Public view of one published song (shared links, other listeners). */
+  publicSong(id) {
+    const r = this.get(id);
+    return r && r.visibility === "public" ? this.#publicRow(r) : null;
+  }
+
+  /** Admin: waiting songs (oldest first), then the latest decisions. */
+  reviewQueue({ recent = 30 } = {}) {
+    const full = (r) => ({ ...this.#row(r), owner: r.owner, ownerNote: r.owner_note ?? null, requestedAt: r.requested_at, reviewedAt: r.reviewed_at, codec: r.codec, size: r.size });
+    return {
+      pending: this.db.prepare("SELECT * FROM uploads WHERE visibility='pending' ORDER BY requested_at LIMIT 200").all().map(full),
+      recent: this.db.prepare("SELECT * FROM uploads WHERE reviewed_at IS NOT NULL ORDER BY reviewed_at DESC LIMIT ?").all(recent).map(full),
+    };
+  }
+
+  /**
+   * Admin decision on a song: "approve" (public, with any corrected
+   * details), "reject" ([note] says why), or "exists" (already on MiniPlayer
+   * as [matchedId]: stays private, the owner is pointed to that song).
+   * Approving a public song again just saves new details.
+   */
+  review(id, { action, title, artist, album, note, matchedId } = {}) {
+    const r = this.get(id);
+    if (!r) return null;
+    const t = this.now();
+    const details = {
+      title: title === undefined ? r.title : clean(title) || r.title,
+      artist: artist === undefined ? r.artist : clean(artist),
+      album: album === undefined ? r.album : clean(album),
+    };
+    if (action === "approve") {
+      this.db.prepare("UPDATE uploads SET visibility='public', title=?, artist=?, album=?, search=?, review_note=?, matched_id=NULL, reviewed_at=?, updated_at=? WHERE id=?")
+        .run(details.title, details.artist, details.album, searchText(details), clean(note) ?? null, t, t, id);
+    } else if (action === "reject" || action === "exists") {
+      const match = action === "exists" ? String(matchedId || "").trim().slice(0, 64) || null : null;
+      if (action === "exists" && !match) return null;
+      this.db.prepare("UPDATE uploads SET visibility='rejected', search=NULL, review_note=?, matched_id=?, reviewed_at=?, updated_at=? WHERE id=?")
+        .run(clean(note) ?? (match ? "Already on MiniPlayer" : null), match, t, t, id);
+    } else return null;
+    return this.#row(this.get(id));
   }
 
   artPath(id) {
@@ -218,6 +310,7 @@ export class Uploads {
   edit(owner, id, { title, artist, album } = {}) {
     const r = this.get(id);
     if (!r || r.owner !== owner) return null;
+    if (r.visibility === "public" || r.visibility === "pending") return { locked: true };
     const next = {
       title: title === undefined ? r.title : clean(title) || r.title,
       artist: artist === undefined ? r.artist : clean(artist),

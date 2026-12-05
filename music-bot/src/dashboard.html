@@ -234,7 +234,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["uploads", "Uploads"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
 
@@ -1129,6 +1129,75 @@ function pageExplore() {
   return card("Public playlists", '<div id="exList">' + exploreList() + "</div>", '<a href="#explore" data-act="exreload">Reload</a>');
 }
 
+/* Uploads review: listeners' songs asking to be public. Approve (with
+   corrected details), refuse with a reason, or mark as already on MiniPlayer. */
+function upKey(id) { return String(id).replace(/[^A-Za-z0-9_]/g, ""); }
+function upMatches(s) {
+  var m = arr(s.matches);
+  if (!m.length) return '<div class="muted">Not found in the catalog: approving keeps this file as the song.</div>';
+  return '<div class="muted">Looks like these catalog songs:</div>' + m.map(function (x) {
+    var who = arr(x.artists).map(function (a) { return a && a.name ? a.name : a; }).join(", ");
+    return '<div style="display:flex;gap:8px;align-items:center;margin:3px 0"><span style="flex:1;min-width:0">' + (x.exact ? '<span class="badge good">same name</span> ' : "") +
+      esc(x.title) + ' <span class="muted">' + esc(who) + " · " + '<a href="https://music.youtube.com/watch?v=' + esc(x.videoId) + '" target="_blank" rel="noreferrer">' + esc(x.videoId) + "</a>" + (x.archived ? " · archived" : "") + "</span></span>" +
+      '<button class="btn sm" data-act="upexists" data-id="' + esc(s.id) + '" data-m="' + esc(x.videoId) + '">Same song</button></div>';
+  }).join("");
+}
+function upCard(s) {
+  var k = upKey(s.id);
+  var input = function (f, label, v) { return '<label style="display:block;margin:4px 0"><span class="muted" style="display:inline-block;width:52px">' + label + '</span><input type="text" id="up-' + f + "-" + k + '" value="' + esc(v || "") + '" style="width:calc(100% - 60px)"></label>'; };
+  return '<div class="card" style="margin-bottom:10px">' +
+    '<div style="display:flex;gap:12px;align-items:flex-start">' +
+    (s.hasArt ? '<img data-upart="' + esc(s.id) + '" alt="" width="64" height="64" style="border-radius:8px;object-fit:cover;flex:none;background:var(--line)">' : "") +
+    '<div style="flex:1;min-width:0"><div class="muted">by ' + esc(s.owner) + " · " + fmt1((s.durationS || 0) / 60) + " min · " + bytes(s.size) + " · " + esc(s.codec || "") + " · asked " + esc(relMs(s.requestedAt)) + "</div>" +
+    (s.ownerNote ? '<div class="txt">“' + esc(s.ownerNote) + "”</div>" : "") +
+    input("t", "Title", s.title) + input("a", "Artist", s.artist) + input("l", "Album", s.album) + input("n", "Note", "") +
+    '<div id="up-play-' + k + '"><button class="btn sm" data-act="upplay" data-id="' + esc(s.id) + '">Listen</button></div>' +
+    upMatches(s) +
+    '<div class="row" style="margin-top:8px"><button class="btn primary" data-act="upapprove" data-id="' + esc(s.id) + '">Approve: make public</button> <button class="btn" data-act="upreject" data-id="' + esc(s.id) + '">Refuse</button></div>' +
+    "</div></div></div>";
+}
+function upRecent(s) {
+  var c = s.visibility === "public" ? "good" : s.visibility === "rejected" ? "bad" : "info";
+  return '<div style="padding:6px 0;border-bottom:1px solid var(--line)"><span class="badge ' + c + '">' + esc(s.visibility) + "</span> <b>" + esc(s.title) + '</b> <span class="muted">' + esc(s.artist || "") + " · by " + esc(s.owner) + " · " + esc(relMs(s.reviewedAt)) +
+    (s.matchedId ? " · same as " + esc(s.matchedId) : "") + (s.reviewNote ? " · " + esc(s.reviewNote) : "") + "</span></div>";
+}
+function loadUploads() {
+  api("api/uploads").then(function (r) {
+    state.uploads = r || { pending: [], recent: [] };
+    var e = $("upList"); if (e) { e.innerHTML = uploadsList(); upArt(); }
+  }).catch(function (e) { var x = $("upList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function upArt() {
+  // Covers need the token: fetched, then shown from memory.
+  Array.prototype.forEach.call(document.querySelectorAll("img[data-upart]"), function (img) {
+    var id = img.getAttribute("data-upart"); img.removeAttribute("data-upart");
+    fetch("api/uploads/art?id=" + encodeURIComponent(id), { headers: { "Authorization": "Bearer " + state.token } })
+      .then(function (r) { return r.ok ? r.blob() : null; }).then(function (b) { if (b) img.src = URL.createObjectURL(b); }).catch(function () {});
+  });
+}
+function uploadsList() {
+  var u = state.uploads;
+  if (!u) return empty("Loading…");
+  var p = arr(u.pending), r = arr(u.recent);
+  return (p.length ? p.map(upCard).join("") : empty("No songs waiting for review")) +
+    (r.length ? card("Recent decisions", r.map(upRecent).join("")) : "");
+}
+function pageUploads() {
+  if (!state.uploads) setTimeout(loadUploads, 0); else setTimeout(upArt, 0);
+  return card("Songs asking to be public", '<div id="upList">' + uploadsList() + "</div>", '<a href="#uploads" data-act="upreload">Reload</a>');
+}
+function upReview(id, action, matchedId) {
+  var k = upKey(id), v = function (f) { var e = $("up-" + f + "-" + k); return e ? e.value : undefined; };
+  var body = { id: id, action: action, note: v("n") || undefined };
+  if (action === "approve") { body.title = v("t"); body.artist = v("a"); body.album = v("l"); }
+  if (action === "exists") body.matchedId = matchedId;
+  if (action === "reject" && !body.note) { toast("Write the reason in Note first: the listener sees it"); var n = $("up-n-" + k); if (n) n.focus(); return; }
+  api("api/uploads/review", { body: body }).then(function () {
+    toast(action === "approve" ? "Public now" : action === "exists" ? "Marked as already on MiniPlayer" : "Refused");
+    loadUploads();
+  }).catch(function (e) { toast("Failed: " + e.message); });
+}
+
 function alertBadge(l) { var c = l === "down" ? "bad" : l === "up" ? "good" : l === "warn" ? "warn" : "info"; return '<span class="badge ' + c + '">' + esc(l || "info") + "</span>"; }
 function alertsTable(rows, id) {
   return table(id, [
@@ -1312,6 +1381,18 @@ function handleAct(a) {
     }).catch(function (e) { if (state.token) toast("Failed: " + e.message); });
   } else if (act === "copycode" || act === "copymsg") copyText(a.getAttribute("data-v"));
   else if (act === "exreload") { state.explore = null; loadExplore(); }
+  else if (act === "upreload") { state.uploads = null; loadUploads(); }
+  else if (act === "upapprove") upReview(a.getAttribute("data-id"), "approve");
+  else if (act === "upreject") upReview(a.getAttribute("data-id"), "reject");
+  else if (act === "upexists") upReview(a.getAttribute("data-id"), "exists", a.getAttribute("data-m"));
+  else if (act === "upplay") {
+    var uid = a.getAttribute("data-id"), box = $("up-play-" + upKey(uid));
+    a.disabled = true; a.textContent = "Loading…";
+    fetch("api/uploads/audio?id=" + encodeURIComponent(uid), { headers: { "Authorization": "Bearer " + state.token } })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.blob(); })
+      .then(function (b) { if (box) box.innerHTML = '<audio controls autoplay style="width:100%" src="' + URL.createObjectURL(b) + '"></audio>'; })
+      .catch(function (e) { a.disabled = false; a.textContent = "Listen"; toast("Failed: " + e.message); });
+  }
   else if (act === "exhide") {
     api("api/explore/hide", { body: { id: a.getAttribute("data-id"), hidden: a.getAttribute("data-h") === "1" } })
       .then(function () { loadExplore(); toast(a.getAttribute("data-h") === "1" ? "Hidden from Explore" : "Shown on Explore"); })
@@ -1364,7 +1445,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, uploads: pageUploads, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";

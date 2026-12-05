@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { Uploads, nameToTitle } from "../src/uploads.js";
-import { handleUploads } from "../src/upload_routes.js";
+import { handleUploads, handleUploadsAdmin } from "../src/upload_routes.js";
 
 const work = mkdtempSync(join(tmpdir(), "up-"));
 const tone = (name, secs, extra = []) => {
@@ -125,6 +125,80 @@ test("/uploads: needs a signed-in listener; explains refusals", async () => {
   assert.equal(list.used.songs, 1);
   assert.equal(list.limits.songs, 1000);
   await call("POST", "/uploads/delete?id=../x", "u1");
+  assert.equal(answers.pop()[0], 400);
+  u.close();
+});
+
+test("publishing: asked by the owner, reviewed, then everyone finds and plays it", async () => {
+  const u = open(fakeStore());
+  const { song } = await u.add("owner", createReadStream(MP3), { filename: "x.mp3" });
+  assert.equal(u.canPlay(song.id, "other"), false);
+  assert.deepEqual(u.searchPublic("khalij"), []);
+  assert.equal(u.requestPublish("other", song.id).error, "not_found");
+  assert.equal(u.requestPublish("owner", song.id, { note: "my own song" }).song.visibility, "pending");
+  // Waiting: still the owner's only; details locked.
+  assert.equal(u.canPlay(song.id, "other"), false);
+  assert.deepEqual(u.edit("owner", song.id, { title: "x" }), { locked: true });
+  const q = u.reviewQueue();
+  assert.equal(q.pending.length, 1);
+  assert.equal(q.pending[0].owner, "owner");
+  assert.equal(q.pending[0].ownerNote, "my own song");
+  // The reviewer fixes the details and approves.
+  const pub = u.review(song.id, { action: "approve", title: "Khalije Fars", artist: "Ebi" });
+  assert.equal(pub.visibility, "public");
+  assert.equal(pub.title, "Khalije Fars");
+  assert.equal(u.canPlay(song.id, "other"), true);
+  assert.equal(u.canPlay(song.id, null), true);
+  const found = u.searchPublic("ebi khalije");
+  assert.equal(found.length, 1);
+  assert.equal(found[0].owner, undefined);
+  assert.deepEqual(u.searchPublic("moein"), []);
+  assert.equal(u.publicSong(song.id).title, "Khalije Fars");
+  // The owner unpublishes: gone for everyone.
+  assert.equal(u.makePrivate("owner", song.id).visibility, "private");
+  assert.equal(u.canPlay(song.id, "other"), false);
+  assert.equal(u.publicSong(song.id), null);
+  // Asked again, found already on MiniPlayer: refused with the match.
+  u.requestPublish("owner", song.id);
+  assert.equal(u.review(song.id, { action: "exists" }), null);
+  const ex = u.review(song.id, { action: "exists", matchedId: "dQw4w9WgXcQ" });
+  assert.equal(ex.visibility, "rejected");
+  assert.equal(ex.matchedId, "dQw4w9WgXcQ");
+  assert.equal(ex.reviewNote, "Already on MiniPlayer");
+  assert.deepEqual(u.searchPublic("khalije"), []);
+  assert.equal(u.edit("owner", song.id, { album: "Mine" }).album, "Mine");
+  assert.equal(u.review(song.id, { action: "nope" }), null);
+  u.close();
+});
+
+test("/uploads publish routes and admin review", async () => {
+  const u = open(fakeStore());
+  const answers = [];
+  const sendJson = (_res, code, body) => answers.push([code, body]);
+  const call = (method, path, uid, body = {}) =>
+    handleUploads({ req: Object.assign(Readable.from([]), { method, headers: {} }), res: {}, url: new URL(`http://x${path}`), uploads: u, archive: null, uid, readBody: async () => body, sendJson });
+  const admin = (method, path, body = {}) =>
+    handleUploadsAdmin({ req: { method, headers: {} }, res: {}, url: new URL(`http://x${path}`), uploads: u, archive: null, readBody: async () => body, sendJson, findMatches: (a, t) => [{ videoId: "abcdefghijk", title: t, artists: [a] }] });
+  const { song } = await u.add("u1", createReadStream(MP3));
+  await call("POST", `/uploads/publish?id=${song.id}`, "u1", { note: "mine" });
+  assert.equal(answers.pop()[1].song.visibility, "pending");
+  await call("POST", `/uploads/edit?id=${song.id}`, "u1", { title: "x" });
+  assert.equal(answers.pop()[0], 409);
+  await admin("GET", "/admin/api/uploads");
+  const [, q] = answers.pop();
+  assert.equal(q.pending[0].matches[0].videoId, "abcdefghijk");
+  await admin("POST", "/admin/api/uploads/review", { id: song.id, action: "approve", album: "Live 2026" });
+  assert.equal(answers.pop()[1].song.visibility, "public");
+  // Anyone, even without a listener account, finds it and may fetch it.
+  await call("GET", "/uploads/public/search?q=khalij", null);
+  assert.equal(answers.pop()[1].songs[0].album, "Live 2026");
+  await call("GET", `/uploads/art?id=${song.id}`, null);
+  assert.notEqual(answers.pop()?.[0], 401);
+  await call("POST", `/uploads/private?id=${song.id}`, "u1");
+  assert.equal(answers.pop()[1].song.visibility, "private");
+  await call("GET", `/uploads/art?id=${song.id}`, null);
+  assert.equal(answers.pop()[0], 401);
+  await admin("POST", "/admin/api/uploads/review", { id: "bad", action: "approve" });
   assert.equal(answers.pop()[0], 400);
   u.close();
 });

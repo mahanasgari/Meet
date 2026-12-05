@@ -51,7 +51,7 @@ import { moodShelf, isMood } from "./mood_songs.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
-import { handleUploads } from "./upload_routes.js";
+import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
 import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
@@ -797,6 +797,20 @@ const uploads = catalog && archive
       ffprobe: process.env.FFPROBE_PATH || "ffprobe",
     })
   : null;
+/** Catalog songs that look like an upload (the reviewer checks it isn't already on MiniPlayer). */
+function uploadMatches(artist, title) {
+  if (!catalog || !title) return [];
+  const out = new Map();
+  const exact = artist ? catalog.findSongByName(artist, title) : null;
+  if (exact) {
+    const card = catalog.songCards([exact]).get(exact);
+    if (card) out.set(exact, { videoId: exact, title: card.title, artists: card.artists, archived: card.archived, exact: true });
+  }
+  for (const s of smartSearch(catalog, `${artist || ""} ${title}`, 5).songs) {
+    if (!out.has(s.videoId)) out.set(s.videoId, { videoId: s.videoId, title: s.title, artists: s.artists, archived: s.archived });
+  }
+  return [...out.values()].slice(0, 5);
+}
 if (baleStore) console.log(`[archive] bale secondary store on channel ${process.env.BALE_STORE_CHANNEL}`);
 
 if (catalog) {
@@ -5694,6 +5708,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Admin: Explore moderation (dashboard).
+    // --- Listeners' songs waiting to be public (step 3: reviewed here).
+    if (url.pathname === "/admin/api/uploads" || url.pathname.startsWith("/admin/api/uploads/")) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      await handleUploadsAdmin({ req, res, url, uploads, archive, readBody, sendJson, findMatches: uploadMatches });
+      return;
+    }
+
     if (url.pathname === "/admin/api/explore" || url.pathname === "/admin/api/explore/hide") {
       if (!isMasterToken(req)) {
         sendJson(res, 401, { error: "unauthorized" });

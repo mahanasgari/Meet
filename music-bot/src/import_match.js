@@ -1,10 +1,76 @@
 // Playlist import: fetch tracks from Spotify / Apple / SoundCloud / YouTube /
 // CSV, then match each row to a YouTube video_id for MiniPlayer's library.
 import { spawn } from "node:child_process";
-import { scoreMatch } from "./song_info.js";
+import { norm } from "./spotify.js";
 
 const IMPORT_LIMIT = 200;
 const YT_ID = /^[\w-]{11}$/;
+
+// --- Matching an imported song to a YouTube Music result -------------------
+
+/** Version tags that don't change which song it is ("- Original Mix", "(feat. X)"). */
+const VERSION_TAIL = /\s+[-–—]\s+(original( mix| version)?|radio edit|remaster(ed)?( \d{4})?|\d{4} remaster(ed)?|single version|album version|explicit|clean)\s*$/i;
+/** A different recording of the song, unless the import asks for it. */
+const OTHER_TAKE = /\b(live|cover|reimagined|remix|karaoke|instrumental|acoustic|unplugged|sped ?up|slowed|reverb|8d|lofi|lo-fi|piano version|in concert)\b/i;
+
+export function cleanImportTitle(t) {
+  return String(t || "").replace(VERSION_TAIL, "").replace(/\s*[([](feat|ft|with)\.?\s[^)\]]*[)\]]/gi, "").trim();
+}
+
+/** "A, B & C feat. D" → ["A","B","C","D"]. */
+export function splitArtists(s) {
+  return String(s || "")
+    .split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bx\b|\band\b|،)\s*/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** 0..1 likeness of two normalized strings (edit distance). */
+function likeness(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > Math.max(m, n) / 2) return 0;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return 1 - prev[n] / Math.max(m, n);
+}
+
+function nameScore(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const l = likeness(a, b);
+  if (l >= 0.8) return 0.9; // Persian spellings: shamaizadeh / shamaeezadeh
+  if (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))) return 0.7;
+  return 0;
+}
+
+/**
+ * 0..1: is [cand] ({title, artist, durationS}) the imported song ({title,
+ * artist, durationS})? Title 45%, artist 35%, length 20%; a live/cover/remix
+ * the import didn't ask for loses half its title score.
+ */
+export function scoreImportMatch(want, cand) {
+  const wt = norm(cleanImportTitle(want.title)), ct = norm(cleanImportTitle(cand.title));
+  let title = nameScore(wt, ct);
+  if (OTHER_TAKE.test(cand.title || "") && !OTHER_TAKE.test(want.title || "")) title *= 0.5;
+  const wa = splitArtists(want.artist).map(norm).filter(Boolean);
+  const ca = splitArtists(cand.artist).map(norm).filter(Boolean);
+  let artist = 0;
+  for (const a of wa) for (const b of ca) artist = Math.max(artist, nameScore(a, b));
+  // The artist is often in the video title ("Artist - Song") instead.
+  if (artist < 0.7 && wa.some((a) => a.length >= 4 && norm(cand.title).includes(a))) artist = Math.max(artist, 0.8);
+  let dur = 0.5;
+  if (Number.isFinite(want.durationS) && Number.isFinite(cand.durationS)) {
+    const d = Math.abs(cand.durationS - want.durationS);
+    dur = d <= 3 ? 1 : d <= 8 ? 0.7 : d <= 20 ? 0.3 : 0;
+  }
+  return Math.round((0.45 * title + 0.35 * artist + 0.2 * dur) * 1000) / 1000;
+}
 
 /** Detect which source a playlist URL belongs to. */
 export function detectSource(url) {
@@ -395,18 +461,24 @@ export async function matchTracks({ tracks, catalog, searchYtm }) {
 
     const alts = [];
     if (!hit || hit.score < 0.95) {
-      const q = `${base.artist} ${base.title}`.trim();
+      // The main artist and the plain title search best ("A, B, C - Song
+      // (feat. D) - Original Mix" finds covers and remixes).
+      const q = `${splitArtists(base.artist)[0] || ""} ${cleanImportTitle(base.title)}`.trim();
       if (q && searchYtm) {
         try {
-          const results = await searchYtm(q, { limit: 5 });
-          for (const r of results || []) {
-            const score = scoreMatch(
+          let results = (await searchYtm(q, { limit: 5 })) || [];
+          // Nothing close: the title alone (the artist's name is often spelled
+          // differently on YouTube Music).
+          const plain = cleanImportTitle(base.title);
+          const best = Math.max(0, ...results.map((r) => scoreImportMatch(base, { title: r.title, artist: r.channel || "", durationS: r.duration ?? null })));
+          if (best < 0.6 && plain && plain !== q) {
+            const seen = new Set(results.map((r) => r.id));
+            for (const r of (await searchYtm(plain, { limit: 5 }).catch(() => [])) || []) if (!seen.has(r.id)) results.push(r);
+          }
+          for (const r of results) {
+            const score = scoreImportMatch(
               { title: base.title, artist: base.artist, durationS: base.durationS },
-              {
-                title: r.title,
-                artists: r.channel ? [r.channel] : [],
-                durationS: r.duration ?? null,
-              },
+              { title: r.title, artist: r.channel || "", durationS: r.duration ?? null },
             );
             alts.push({
               videoId: r.id,

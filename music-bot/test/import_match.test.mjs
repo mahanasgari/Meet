@@ -11,6 +11,9 @@ import {
   expandSpotifyLink,
   splitSoundcloudTitle,
   flatPlaylistViaYtdlp,
+  scoreImportMatch,
+  cleanImportTitle,
+  splitArtists,
 } from "../src/import_match.js";
 import { EventEmitter } from "node:events";
 
@@ -134,4 +137,23 @@ test("SoundCloud full read: details per song, failed songs skipped, bare numbers
   assert.ok(!args.includes("--flat-playlist"));
   assert.equal(out.name, "Chill Guitar");
   assert.deepEqual(out.tracks.map((t) => [t.title, t.artist, t.durationS]), [["Hina's favorite toy", "Aisake", 100], ["Delam", "Moein", 200]]);
+});
+
+test("import matching: several artists, spellings, version tags, covers", () => {
+  assert.deepEqual(splitArtists("Puzzle Band, Hamid Hiraad & Sami x Y feat. Z"), ["Puzzle Band", "Hamid Hiraad", "Sami", "Y", "Z"]);
+  assert.equal(cleanImportTitle("Gol Pari - Original Mix"), "Gol Pari");
+  assert.equal(cleanImportTitle("Dafi Joon (feat. Edvin)"), "Dafi Joon");
+  const want = (title, artist, durationS = 200) => ({ title, artist, durationS });
+  // One of several Spotify artists is enough.
+  assert.ok(scoreImportMatch(want("Delaram", "Puzzle Band, Hamid Hiraad"), { title: "Delaram", artist: "Puzzle Band", durationS: 201 }) >= 0.75);
+  // Persian spelling differences still match.
+  assert.ok(scoreImportMatch(want("Rotab (Bandari)", "Hassan Shamaizadeh"), { title: "Rotab", artist: "Hassan Shamaeezadeh", durationS: 200 }) >= 0.75);
+  assert.ok(scoreImportMatch(want("Havaie Shodi", "Mohsen Yeganeh"), { title: "Havai Shodi", artist: "Mohsen Yeganeh", durationS: 200 }) >= 0.75);
+  // A cover the import didn't ask for loses to the original.
+  const cover = scoreImportMatch(want("Ki Behtar Az To", "Aref"), { title: "Ki Behtar Az To (Persian Rock Reimagined)", artist: "Robot 29", durationS: 230 });
+  assert.ok(cover < 0.45, `cover ${cover}`);
+  // A different song by someone else stays low.
+  assert.ok(scoreImportMatch(want("Baz Baroon", "Meysam Ebrahimi"), { title: "Baroon", artist: "Jasem Khodarahmi", durationS: 260 }) < 0.45);
+  // A live version asked for is fine.
+  assert.ok(scoreImportMatch(want("Delaram (Live)", "Puzzle Band"), { title: "Delaram (Live)", artist: "Puzzle Band", durationS: 200 }) >= 0.75);
 });

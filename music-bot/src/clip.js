@@ -1,5 +1,7 @@
 // Song clips for sharing: a 5–60 s piece of a song as an MP3 with title,
-// artist and the cover embedded (so chat apps show it as music).
+// artist and the cover embedded (so chat apps show it as music), or with
+// voice=1 as a voice message: mono Ogg/Opus with no tags or cover, the form
+// Telegram and WhatsApp play as a voice note.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +20,7 @@ export function clipParams(q) {
   if (!m || !/^https:\/\/(www\.|music\.)?youtube\.com\/watch\?/.test(url)) return null;
   // full=1: the whole song as a file (songs up to 20 minutes).
   const full = q.get("full") === "1";
+  const voice = !full && q.get("voice") === "1";
   const start = full ? 0 : Math.floor(Number(q.get("start")));
   const dur = full ? 0 : Math.floor(Number(q.get("dur")));
   if (!full) {
@@ -28,6 +31,7 @@ export function clipParams(q) {
     url: `https://www.youtube.com/watch?v=${m[1]}`,
     id: m[1],
     full,
+    voice,
     start,
     dur,
     title: clean(q.get("title"), 120) || "Clip",
@@ -85,6 +89,7 @@ export async function makeClip(p, { ytdlp, ffmpeg, ytdlpArgs = [], localFile = n
   try {
     // From the song archive when the server has the file (no YouTube request).
     const src = localFile || (await downloadSource(p, dir, ytdlp, ytdlpArgs));
+    if (p.voice) return await voiceClip(p, src, dir, ffmpeg);
     // Cover art is optional: the clip still works without it.
     let cover = null;
     try {
@@ -125,9 +130,30 @@ export async function makeClip(p, { ytdlp, ffmpeg, ytdlpArgs = [], localFile = n
     );
     if (statSync(out).size < 10_000) throw new Error("clip too small");
     const safe = `${p.artist ? p.artist + " - " : ""}${p.title}`.replace(/[\/\\:*?<>|]/g, "").slice(0, 100);
-    return { dir, file: out, name: p.full ? `${safe}.mp3` : `${safe} (clip).mp3` };
+    return { dir, file: out, name: p.full ? `${safe}.mp3` : `${safe} (clip).mp3`, mime: "audio/mpeg" };
   } catch (e) {
     rmSync(dir, { recursive: true, force: true });
     throw e;
   }
+}
+
+/** The voice-message form: mono 48 kHz Opus in Ogg, no metadata, no cover. */
+async function voiceClip(p, src, dir, ffmpeg) {
+  const out = join(dir, "voice.ogg");
+  const fadeOut = Math.max(0, p.dur - 1);
+  await run(
+    ffmpeg,
+    [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-ss", String(p.start),
+      "-i", src,
+      "-map", "0:a", "-vn", "-map_metadata", "-1",
+      "-t", String(p.dur), "-af", `afade=t=in:d=0.4,afade=t=out:st=${fadeOut}:d=1`,
+      "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "64k", "-application", "audio",
+      out,
+    ],
+    60_000,
+  );
+  if (statSync(out).size < 5_000) throw new Error("clip too small");
+  return { dir, file: out, name: "voice-message.ogg", mime: "audio/ogg" };
 }

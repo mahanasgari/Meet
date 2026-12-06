@@ -6327,7 +6327,7 @@ const server = http.createServer(async (req, res) => {
         res.setHeader("X-MP-Source", localFile ? `archive:${archive.serverId}` : "youtube");
         const size = statSync(made.file).size;
         res.writeHead(200, {
-          "Content-Type": "audio/mpeg",
+          "Content-Type": made.mime || "audio/mpeg",
           "Content-Length": size,
           "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(made.name)}`,
         });

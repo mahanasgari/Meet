@@ -138,14 +138,19 @@ export function feltMood(row, ctx = {}) {
   const major = row.scale === "major" ? 1 : row.scale === "minor" ? 0 : 0.5;
   const pSad = P("sad"), pHappy = P("happy"), pVal = P("valence"), pAr = P("arousal"), pRel = P("relaxed"), pEn = P("energy"), pAgg = P("aggressive");
 
-  let sad = 0.3 * pSad + 0.25 * (1 - pVal) + 0.12 * minor + 0.1 * pRel + 0.1 * (1 - pAr) + 0.13 * (1 - pHappy);
+  // Low valence and a minor key mean sadness in a calm song, but tension in an
+  // energetic one (rap and trap are mostly minor with low valence): those two
+  // count less the more energetic the song is (calm songs: unchanged).
+  const lively = Math.max(0, (pAr + pEn) / 2 - 0.5) * 2;
+  const dark = 0.25 * (1 - pVal) + 0.12 * minor;
+  let sad = 0.3 * pSad + dark * (1 - 0.65 * lively) + 0.1 * pRel + 0.1 * (1 - pAr) + 0.13 * (1 - pHappy);
   let happy = 0.3 * pHappy + 0.3 * pVal + 0.15 * major + 0.25 * (1 - pSad);
   let chill = 0.35 * pRel + 0.25 * (1 - pAr) + 0.2 * (1 - pEn) + 0.2 * (1 - pAgg);
   let energetic = 0.4 * pEn + 0.35 * pAr + 0.25 * pAgg;
   const s = { sad, happy, chill, energetic, dance: 0 };
   add(s, textPriors(ctx.title), tagPriors(ctx.tags), lyricPriors(ctx.lyrics));
   for (const m of ["sad", "happy", "chill", "energetic"]) s[m] = clamp01(s[m]);
-  s.dance = clamp01(P("danceability") * (1 - s.sad) * (0.5 * P("party") + 0.5 * s.happy) * 1.6 + (s.dance ?? 0));
+  s.dance = clamp01(P("danceability") * (1 - 0.6 * s.sad) * (0.5 * P("party") + 0.5 * s.happy) * 1.6 + (s.dance ?? 0));
 
   // Listeners' votes dominate: 2+ votes, or the asker's own.
   const v = ctx.votes;

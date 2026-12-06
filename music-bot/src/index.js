@@ -5533,6 +5533,11 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const info = catalog.songInfo(id) || {};
+      if (!info.genre) {
+        // Deezer has no genre for many independent (Persian) releases.
+        const g = catalog.genreGuess(id);
+        if (g) Object.assign(info, { genre: g.genre, genreSource: g.source });
+      }
       const lastfm = catalog.lastfmInfo(id);
       const analysis = catalog.analysisInfo(id);
       if (analysis) {

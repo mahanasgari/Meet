@@ -239,6 +239,11 @@ const CRAWL_OK_MS = 30 * DAY;
 const CRAWL_FAIL_MS = DAY;
 
 import { normTitle } from "./lastfm.js";
+// Last.fm / MusicBrainz tags that name a genre (not "persian", "seen live", moods…).
+const GENRE_WORD = /\b(rap|hip[- ]?hop|trap|drill|grime|pop|rock|metal|punk|indie|jazz|blues|soul|funk|r&b|rnb|disco|house|techno|trance|edm|electronic|electronica|dubstep|drum and bass|ambient|lo-?fi|folk|country|classical|opera|reggae|dancehall|latin|reggaeton|salsa|traditional|sonati|maghami|soundtrack|singer-songwriter|new age|world music|chanson|k-pop|j-pop|bandari)\b/i;
+const isGenreTag = (t) => typeof t === "string" && t.length <= 40 && GENRE_WORD.test(t);
+/** "persian rap" → "Persian rap", "hip-hop" → "Hip-hop" (kept: "R&B", "K-pop"). */
+const niceGenre = (t) => (t === t.toLowerCase() ? t[0].toUpperCase() + t.slice(1) : t);
 const parse = (s, fallback = null) => {
   if (s == null) return fallback;
   try { return JSON.parse(s); } catch { return fallback; }
@@ -1980,6 +1985,11 @@ export class Catalog {
         aliases: parse(a.aliases_json, []).map((x) => x?.name).filter(Boolean).slice(0, 10),
       };
     }
+    // MusicBrainz often has no genres for Persian artists: their Last.fm tags.
+    if (!out.artist?.genres?.length) {
+      const g = this.artistGenreTags(videoId);
+      if (g.length) out.artist = { ...(out.artist || {}), genres: g };
+    }
     return out;
   }
 
@@ -2181,7 +2191,9 @@ export class Catalog {
     this.#setTags(videoId, "analysis", tags);
     // The mood tag is the felt label (title, tags, lyrics, votes and the catalog's own percentiles).
     const f = this.mood.feltFor(videoId);
-    this.#setTags(videoId, "mood", f && f.label !== "mixed" ? [{ tag: FELT_TAG[f.label], weight: f[f.label] }] : []);
+    // Every strong felt mood (a party rap song is energetic and dance).
+    const moods = f ? Object.keys(FELT_TAG).filter((m) => m === f.label || f[m] >= 0.6).sort((a, b) => f[b] - f[a]) : [];
+    this.#setTags(videoId, "mood", moods.map((m) => ({ tag: FELT_TAG[m], weight: f[m] })));
   }
 
   // ------------------------------------------------------------ felt mood
@@ -2235,7 +2247,9 @@ export class Catalog {
 
   /** One slice of the one-off re-tag of analyzed songs with the felt label: { done, n }. */
   retagMoods(limit = 500) {
-    const key = "mood_retag_v1";
+    // v2: the mood model changed (2026-12-06; energetic minor-key songs
+    // were tagged sad). Runs only where backfills are on (HOME_BACKFILLS=1).
+    const key = "mood_retag_v2";
     const st = parse(this.#sql("SELECT value FROM meta WHERE key=?").get(key)?.value, { a: 0, d: false });
     if (st.d) return { done: true, n: 0 };
     let n = 0;
@@ -2342,6 +2356,47 @@ export class Catalog {
         release?.country ?? null, release?.label ?? null, now);
       if (release) this.#setTags(videoId, "discogs", [...(release.genres ?? []), ...(release.styles ?? [])].map((tag) => ({ tag, weight: 1 })));
     });
+  }
+
+  /**
+   * A genre when Deezer has none: Discogs (style, then genre), MusicBrainz
+   * artist genres, the song's Last.fm tags, its artists' Last.fm tags, then
+   * the genre heard in the audio. { genre, source } or null. Only key lookups.
+   */
+  genreGuess(videoId) {
+    const d = this.#sql("SELECT genres_json, styles_json FROM discogs_releases WHERE video_id=?").get(videoId);
+    const dg = [...parse(d?.styles_json, []), ...parse(d?.genres_json, [])].find((x) => typeof x === "string" && x);
+    if (dg) return { genre: dg, source: "discogs" };
+    const artists = this.#sql("SELECT artist_id FROM song_artists WHERE video_id=? ORDER BY position LIMIT 4").all(videoId).map((r) => r.artist_id);
+    for (const a of artists) {
+      const g = parse(this.#sql("SELECT genres_json FROM mb_artists WHERE artist_id=?").get(a)?.genres_json, [])
+        .map((x) => (typeof x === "string" ? x : x?.name)).find(isGenreTag);
+      if (g) return { genre: niceGenre(g), source: "musicbrainz" };
+    }
+    const lt = parse(this.#sql("SELECT tags_json FROM lastfm_tracks WHERE video_id=?").get(videoId)?.tags_json, []).find(isGenreTag);
+    if (lt) return { genre: niceGenre(lt), source: "lastfm" };
+    for (const a of artists) {
+      const g = parse(this.#sql("SELECT tags_json FROM lastfm_artists WHERE artist_id=?").get(a)?.tags_json, []).find(isGenreTag);
+      if (g) return { genre: niceGenre(g), source: "lastfm-artist" };
+    }
+    const top = parse(this.#sql("SELECT genres_json FROM song_analysis WHERE video_id=? AND error IS NULL").get(videoId)?.genres_json, [])[0];
+    if (top?.name && top.p >= 0.25) {
+      const [family, style] = String(top.name).split("---").map((x) => x.trim());
+      return { genre: style && style !== family ? `${family} / ${style}` : family, source: "audio" };
+    }
+    return null;
+  }
+
+  /** The song's artists' genre-like Last.fm tags (when MusicBrainz has none). */
+  artistGenreTags(videoId, limit = 5) {
+    const out = [];
+    for (const { artist_id: a } of this.#sql("SELECT artist_id FROM song_artists WHERE video_id=? ORDER BY position LIMIT 4").all(videoId)) {
+      for (const t of parse(this.#sql("SELECT tags_json FROM lastfm_artists WHERE artist_id=?").get(a)?.tags_json, [])) {
+        const g = isGenreTag(t) ? niceGenre(t) : null;
+        if (g && !out.some((x) => x.toLowerCase() === g.toLowerCase())) out.push(g);
+      }
+    }
+    return out.slice(0, limit);
   }
 
   discogsInfo(videoId) {

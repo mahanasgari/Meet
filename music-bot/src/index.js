@@ -5732,7 +5732,22 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 503, { error: "not_ready" });
         return;
       }
-      const persian = url.searchParams.get("persian") === "1";
+      // Persian first: the app says so (phone in Persian), or a quarter of
+      // the listener's recent songs (recent=id,id,…) are by Persian artists,
+      // whatever script their titles are in.
+      let persian = url.searchParams.get("persian") === "1";
+      const recent = String(url.searchParams.get("recent") || "")
+        .split(",")
+        .filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
+        .slice(0, 60);
+      if (!persian && recent.length >= 5) {
+        try {
+          const st = syncDb.db.prepare(`SELECT 1 FROM song_artists sa JOIN persian_artists p ON p.artist_id=sa.artist_id
+            WHERE sa.video_id=? LIMIT 1`);
+          const n = recent.filter((id) => st.get(id)).length;
+          persian = n / recent.length >= 0.25;
+        } catch {}
+      }
       const key = `g:${persian}`;
       let body = songBrowseCache.get(key);
       if (!body) {
@@ -5740,7 +5755,7 @@ const server = http.createServer(async (req, res) => {
         const art = browseCards(groups.flatMap((g) => g.tiles.flatMap((t) => t.art)));
         const byId = new Map(art.map((c) => [c.videoId, c]));
         for (const g of groups) for (const t of g.tiles) t.art = t.art.filter((id) => byId.has(id));
-        body = { builtAt: songBrowse.builtAt, groups };
+        body = { builtAt: songBrowse.builtAt, persian, groups };
         songBrowseCache.set(key, body);
       }
       sendJson(res, 200, body);

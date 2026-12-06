@@ -94,7 +94,7 @@ const PERSIAN = [
   ["fa-live", "Persian Live", "اجرای زنده", (s, H) => (s.fa && H.isLive(s) ? 1 : 0)],
   ["fa-film", "Film & TV Songs", "تیتراژ و فیلم", (s, H) => s.fa && (H.title(s, /تیتراژ|سریال|soundtrack|ost\b|فیلم/) || H.tag(s, /soundtrack|stage & screen|score/)) ? 1 : 0],
   ["fa-religious", "Madahi & Noha", "مداحی و نوحه", (s, H) => (H.seed(s, "religious") || H.title(s, /نوحه|مداحی|مولودی|روضه|noheh|nohe\b|madahi|maddahi/)) ? 1 : 0],
-  ["fa-kurdish", "Kurdish", "کردی", (s, H) => (H.seed(s, "kurdish") || H.title(s, /کردی|کوردی|kurdi\b|kurdish|kurdî/) || H.tag(s, /kurdish/, { strict: true })) ? 1 : 0],
+  ["fa-kurdish", "Kurdish", "کردی", (s, H) => (H.seed(s, "kurdish") || H.title(s, /کوردی|kurdi\b|kurdish|kurdî/i) || H.tag(s, /kurdish/, { strict: true })) ? 1 : 0],
   ["fa-lori", "Lori & Bakhtiari", "لری و بختیاری", (s, H) => (H.seed(s, "lori") || H.title(s, /لری|بختیاری|\blori\b|bakhtiari/)) ? 1 : 0],
   ["fa-azeri", "Turkish & Azeri", "ترکی و آذری", (s, H) => (s.fa || H.seed(s, "azeri")) && (H.seed(s, "azeri") || H.title(s, /ترکی|آذری|torki|azeri|azerbaijan/)) ? 1 : 0],
   ["fa-gilaki", "Gilaki & Mazani", "گیلکی و مازنی", (s, H) => (H.seed(s, "gilaki") || H.title(s, /گیلکی|مازنی|مازندرانی|gilaki|mazani/)) ? 1 : 0],
@@ -125,7 +125,7 @@ const ACTIVITIES = [
   ["study", "Study", "مطالعه", (s, H) => Math.max(H.tag(s, /lo-?fi|chillhop|study|piano|ambient|classical/, { strict: true }) * (H.mood(s, "aggressive") < 0.5 ? 1 : 0), H.mood(s, "relaxed") * (H.pct(s, "instrumental") >= 0.7 ? 1 : 0))],
   ["sleep", "Sleep", "خواب", (s, H) => H.mood(s, "relaxed") * (H.pct(s, "energy") <= 0.1 && H.pct(s, "acoustic") >= 0.5 ? 1 : 0)],
   ["meditation", "Meditation", "مدیتیشن", (s, H) => Math.max(H.tag(s, /ambient|new age|meditation|drone|healing/, { strict: true }), H.pct(s, "instrumental") >= 0.9 && H.pct(s, "energy") <= 0.1 ? 0.8 : 0)],
-  ["gaming", "Gaming", "گیمینگ", (s, H) => Math.max(H.tag(s, /dubstep|drum (and|&|n) bass|phonk|edm|video game/, { strict: true }), H.pct(s, "electronic") >= 0.8 && H.pct(s, "energy") >= 0.75 ? 0.8 : 0)],
+  ["gaming", "Gaming", "گیمینگ", (s, H) => Math.max(H.tag(s, /dubstep|drum (and|&|n) bass|phonk|video game|chiptune|synthwave|hardstyle/, { strict: true }), H.pct(s, "electronic") >= 0.92 && H.pct(s, "energy") >= 0.85 && H.mood(s, "aggressive") >= 0.6 ? 0.7 : 0)],
   ["dinner", "Dinner", "شام", (s, H) => (H.mood(s, "sad") >= 0.4 ? 0 : Math.max(H.tag(s, /jazz|bossa|soul/, { strict: true }) * (H.mood(s, "relaxed") >= 0.5 ? 1 : 0), H.mood(s, "relaxed") >= 0.6 && H.pct(s, "acoustic") >= 0.7 && H.pct(s, "energy") <= 0.5 ? 0.8 : 0))],
   ["morning", "Morning", "صبح", (s, H) => H.mood(s, "happy") * (H.pct(s, "energy") >= 0.4 && H.pct(s, "energy") <= 0.75 && H.pct(s, "acoustic") >= 0.4 ? 1 : 0)],
   ["date-night", "Date night", "قرار عاشقانه", (s, H) => H.tag(s, /r&b|rnb|soul|slow jam/, { strict: true }) * (H.mood(s, "relaxed") >= 0.5 || H.mood(s, "aggressive") < 0.4 ? 1 : 0)],
@@ -307,7 +307,7 @@ export function guessLang(s) {
   if (/[぀-ヿ]/.test(text)) return "ja";
   if (/[一-鿿]/.test(text)) return "zh";
   if (/[Ѐ-ӿ]/.test(text)) return "ru";
-  if (/[Ͱ-Ͽ]/.test(text)) return "el";
+  if ((text.match(/[Ͱ-Ͽ]/g) || []).filter((c) => c !== "Λ").length >= 3) return "el";
   if (/[ऀ-ॿ਀-੿]/.test(text)) return "hi";
   if (/[؀-ۿ]/.test(text)) return "ar"; // Persian songs are caught before (s.fa)
   if (/[ğışİ]/.test(text)) return "tr";
@@ -359,7 +359,7 @@ export function helpers(pct, now = Date.now()) {
     hasLastfm(s) {
       if (s.lf === undefined) {
         s.lf = false;
-        for (const [k, v] of s.tags) if (v.src === "lastfm" && !MOOD_TAGS.has(k)) s.lf = true;
+        for (const [k, v] of s.tags) if ((v.src === "lastfm" || v.src === "artist") && !MOOD_TAGS.has(k)) s.lf = true;
       }
       return s.lf;
     },
@@ -382,9 +382,9 @@ export function helpers(pct, now = Date.now()) {
     bpm: (s, lo, hi) => !!s.a && s.a.bpm >= lo && s.a.bpm <= hi,
     isNew: (s) => !!s.year && s.year >= thisYear - 1 && (s.createdAt ?? 0) >= now - 120 * 864e5,
     isLive: (s) => /\(live|\[live|live at|live from|live version|live in |- live\b|\blive\)|اجرای زنده|کنسرت/i.test(s.title || ""),
-    isInstr: (s) => /instrumental|بی ?کلام|بیکلام/i.test(s.title || "") || (!!s.a && (pct("instrumental", s.a.instrumental) ?? 0) >= 0.95 && s.a.instrumental >= 0.8),
+    isInstr: (s) => /instrumental|بی ?کلام|بیکلام/i.test(s.title || "") || (!!s.a && s.a.instrumental >= 0.93 && !/\(live|feat\.|ft\./i.test(s.title || "")),
     isFaRap: (s) => H.seed(s, "rap") || H.tag(s, RAP) >= 0.4,
-    isFaTrad: (s) => H.seed(s, "sonati") || (s.fa && (H.tag(s, TRAD, { strict: true }) > 0 || /سنتی|آواز|sonati|avaz\b/i.test(s.title || ""))),
+    isFaTrad: (s) => H.seed(s, "sonati") || (s.fa && (H.tag(s, TRAD, { strict: true }) > 0 || /سنتی|آواز|sonati/i.test(s.title || ""))),
     lang(s) {
       if (s.lang === undefined) s.lang = guessLang(s);
       return s.lang;

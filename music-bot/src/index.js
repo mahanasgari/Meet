@@ -1216,11 +1216,11 @@ function memoryLimitMb() {
 // The build needs ~350 MB on top of the server: a smaller container (Turkey,
 // 350 MB) takes home's tiles instead, daily.
 const SONG_BROWSE_LOCAL = process.env.SONG_BROWSE !== "0" && (memoryLimitMb() ?? 4096) >= (Number(process.env.SONG_BROWSE_MIN_MB) || 512);
-if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL && archive) {
+if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL) {
   const fetchHome = async () => {
     try {
-      const r = await fetch(`${archive.homeUrl}/browse/songs/data`, {
-        headers: { Authorization: `Bearer ${archive.token}` },
+      const r = await fetch(`${HOME_URL.replace(/\/+$/, "")}/browse/songs/data`, {
+        headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
         signal: AbortSignal.timeout(60_000),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);

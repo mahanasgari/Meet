@@ -4802,6 +4802,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: true, stored: lines.length });
         return;
       }
+      if (url.pathname === "/archive/ytm-lyrics") {
+        // For a mirror YouTube Music answers with nothing (see /lyrics/ytmusic).
+        const id = String(body.id || "");
+        sendJson(res, 200, { lyrics: /^[\w-]{11}$/.test(id) ? await ytmLyrics(id).catch(() => null) : null });
+        return;
+      }
       if (url.pathname === "/archive/sync-delete") {
         const id = String(body.uid || "").toLowerCase();
         if (/^[a-f0-9]{16,40}$/.test(id)) {
@@ -6145,7 +6151,12 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       try {
-        const out = url.pathname === "/lyrics/ytmusic" ? await ytmLyrics(id) : await ytCaptions(id);
+        let out = url.pathname === "/lyrics/ytmusic" ? await ytmLyrics(id) : await ytCaptions(id);
+        // YouTube Music isn't offered where it places some mirrors (the US
+        // one is seen as Iran): a mirror that got nothing asks home.
+        if (!out && url.pathname === "/lyrics/ytmusic" && !homeCatalog && archive) {
+          out = (await archive.home.post("/archive/ytm-lyrics", { id }, 20_000).catch(() => null))?.lyrics || null;
+        }
         const status = out ? 200 : 404;
         const body = JSON.stringify(out || { error: "not_found" });
         lyricsCache.set(key, { at: Date.now(), status, type: "application/json", body });

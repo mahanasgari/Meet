@@ -48,6 +48,7 @@ import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
 import { smartSearch } from "./smart_search.js";
 import { songRelated } from "./song_related.js";
 import { moodShelf, isMood } from "./mood_songs.js";
+import { browseGroups, tileSongs } from "./song_browse.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
@@ -1187,6 +1188,69 @@ if (catalog) {
     const daily = () => setTimeout(() => { persianPass(); daily(); }, untilHour()).unref();
     daily();
   }
+}
+
+// Browse songs (search page before typing, song_browse.js): tiles built once
+// a day on a worker thread from this server's catalog (home's, or a
+// mirror's copy), kept in song-browse.json so a restart serves them at once.
+const SONG_BROWSE_FILE = joinPath(SHARES, "catalog", "song-browse.json");
+let songBrowse = null;
+const songBrowseCache = new Map();
+if (syncDb) {
+  try {
+    if (existsSync(SONG_BROWSE_FILE)) songBrowse = JSON.parse(readFileSync(SONG_BROWSE_FILE, "utf8"));
+  } catch (e) {
+    console.warn("[browse] saved tiles unreadable:", e.message);
+  }
+}
+if (syncDb && process.env.SONG_BROWSE !== "0") {
+  let running = false;
+  const build = () => {
+    if (running) return;
+    running = true;
+    const w = new Worker(new URL("./song_browse_worker.js", import.meta.url), {
+      workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
+      // Mirrors have ~600 MB free: never let the build crowd the server out.
+      resourceLimits: { maxOldGenerationSizeMb: Number(process.env.SONG_BROWSE_HEAP_MB) || 384 },
+    });
+    w.once("message", (m) => {
+      running = false;
+      if (!m.ok) return console.error("[browse]", m.error);
+      songBrowse = m.built;
+      songBrowseCache.clear();
+      try {
+        writeFileSync(SONG_BROWSE_FILE, JSON.stringify(m.built));
+      } catch (e) {
+        console.warn("[browse] couldn't save:", e.message);
+      }
+      console.log(`[browse] ${Object.keys(m.built.tiles).length} tiles from ${m.songs} songs (load ${Math.round(m.loadMs / 1000)} s, build ${Math.round(m.buildMs / 1000)} s)`);
+    });
+    w.once("error", (e) => {
+      running = false;
+      console.error("[browse]", e.message);
+    });
+    w.once("exit", () => (running = false));
+  };
+  // Right after start only when there's nothing (or it's over 2 days old).
+  if (!songBrowse || Date.now() - (songBrowse.builtAt || 0) > 2 * 864e5) {
+    setTimeout(build, (Number(process.env.SONG_BROWSE_FIRST_DELAY_S) || 900) * 1000).unref();
+  }
+  // Daily at a quiet hour (02:30 UTC = 06:00 in Tehran by default).
+  const hour = Number(process.env.SONG_BROWSE_HOUR_UTC ?? 2.5);
+  const untilHour = () => {
+    const d = new Date();
+    d.setUTCHours(Math.floor(hour), Math.round((hour % 1) * 60), 0, 0);
+    if (d <= new Date()) d.setUTCDate(d.getUTCDate() + 1);
+    return d - Date.now();
+  };
+  const daily = () => setTimeout(() => { build(); daily(); }, untilHour()).unref();
+  daily();
+}
+
+/** Song cards for [ids], in order (ones the catalog doesn't know are left out). */
+function browseCards(ids) {
+  const cards = syncDb.songCards(ids);
+  return ids.map((id) => cards.get(id)).filter((c) => c?.title);
 }
 
 // In-house recommender (home only): friends' plays + co-listening + the
@@ -5624,6 +5688,50 @@ const server = http.createServer(async (req, res) => {
       }
       const seed = url.searchParams.get("seed");
       sendJson(res, 200, moodShelf(catalog, mood, Number(url.searchParams.get("limit")) || 40, seed == null || seed === "" ? undefined : Number(seed)));
+      return;
+    }
+
+    // --- Browse songs: the tile groups (Persian first for Persian listeners).
+    if (req.method === "GET" && url.pathname === "/browse/songs") {
+      if (!requireApiToken(req, res)) return;
+      if (!songBrowse || !syncDb) {
+        sendJson(res, 503, { error: "not_ready" });
+        return;
+      }
+      const persian = url.searchParams.get("persian") === "1";
+      const key = `g:${persian}`;
+      let body = songBrowseCache.get(key);
+      if (!body) {
+        const groups = browseGroups(songBrowse, { persian });
+        const art = browseCards(groups.flatMap((g) => g.tiles.flatMap((t) => t.art)));
+        const byId = new Map(art.map((c) => [c.videoId, c]));
+        for (const g of groups) for (const t of g.tiles) t.art = t.art.filter((id) => byId.has(id));
+        body = { builtAt: songBrowse.builtAt, groups };
+        songBrowseCache.set(key, body);
+      }
+      sendJson(res, 200, body);
+      return;
+    }
+    // --- One tile's songs: sort top|new, sub = a narrower chip, paged.
+    if (req.method === "GET" && url.pathname === "/browse/songs/tile") {
+      if (!requireApiToken(req, res)) return;
+      if (!songBrowse || !syncDb) {
+        sendJson(res, 503, { error: "not_ready" });
+        return;
+      }
+      const q = url.searchParams;
+      const page = tileSongs(songBrowse, String(q.get("id") || ""), {
+        sort: q.get("sort") === "new" ? "new" : "top",
+        sub: q.get("sub") || null,
+        offset: Math.max(0, Number(q.get("offset")) || 0),
+        limit: Math.min(100, Math.max(1, Number(q.get("limit")) || 50)),
+      });
+      if (!page) {
+        sendJson(res, 404, { error: "no_tile" });
+        return;
+      }
+      const { ids, ...rest } = page;
+      sendJson(res, 200, { ...rest, songs: browseCards(ids) });
       return;
     }
 

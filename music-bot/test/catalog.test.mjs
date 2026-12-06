@@ -226,7 +226,7 @@ test("reopen persists data and migration is idempotent", () => {
   const d = new Catalog(file);
   assert.equal(d.lookup("a").title, "T");
   assert.equal(d.stats(1, NOW).queue.queued, 1);
-  assert.equal(d.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, "27");
+  assert.equal(d.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, "28");
   d.close();
 });
 
@@ -287,7 +287,7 @@ test("v1 database upgrades in place to v2 and keeps old rows", () => {
   assert.equal(s.sourceKind, null);
   assert.equal(s.quality.label, null);
   assert.deepEqual(c.missingMeta(), ["old"]);
-  assert.equal(c.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, "27");
+  assert.equal(c.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, "28");
   c.close();
 });
 
@@ -395,6 +395,7 @@ test("v2 database upgrades to v3 in place and keeps data", () => {
   db.exec("DROP TABLE song_analysis;"); // v16
   db.exec("DROP TABLE discogs_releases; DROP TABLE discogs_artists; DROP TABLE song_links_ext; DROP TABLE song_tags;"); // v17
   db.exec("DROP TABLE mood_votes;"); // v22
+  db.exec("DROP TABLE lyric_timing; ALTER TABLE lyrics DROP COLUMN timing_at; ALTER TABLE lyrics DROP COLUMN timing_req;"); // v28
   db.exec("UPDATE meta SET value='2' WHERE key='schema_version'");
   db.close();
   const c2 = new Catalog(file);
@@ -460,6 +461,7 @@ test("migration v4: upgrades a v3 DB in place, data survives", async () => {
   db.exec("DROP TABLE song_analysis;"); // v16
   db.exec("DROP TABLE discogs_releases; DROP TABLE discogs_artists; DROP TABLE song_links_ext; DROP TABLE song_tags;"); // v17
   db.exec("DROP TABLE mood_votes;"); // v22
+  db.exec("DROP TABLE lyric_timing; ALTER TABLE lyrics DROP COLUMN timing_at; ALTER TABLE lyrics DROP COLUMN timing_req;"); // v28
   db.prepare("UPDATE meta SET value='3' WHERE key='schema_version'").run();
   db.close();
   const c = new Catalog(file);

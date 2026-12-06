@@ -8,6 +8,7 @@ import { dirname } from "node:path";
 import { normSearch, cleanTag } from "./search_text.js";
 import { MoodModel, MOOD_FELT, FELT_TAG } from "./mood_model.js";
 import { PERSIAN_WEIGHT } from "./persian.js";
+import { LyricTiming } from "./lyric_timing.js";
 
 const MIN = 6e4;
 const HOUR = 36e5;
@@ -230,6 +231,16 @@ const MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS artists_page_old ON artists(page_at) WHERE page_ok=1;`,
   // v27: Persian artists (persian.js), found daily: their songs and pages go first.
   `CREATE TABLE IF NOT EXISTS persian_artists (artist_id TEXT PRIMARY KEY, why TEXT, found_at INTEGER);`,
+  // v28: listeners' lyric timing fixes (lyric_timing.js); lyrics.timing_at =
+  // when the shared copy's timing was last changed by an accepted fix.
+  `CREATE TABLE IF NOT EXISTS lyric_timing (id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL, uid TEXT NOT NULL,
+    who TEXT, title TEXT, artist TEXT, sig TEXT NOT NULL, kind TEXT NOT NULL, shift_ms INTEGER, body TEXT NOT NULL,
+    status TEXT NOT NULL, decided_by TEXT, decided_at INTEGER, before TEXT, created_at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS lyric_timing_song ON lyric_timing(video_id, status);
+  CREATE INDEX IF NOT EXISTS lyric_timing_user ON lyric_timing(uid, created_at);
+  CREATE INDEX IF NOT EXISTS lyric_timing_status ON lyric_timing(status, created_at);
+  ALTER TABLE lyrics ADD COLUMN timing_at INTEGER;
+  ALTER TABLE lyrics ADD COLUMN timing_req INTEGER;`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
@@ -244,6 +255,13 @@ const GENRE_WORD = /\b(rap|hip[- ]?hop|trap|drill|grime|pop|rock|metal|punk|indi
 const isGenreTag = (t) => typeof t === "string" && t.length <= 40 && GENRE_WORD.test(t);
 /** "persian rap" → "Persian rap", "hip-hop" → "Hip-hop" (kept: "R&B", "K-pop"). */
 const niceGenre = (t) => (t === t.toLowerCase() ? t[0].toUpperCase() + t.slice(1) : t);
+/** The first genre tag, or a later one that narrows it ("rap" → "Persian rap"). */
+const pickGenre = (list) => {
+  const g = list.filter(isGenreTag);
+  if (!g.length) return null;
+  const first = g[0].toLowerCase();
+  return g.find((t) => t.toLowerCase() !== first && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i").test(t)) || g[0];
+};
 const parse = (s, fallback = null) => {
   if (s == null) return fallback;
   try { return JSON.parse(s); } catch { return fallback; }
@@ -285,7 +303,7 @@ export function cleanLyrics(body) {
 }
 
 /** Identity of a set of lyrics: source + the words (timings ignored). */
-function lyricsSig(text) {
+export function lyricsSig(text) {
   const { source, lines } = JSON.parse(text);
   const words = lines.map((l) => String(l.x ?? l.text ?? "")).join("\n");
   return `${source}|${createHash("sha1").update(words).digest("hex").slice(0, 16)}`;
@@ -1104,9 +1122,9 @@ export class Catalog {
 
   /** {lyrics (parsed) | null, picked, updatedAt} or null when nobody has looked yet. */
   lyricsGet(videoId) {
-    const r = this.#sql("SELECT body, picked, updated_at FROM lyrics WHERE video_id=?").get(videoId);
+    const r = this.#sql("SELECT body, picked, updated_at, timing_at FROM lyrics WHERE video_id=?").get(videoId);
     if (!r) return null;
-    return { lyrics: parse(r.body), picked: r.picked === 1, updatedAt: r.updated_at };
+    return { lyrics: parse(r.body), picked: r.picked === 1, updatedAt: r.updated_at, ...(r.timing_at ? { timingAt: r.timing_at } : {}) };
   }
 
   /**
@@ -2373,10 +2391,10 @@ export class Catalog {
         .map((x) => (typeof x === "string" ? x : x?.name)).find(isGenreTag);
       if (g) return { genre: niceGenre(g), source: "musicbrainz" };
     }
-    const lt = parse(this.#sql("SELECT tags_json FROM lastfm_tracks WHERE video_id=?").get(videoId)?.tags_json, []).find(isGenreTag);
+    const lt = pickGenre(parse(this.#sql("SELECT tags_json FROM lastfm_tracks WHERE video_id=?").get(videoId)?.tags_json, []));
     if (lt) return { genre: niceGenre(lt), source: "lastfm" };
     for (const a of artists) {
-      const g = parse(this.#sql("SELECT tags_json FROM lastfm_artists WHERE artist_id=?").get(a)?.tags_json, []).find(isGenreTag);
+      const g = pickGenre(parse(this.#sql("SELECT tags_json FROM lastfm_artists WHERE artist_id=?").get(a)?.tags_json, []));
       if (g) return { genre: niceGenre(g), source: "lastfm-artist" };
     }
     const top = parse(this.#sql("SELECT genres_json FROM song_analysis WHERE video_id=? AND error IS NULL").get(videoId)?.genres_json, [])[0];
@@ -2615,4 +2633,8 @@ export class Catalog {
   }
 
   close() { this.db.close(); }
+
+  /** Listeners' lyric timing fixes (lyric_timing.js). */
+  get timing() { return (this.#timing ??= new LyricTiming(this)); }
+  #timing = null;
 }

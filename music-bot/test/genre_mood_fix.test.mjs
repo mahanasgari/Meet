@@ -33,6 +33,10 @@ test("genre when Deezer has none: Discogs, MusicBrainz, Last.fm song, Last.fm ar
   run("INSERT INTO discogs_releases(video_id, release_id, genres_json, styles_json) VALUES(?,?,?,?)", A, 1, '["Hip Hop"]', '["Persian Rap"]');
   assert.deepEqual(c.genreGuess(A), { genre: "Persian Rap", source: "discogs" });
   assert.equal(c.genreGuess(B), null);
+  // "rap" first, then "Persian rap": the narrower one (Poori's Last.fm tags).
+  c.db.prepare("INSERT INTO song_artists(video_id, artist_id, position) VALUES(?,?,0)").run(B, "UCp2");
+  c.db.prepare("INSERT INTO lastfm_artists(artist_id, tags_json) VALUES(?,?)").run("UCp2", JSON.stringify(["rap", "hip hop", "iran", "Persian", "Persian rap"]));
+  assert.deepEqual(c.genreGuess(B), { genre: "Persian rap", source: "lastfm-artist" });
   done();
 });
 

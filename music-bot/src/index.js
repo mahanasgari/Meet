@@ -4945,6 +4945,30 @@ const server = http.createServer(async (req, res) => {
     }
 
     // --- Lyrics one listener found, for everyone (kept in the home catalog).
+    // --- A listener's lyric timing fix (shift or tapped line by line).
+    if (req.method === "POST" && url.pathname === "/lyrics/timing") {
+      if (!requireApiToken(req, res)) return;
+      const uid = req.mpUser || null;
+      const body = await readBody(req, 500_000).catch(() => ({}));
+      const id = String(body.id ?? "").replace(/^yt_/, "");
+      if (!uid || !/^[A-Za-z0-9_-]{11}$/.test(id) || !archive) {
+        sendJson(res, uid ? 400 : 403, { error: uid ? "invalid_params" : "user_needed" });
+        return;
+      }
+      try {
+        const r = await archive.home.timingSubmit({
+          videoId: id, uid, who: accounts?.usernameOf?.(uid) || null, title: body.title, artist: body.artist,
+          kind: body.kind, shiftMs: Number(body.shiftMs), lyrics: body.lyrics,
+        });
+        console.log(`[lyrics] timing ${id} from ${uid.slice(0, 6)} -> ${r.status}`);
+        sendJson(res, 200, r);
+      } catch (e) {
+        const code = ["bad_lyrics", "not_timed", "too_many", "no_change", "rejected_lyrics"].includes(e.message) ? e.message : "home_unreachable";
+        sendJson(res, code === "home_unreachable" ? 502 : code === "too_many" ? 429 : 400, { error: code });
+      }
+      return;
+    }
+
     if (url.pathname === "/lyrics/song" || url.pathname === "/lyrics/song/reject") {
       if (!requireApiToken(req, res)) return;
       const raw = req.method === "GET" ? url.searchParams.get("id") : null;
@@ -4960,13 +4984,17 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         if (req.method === "GET" && url.pathname === "/lyrics/song") {
-          const entry = await archive.home.lyricsGet(id);
-          if (!entry?.lyrics) {
+          // A listener's own timing fix (not accepted yet) comes first, for them.
+          const mine = req.mpUser ? await archive.home.timingMine(id, req.mpUser).catch(() => null) : null;
+          const entry = mine ? null : await archive.home.lyricsGet(id);
+          if (!mine?.lyrics && !entry?.lyrics) {
             sendJson(res, 404, { error: "no_lyrics" });
             return;
           }
           res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify({ ...entry.lyrics, picked: entry.picked }));
+          res.end(JSON.stringify(mine?.lyrics
+            ? { ...mine.lyrics, picked: true, mine: true, timingStatus: mine.status }
+            : { ...entry.lyrics, picked: entry.picked, ...(entry.timingAt ? { timingAt: entry.timingAt } : {}) }));
           return;
         }
         if (req.method === "PUT" && url.pathname === "/lyrics/song") {
@@ -5797,6 +5825,36 @@ const server = http.createServer(async (req, res) => {
       }
       await handleUploadsAdmin({ req, res, url, uploads, archive, readBody, sendJson, findMatches: uploadMatches });
       return;
+    }
+
+    // --- Dashboard: listeners' lyric timing fixes (home only).
+    if (url.pathname === "/admin/api/lyric-timing" || url.pathname === "/admin/api/lyric-timing/decide") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!catalog) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/admin/api/lyric-timing") {
+        const status = ["pending", "approved", "rejected", "all"].includes(url.searchParams.get("status")) ? url.searchParams.get("status") : "pending";
+        sendJson(res, 200, { items: catalog.timing.list({ status }), counts: catalog.timing.counts() });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/admin/api/lyric-timing/decide") {
+        const body = await readBody(req, 4_000).catch(() => ({}));
+        const id = Number(body.id);
+        try {
+          const ok = body.action === "approve" ? catalog.timing.approve(id)
+            : body.action === "reject" ? catalog.timing.reject(id)
+            : body.action === "undo" ? catalog.timing.undo(id) : false;
+          sendJson(res, 200, { ok });
+        } catch (e) {
+          sendJson(res, 400, { error: ["not_found", "rejected_lyrics"].includes(e.message) ? e.message : "bad_request" });
+        }
+        return;
+      }
     }
 
     if (url.pathname === "/admin/api/explore" || url.pathname === "/admin/api/explore/hide") {

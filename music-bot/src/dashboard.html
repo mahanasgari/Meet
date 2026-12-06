@@ -234,7 +234,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["uploads", "Uploads"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
 
@@ -1129,6 +1129,93 @@ function pageExplore() {
   return card("Public playlists", '<div id="exList">' + exploreList() + "</div>", '<a href="#explore" data-act="exreload">Reload</a>');
 }
 
+/* Lyric timing: listeners' fixes (shift or tapped line by line). Accept =
+   everyone gets it; reject = only its sender keeps it; undo = back to before. */
+function msLabel(ms) { if (!isNum(ms)) return "–"; var s = Math.abs(ms) / 1000; return (ms < 0 ? "-" : "") + Math.floor(s / 60) + ":" + ("0" + (s % 60).toFixed(1)).slice(-4); }
+function ltMoves(it) {
+  var a = arr(it.lyrics && it.lyrics.lines), b = arr(it.shared && it.shared.lines), out = [];
+  if (!it.sameWords || a.length !== b.length) return null;
+  for (var i = 0; i < a.length; i++) {
+    if (!String(a[i].x || "").trim()) continue;
+    var d = (a[i].t || 0) - (b[i].t || 0);
+    if (Math.abs(d) >= 300) out.push({ i: i, x: a[i].x, from: b[i].t, to: a[i].t, d: d });
+  }
+  return out;
+}
+function ltRow(it) {
+  var moves = ltMoves(it), lines = arr(it.lyrics && it.lyrics.lines).filter(function (l) { return String(l.x || "").trim(); }).length;
+  var what = it.kind === "shift" ? "Shifted all lines " + (it.shiftMs > 0 ? "+" : "") + fmt1((it.shiftMs || 0) / 1000, 1) + " s" : "Tapped line by line";
+  var info = !it.shared ? "No shared lyrics yet: this would become the song's lyrics (" + fmt(lines) + " lines)."
+    : !it.sameWords ? "Different lyrics from the shared copy (" + esc((it.lyrics || {}).source) + " vs " + esc(it.shared.source) + "): accepting replaces them."
+    : moves && moves.length ? fmt(moves.length) + " of " + fmt(lines) + " lines move by 0.3 s or more."
+    : "Every line within 0.3 s of the shared timing.";
+  var table = moves && moves.length && it.kind !== "shift" ? '<table style="margin-top:6px"><tr><th>Line</th><th>Now</th><th>Fixed</th><th>Change</th></tr>' +
+    moves.slice(0, 8).map(function (m) { return "<tr><td>" + esc(String(m.x).slice(0, 60)) + "</td><td>" + msLabel(m.from) + "</td><td>" + msLabel(m.to) + "</td><td>" + (m.d > 0 ? "+" : "") + fmt1(m.d / 1000, 1) + " s</td></tr>"; }).join("") +
+    (moves.length > 8 ? '<tr><td colspan="4" class="muted">… ' + fmt(moves.length - 8) + " more</td></tr>" : "") + "</table>" : "";
+  var badge = it.status === "approved" ? ' <span class="badge good">' + (it.by === "auto" ? "auto-accepted" : "accepted") + "</span>"
+    : it.status === "rejected" ? ' <span class="badge bad">rejected</span>' : "";
+  var buttons = '<button class="btn sm" data-act="ltplay" data-id="' + it.id + '">Preview</button>' +
+    (it.status === "pending" ? ' <button class="btn sm primary" data-act="ltdo" data-a="approve" data-id="' + it.id + '">Accept</button> <button class="btn sm" data-act="ltdo" data-a="reject" data-id="' + it.id + '">Reject</button>' : "") +
+    (it.status === "approved" ? ' <button class="btn sm" data-act="ltdo" data-a="undo" data-id="' + it.id + '">Undo</button>' : "");
+  return '<div class="card" style="margin-bottom:10px"><div><b>' + esc(it.title || it.videoId) + "</b>" + (it.artist ? ' <span class="muted">' + esc(it.artist) + "</span>" : "") + badge +
+    (it.pendingUsers > 1 && it.status === "pending" ? ' <span class="badge warn">' + fmt(it.pendingUsers) + " listeners sent a fix</span>" : "") + "</div>" +
+    '<div class="muted">' + esc(what) + " · by " + esc(it.who || ("listener " + String(it.uid || "").slice(0, 6))) + " · " + esc(rel(new Date(it.createdAt).toISOString())) + " · " + esc(it.videoId) + "</div>" +
+    '<div class="txt">' + info + "</div>" + table +
+    '<div id="lt-play-' + it.id + '"></div><div style="margin-top:8px">' + buttons + "</div></div>";
+}
+function loadLyrics() {
+  api("api/lyric-timing?status=" + encodeURIComponent(state.ltStatus || "pending")).then(function (r) {
+    state.lt = arr(r && r.items); state.ltCounts = (r && r.counts) || {};
+    var e = $("ltList"); if (e) e.innerHTML = ltList();
+    var t = $("ltTabs"); if (t) t.innerHTML = ltTabs();
+  }).catch(function (e) { var x = $("ltList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function ltTabs() {
+  var c = state.ltCounts || {}, cur = state.ltStatus || "pending";
+  return [["pending", "Waiting"], ["approved", "Accepted"], ["rejected", "Rejected"]].map(function (t) {
+    return '<button class="btn sm' + (cur === t[0] ? " primary" : "") + '" data-act="ltstatus" data-s="' + t[0] + '">' + t[1] + (c[t[0]] ? " (" + fmt(c[t[0]]) + ")" : "") + "</button>";
+  }).join(" ");
+}
+function ltList() {
+  if (!state.lt) return empty("Loading…");
+  return state.lt.length ? state.lt.map(ltRow).join("") : empty((state.ltStatus || "pending") === "pending" ? "No timing fixes waiting" : "Nothing here");
+}
+function pageLyrics() {
+  if (!state.lt) setTimeout(loadLyrics, 0);
+  return card("Lyric timing fixes", '<div id="ltTabs" style="margin-bottom:10px">' + ltTabs() + '</div><div class="muted" style="margin-bottom:10px">Listeners see their own fix at once. Accept gives it to everyone; ' +
+    "3 listeners sending the same fix accept it automatically.</div><div id=\"ltList\">" + ltList() + "</div>", '<a href="#lyrics" data-act="ltreload">Reload</a>');
+}
+/* Preview: the song with the fixed lyrics scrolling (and the current ones beside, when they differ). */
+function ltPreview(a) {
+  var it = arr(state.lt).find(function (x) { return String(x.id) === a.getAttribute("data-id"); });
+  var box = $("lt-play-" + a.getAttribute("data-id"));
+  if (!it || !box) return;
+  a.disabled = true; a.textContent = "Loading…";
+  var url = "../audio?url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + it.videoId);
+  fetch(url, { headers: { "Authorization": "Bearer " + state.token } })
+    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.blob(); })
+    .then(function (b) {
+      var fixed = arr(it.lyrics && it.lyrics.lines), cur = it.sameWords ? arr(it.shared && it.shared.lines) : [];
+      var col = function (lines, name, key) {
+        return '<div style="flex:1;min-width:0"><div class="muted">' + name + '</div><div id="lt-' + key + "-" + it.id + '" style="max-height:220px;overflow:auto">' +
+          lines.map(function (l, i) { return '<div data-i="' + i + '" data-t="' + (l.t || 0) + '" style="padding:2px 4px;border-radius:6px">' + '<span class="muted">' + msLabel(l.t) + "</span> " + esc(l.x || "♪") + "</div>"; }).join("") + "</div></div>";
+      };
+      box.innerHTML = '<audio controls autoplay style="width:100%;margin-top:8px" src="' + URL.createObjectURL(b) + '"></audio>' +
+        '<div style="display:flex;gap:12px;margin-top:6px">' + col(fixed, "Fixed", "f") + (cur.length ? col(cur, "Now", "c") : "") + "</div>";
+      var audio = box.querySelector("audio");
+      var mark = function (key) {
+        var el = $("lt-" + key + "-" + it.id); if (!el) return;
+        var ms = audio.currentTime * 1000, rows = el.children, on = -1;
+        for (var i = 0; i < rows.length; i++) if (+rows[i].getAttribute("data-t") <= ms) on = i;
+        for (var j = 0; j < rows.length; j++) rows[j].style.background = j === on ? "rgba(229,57,53,.25)" : "";
+        if (on >= 0 && rows[on].dataset.shown !== "1") { for (var k = 0; k < rows.length; k++) rows[k].dataset.shown = ""; rows[on].dataset.shown = "1"; el.scrollTop = rows[on].offsetTop - el.offsetTop - 80; }
+      };
+      audio.addEventListener("timeupdate", function () { mark("f"); mark("c"); });
+      a.textContent = "Preview"; a.disabled = false;
+    })
+    .catch(function (e) { a.disabled = false; a.textContent = "Preview"; toast("Failed: " + e.message); });
+}
+
 /* Uploads review: listeners' songs asking to be public. Approve (with
    corrected details), refuse with a reason, or mark as already on MiniPlayer. */
 function upKey(id) { return String(id).replace(/[^A-Za-z0-9_]/g, ""); }
@@ -1381,6 +1468,16 @@ function handleAct(a) {
     }).catch(function (e) { if (state.token) toast("Failed: " + e.message); });
   } else if (act === "copycode" || act === "copymsg") copyText(a.getAttribute("data-v"));
   else if (act === "exreload") { state.explore = null; loadExplore(); }
+  else if (act === "ltreload") { state.lt = null; loadLyrics(); }
+  else if (act === "ltstatus") { state.ltStatus = a.getAttribute("data-s"); state.lt = null; var ll = $("ltList"); if (ll) ll.innerHTML = ltList(); loadLyrics(); }
+  else if (act === "ltplay") ltPreview(a);
+  else if (act === "ltdo") {
+    var how = a.getAttribute("data-a");
+    a.disabled = true;
+    api("api/lyric-timing/decide", { body: { id: Number(a.getAttribute("data-id")), action: how } })
+      .then(function (r) { if (r && r.error) throw new Error(r.error); toast(how === "approve" ? "Accepted: everyone gets this timing" : how === "reject" ? "Rejected" : "Undone"); loadLyrics(); })
+      .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
+  }
   else if (act === "upreload") { state.uploads = null; loadUploads(); }
   else if (act === "upapprove") upReview(a.getAttribute("data-id"), "approve");
   else if (act === "upreject") upReview(a.getAttribute("data-id"), "reject");
@@ -1445,7 +1542,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, uploads: pageUploads, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";

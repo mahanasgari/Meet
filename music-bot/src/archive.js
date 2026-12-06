@@ -323,6 +323,24 @@ export class HomeLink {
     if (this.catalog) return this.catalog.lyricsReject(id, lyrics);
     await this.#write("/archive/lyrics-reject", { id, lyrics }, 8000, (c) => c.lyricsReject(id, lyrics));
   }
+  // Lyric timing fixes (lyric_timing.js): sent to home, a listener's own read from the copy.
+  async timingSubmit(fix) {
+    if (this.catalog) return this.catalog.timing.submit(fix);
+    const r = await this.post("/archive/timing-submit", fix, 8000);
+    if (r.error) throw new Error(r.error);
+    return r;
+  }
+  async timingMine(id, uid) {
+    if (this.catalog) return this.catalog.timing.mine(id, uid);
+    const local = this.#replicaRead((r) => r.timing.mine(id, uid));
+    if (local !== undefined && local !== null) return local;
+    if (this.replica) return null; // the copy has the table: nothing of theirs
+    try {
+      return (await this.post("/archive/timing-mine", { id, uid }, 3000)).mine || null;
+    } catch {
+      return null;
+    }
+  }
   async peers() {
     if (this.catalog) return this.localPeers();
     return (await this.post("/archive/peers", {}, 5000)).peers || [];
@@ -1170,6 +1188,14 @@ export async function handleHomeRoute(path, body, { catalog, peers, resolveVideo
     case "/archive/lyrics-reject":
       catalog.lyricsReject(String(body.id), body.lyrics || null);
       return { ok: true };
+    case "/archive/timing-submit":
+      try {
+        return catalog.timing.submit({ ...body, videoId: String(body.videoId || "") });
+      } catch (e) {
+        return { error: ["bad_lyrics", "not_timed", "too_many", "no_change", "rejected_lyrics"].includes(e.message) ? e.message : "bad_request" };
+      }
+    case "/archive/timing-mine":
+      return { mine: catalog.timing.mine(String(body.id), String(body.uid || "")) };
     default:
       return null;
   }

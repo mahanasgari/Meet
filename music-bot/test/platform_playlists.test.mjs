@@ -75,8 +75,8 @@ test("job: Deezer songs matched once (remembered), YouTube playlists read direct
   };
   const job = new PlatformPlaylists({ store: s, catalog: null, searchYtm, listEntries, fetchImpl, sleep: async () => {}, now: () => t, log: quiet });
   job.discover = async () => [
-    { source: "deezer", kind: "deezer", ref: "dz:77", id: "77", name: "", tag: "party", description: "Charts · from Deezer" },
-    { source: "youtube", kind: "yt", ref: "yt:RDX", id: "RDX", name: "Chill Mix", tag: "chill", description: "Chill · from YouTube Music" },
+    { source: "deezer", kind: "deezer", ref: "dz:77", id: "77", name: "", tags: ["mood:party"], description: "Charts · from Deezer" },
+    { source: "youtube", kind: "yt", ref: "yt:RDX", id: "RDX", name: "Chill Mix", tags: ["mood:chill"], description: "Chill · from YouTube Music" },
   ];
   const r1 = await job.run();
   assert.equal(r1.filled, 2);

@@ -10,46 +10,74 @@
 // remembered 60 days so a weekly refresh only searches new songs.
 // One playlist at a time, with pauses: home has little memory.
 import { fetchSpotifyEmbed, matchTracks } from "./import_match.js";
+import { cleanTags, langFromTracks, tagsFromText } from "./explore_taxonomy.js";
 
 const DAY = 864e5;
 const REFRESH_MS = 7 * DAY;
 const MATCH_TTL_MS = 60 * DAY;
 const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
 
-/** YouTube Music category → Explore tag; categories not listed are skipped. */
+/** YouTube Music category → Explore tags; categories not listed are skipped. */
 export const YTM_CATEGORIES = {
-  Chill: "chill", "Feel good": "happy", Energize: "party", Party: "party", Romance: "romantic", Sad: "sad",
-  Sleep: "sleep", Focus: "focus", Workout: "workout", Commute: "other", Gaming: "electronic",
-  Pop: "other", "Hip-hop": "rap", Rock: "rock", Metal: "rock", "Indie & alternative": "rock",
-  "Dance & electronic": "electronic", Jazz: "jazz", Classical: "classical", "R&B & soul": "other",
-  Arabic: "other", Latin: "party", "K-Pop": "other", Decades: "other", "Soundtracks & musicals": "other",
-  "Folk & acoustic": "chill", Blues: "jazz", "Reggae & caribbean": "happy",
+  Chill: ["mood:chill"], "Feel good": ["mood:happy"], Energize: ["mood:energize"], Party: ["mood:party"],
+  Romance: ["mood:romantic"], Sad: ["mood:sad"], Sleep: ["mood:sleep"], Focus: ["mood:focus"], Workout: ["mood:workout"],
+  Commute: ["mood:road-trip"], Gaming: ["mood:gaming"], Summer: ["mood:happy"],
+  Pop: ["genre:pop"], "Hip-hop": ["genre:rap"], Rock: ["genre:rock"], Metal: ["genre:metal"], "Indie & alternative": ["genre:indie"],
+  "Dance & electronic": ["genre:electronic"], Jazz: ["genre:jazz"], Classical: ["genre:classical"], "R&B & soul": ["genre:rnb"],
+  "Folk & acoustic": ["genre:folk"], Blues: ["genre:blues"], "Reggae & caribbean": ["genre:reggae"], Latin: ["genre:latin"],
+  "Country & Americana": ["genre:country"], "Soundtracks & musicals": ["genre:soundtrack"], Decades: [],
+  Arabic: ["lang:ar"], "K-Pop": ["lang:ko", "sub:k-pop"], "J-Pop": ["lang:ja", "sub:j-pop"], "Mandopop & cantopop": ["lang:zh", "genre:pop"],
+  "Bollywood & Indian": ["lang:hi"], "German hip-hop": ["lang:de", "genre:rap"], "German pop": ["lang:de", "genre:pop"],
 };
 export const YTM_PER_CATEGORY = 12;
 
-/** Persian playlists on YouTube Music: search → Explore tag. */
-export const PERSIAN_SEARCHES = [
-  ["persian pop", "persian-pop"], ["جدیدترین آهنگ های ایرانی", "persian-pop"], ["old persian songs", "persian-pop"],
-  ["آهنگ شاد ایرانی", "happy"], ["آهنگ غمگین ایرانی", "sad"], ["persian love songs", "romantic"],
-  ["persian classic music", "persian-classic"], ["موسیقی سنتی ایرانی", "persian-classic"], ["persian rap", "rap"],
-  ["persian remix dance", "party"], ["persian chill", "chill"], ["persian rock", "rock"],
+/** YouTube Music playlist searches → tags (Persian first: most listeners). */
+export const SEARCHES = [
+  ["persian pop", ["lang:fa", "genre:pop"]], ["جدیدترین آهنگ های ایرانی", ["lang:fa", "era:new"]],
+  ["old persian songs", ["lang:fa", "era:70s"]], ["آهنگ شاد ایرانی", ["lang:fa", "mood:happy"]],
+  ["آهنگ غمگین ایرانی", ["lang:fa", "mood:sad"]], ["persian love songs", ["lang:fa", "mood:romantic"]],
+  ["persian classic music", ["lang:fa", "genre:traditional", "sub:persian-classical"]],
+  ["موسیقی سنتی ایرانی", ["lang:fa", "genre:traditional", "sub:persian-classical"]], ["persian rap", ["lang:fa", "genre:rap"]],
+  ["persian remix dance", ["lang:fa", "style:remix", "mood:party"]], ["persian chill", ["lang:fa", "mood:chill"]],
+  ["persian rock", ["lang:fa", "genre:rock"]], ["persian instrumental", ["lang:fa", "style:instrumental"]],
+  ["persian 90s", ["lang:fa", "era:90s"]], ["آهنگ کردی", ["lang:ku"]], ["persian acoustic", ["lang:fa", "style:acoustic"]],
+  ["french rock", ["lang:fr", "genre:rock"]], ["chanson française", ["lang:fr", "genre:pop"]], ["french rap", ["lang:fr", "genre:rap"]],
+  ["turkish pop", ["lang:tr", "genre:pop"]], ["turkish rap", ["lang:tr", "genre:rap"]], ["arabic pop", ["lang:ar", "genre:pop"]],
+  ["spanish pop", ["lang:es", "genre:pop"]], ["italian hits", ["lang:it"]], ["brazilian music", ["lang:pt"]],
+  ["russian pop", ["lang:ru", "genre:pop"]], ["indie rock", ["sub:indie-rock"]], ["classic rock", ["sub:classic-rock"]],
+  ["alternative rock", ["sub:alt-rock"]], ["punk rock", ["sub:punk"]], ["r&b hits", ["genre:rnb"]], ["neo soul", ["sub:neo-soul"]],
+  ["house music", ["sub:house"]], ["techno", ["sub:techno"]], ["trance", ["sub:trance"]], ["trap music", ["sub:trap"]],
+  ["old school hip hop", ["sub:old-school-rap"]], ["synthwave", ["sub:synth-pop"]], ["smooth jazz", ["sub:smooth-jazz"]],
+  ["piano relaxing", ["sub:piano", "mood:chill"]], ["remix hits", ["style:remix"]], ["acoustic covers", ["style:acoustic", "style:cover"]],
+  ["live concert hits", ["style:live"]], ["lofi hip hop", ["style:lofi", "mood:focus"]], ["instrumental music", ["style:instrumental"]],
+  ["slowed and reverb", ["style:slowed"]], ["60s hits", ["era:60s"]], ["70s hits", ["era:70s"]], ["80s hits", ["era:80s"]],
+  ["90s hits", ["era:90s"]], ["2000s hits", ["era:2000s"]], ["2010s hits", ["era:2010s"]], ["road trip songs", ["mood:road-trip"]],
 ];
-export const PERSIAN_PER_SEARCH = 4;
+export const PER_SEARCH = 4;
 
-/** Deezer genre id → Explore tag (their chart playlists, a few each). */
-export const DEEZER_GENRES = { 132: "other", 116: "rap", 152: "rock", 113: "electronic", 165: "other", 129: "jazz", 98: "classical", 197: "party", 85: "rock" };
+/** Deezer genre id → tags (their chart playlists, a few each). */
+export const DEEZER_GENRES = {
+  132: ["genre:pop"], 116: ["genre:rap"], 152: ["genre:rock"], 113: ["genre:electronic"], 165: ["genre:rnb"], 129: ["genre:jazz"],
+  98: ["genre:classical"], 197: ["genre:latin"], 85: ["genre:indie"], 464: ["genre:metal"], 84: ["genre:country"],
+  153: ["genre:blues"], 144: ["genre:reggae"], 173: ["genre:soundtrack"], 466: ["genre:folk"],
+};
 
 /** Spotify editorial playlists (checked each round; gone ones are skipped). */
 export const SPOTIFY_PLAYLISTS = [
-  ["37i9dQZF1DXcBWIGoYBM5M", "other"], ["37i9dQZF1DX0XUsuxWHRQd", "rap"], ["37i9dQZF1DX4dyzvuaRJ0n", "electronic"],
-  ["37i9dQZF1DX10zKzsJ2jva", "party"], ["37i9dQZF1DXcF6B6QPhFDv", "rock"], ["37i9dQZF1DX4sWSpwq3LiO", "focus"],
-  ["37i9dQZF1DWXRqgorJj26U", "rock"], ["37i9dQZF1DX4SBhb3fqCJd", "other"], ["37i9dQZF1DX76Wlfdnj7AP", "workout"],
-  ["37i9dQZF1DX3rxVfibe1L0", "happy"], ["37i9dQZF1DX4WYpdgoIcn6", "chill"], ["37i9dQZF1DWZeKCadgRdKQ", "focus"],
-  ["37i9dQZF1DX0SM0LYsmbMT", "jazz"], ["37i9dQZF1DWWEJlAGA9gs0", "classical"], ["37i9dQZF1DX4o1oenSJRJd", "other"],
-  ["37i9dQZF1DX5Ejj0EkURtP", "other"], ["37i9dQZF1DXbTxeAdrVG2l", "other"], ["37i9dQZF1DX4UtSsGT1Sbe", "other"],
-  ["37i9dQZF1DX7qK8ma5wgG1", "sad"], ["37i9dQZF1DX0BcQWzuB7ZO", "electronic"], ["37i9dQZF1DWWQRwui0ExPn", "chill"],
-  ["37i9dQZF1DWZd79rJ6a7lp", "sleep"], ["37i9dQZF1DXdPec7aLTmlC", "happy"], ["37i9dQZF1DXbYM3nMM0oPk", "party"],
-  ["37i9dQZF1DWTwnEm1IYyoj", "chill"], ["37i9dQZF1DX50QitC6Oqtn", "romantic"], ["37i9dQZF1DX2sUQwD7tbmL", "rock"],
+  ["37i9dQZF1DXcBWIGoYBM5M", ["genre:pop", "era:new"]], ["37i9dQZF1DX0XUsuxWHRQd", ["genre:rap"]],
+  ["37i9dQZF1DX4dyzvuaRJ0n", ["genre:electronic"]], ["37i9dQZF1DX10zKzsJ2jva", ["genre:latin", "mood:party"]],
+  ["37i9dQZF1DXcF6B6QPhFDv", ["genre:rock"]], ["37i9dQZF1DX4sWSpwq3LiO", ["mood:focus", "style:instrumental"]],
+  ["37i9dQZF1DWXRqgorJj26U", ["sub:classic-rock"]], ["37i9dQZF1DX4SBhb3fqCJd", ["genre:rnb"]],
+  ["37i9dQZF1DX76Wlfdnj7AP", ["mood:workout"]], ["37i9dQZF1DX3rxVfibe1L0", ["mood:happy"]],
+  ["37i9dQZF1DX4WYpdgoIcn6", ["mood:chill"]], ["37i9dQZF1DWZeKCadgRdKQ", ["mood:focus"]],
+  ["37i9dQZF1DX0SM0LYsmbMT", ["genre:jazz"]], ["37i9dQZF1DWWEJlAGA9gs0", ["genre:classical"]],
+  ["37i9dQZF1DX4o1oenSJRJd", ["era:2000s"]], ["37i9dQZF1DX5Ejj0EkURtP", ["era:2010s"]],
+  ["37i9dQZF1DXbTxeAdrVG2l", ["era:90s"]], ["37i9dQZF1DX4UtSsGT1Sbe", ["era:80s"]],
+  ["37i9dQZF1DX7qK8ma5wgG1", ["mood:sad"]], ["37i9dQZF1DX0BcQWzuB7ZO", ["genre:electronic", "mood:party"]],
+  ["37i9dQZF1DWWQRwui0ExPn", ["style:lofi", "mood:chill"]], ["37i9dQZF1DWZd79rJ6a7lp", ["mood:sleep"]],
+  ["37i9dQZF1DXdPec7aLTmlC", ["mood:happy"]], ["37i9dQZF1DXbYM3nMM0oPk", ["mood:party"]],
+  ["37i9dQZF1DWTwnEm1IYyoj", ["mood:chill"]], ["37i9dQZF1DX50QitC6Oqtn", ["mood:romantic"]],
+  ["37i9dQZF1DX2sUQwD7tbmL", ["genre:indie"]],
 ];
 
 const OWNER = { youtube: "YouTube Music", deezer: "Deezer", spotify: "Spotify" };
@@ -109,7 +137,7 @@ export class PlatformPlaylists {
           .map((k) => ({ name: txt(k.title), id: all(k.navigationEndpoint, "browseId")[0] }))
           .filter((k) => /^VL/.test(k.id || ""))
           .slice(0, YTM_PER_CATEGORY);
-        for (const k of cards) add({ source: "youtube", kind: "yt", ref: `yt:${k.id.slice(2)}`, id: k.id.slice(2), name: k.name, tag: YTM_CATEGORIES[c.name], description: `${c.name} · from YouTube Music` });
+        for (const k of cards) add({ source: "youtube", kind: "yt", ref: `yt:${k.id.slice(2)}`, id: k.id.slice(2), name: k.name, tags: YTM_CATEGORIES[c.name], description: `${c.name} · from YouTube Music` });
         await this.sleep(500);
       }
     } catch (e) {
@@ -120,44 +148,44 @@ export class PlatformPlaylists {
       const charts = await this.#ytm("browse", { browseId: "FEmusic_charts", formData: { selectedValues: ["ZZ"] } });
       for (const k of all(charts, "musicTwoRowItemRenderer")) {
         const id = all(k.navigationEndpoint, "browseId")[0];
-        if (/^VL/.test(id || "")) add({ source: "youtube", kind: "yt", ref: `yt:${id.slice(2)}`, id: id.slice(2), name: txt(k.title), tag: "other", description: "Charts · from YouTube Music" });
+        if (/^VL/.test(id || "")) add({ source: "youtube", kind: "yt", ref: `yt:${id.slice(2)}`, id: id.slice(2), name: txt(k.title), tags: ["era:new"], description: "Charts · from YouTube Music" });
       }
     } catch (e) {
       this.log.warn?.(`[platform] youtube charts: ${e.message}`);
     }
-    // YouTube Music: Persian community playlists.
-    for (const [q, tag] of PERSIAN_SEARCHES) {
+    // YouTube Music: community playlists by search (Persian, languages, styles, eras).
+    for (const [q, tags] of SEARCHES) {
       try {
         const res = await this.#ytm("search", { query: q, params: "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU=" });
         const rows = all(res, "musicResponsiveListItemRenderer")
           .map((r) => ({ id: all(r, "browseId").find((x) => /^VL/.test(x)), name: txt(all(r, "musicResponsiveListItemFlexColumnRenderer")[0]?.text) }))
           .filter((r) => r.id && r.name)
-          .slice(0, PERSIAN_PER_SEARCH);
-        for (const r of rows) add({ source: "youtube", kind: "yt", ref: `yt:${r.id.slice(2)}`, id: r.id.slice(2), name: r.name, tag, description: "Persian · from YouTube Music" });
+          .slice(0, PER_SEARCH);
+        for (const r of rows) add({ source: "youtube", kind: "yt", ref: `yt:${r.id.slice(2)}`, id: r.id.slice(2), name: r.name, tags, description: "From YouTube Music" });
       } catch (e) {
         this.log.warn?.(`[platform] youtube search "${q}": ${e.message}`);
       }
       await this.sleep(500);
     }
     // Deezer: charts, genres, Persian.
-    const dz = (p, tag, what) => add({ source: "deezer", kind: "deezer", ref: `dz:${p.id}`, id: String(p.id), name: p.title, tag, description: `${what} · from Deezer` });
+    const dz = (p, tags, what) => add({ source: "deezer", kind: "deezer", ref: `dz:${p.id}`, id: String(p.id), name: p.title, tags, description: `${what} · from Deezer` });
     try {
-      for (const p of ((await this.#json("https://api.deezer.com/chart/0/playlists?limit=20"))?.data || [])) dz(p, "other", "Charts");
-      for (const [g, tag] of Object.entries(DEEZER_GENRES)) {
-        for (const p of ((await this.#json(`https://api.deezer.com/chart/${g}/playlists?limit=4`))?.data || [])) dz(p, tag, "Genre charts");
+      for (const p of ((await this.#json("https://api.deezer.com/chart/0/playlists?limit=20"))?.data || [])) dz(p, [], "Charts");
+      for (const [g, tags] of Object.entries(DEEZER_GENRES)) {
+        for (const p of ((await this.#json(`https://api.deezer.com/chart/${g}/playlists?limit=4`))?.data || [])) dz(p, tags, "Genre charts");
         await this.sleep(300);
       }
       for (const q of ["persian", "iranian", "farsi"]) {
         const hits = ((await this.#json(`https://api.deezer.com/search/playlist?q=${q}&limit=25`))?.data || [])
           .filter((p) => p.nb_tracks >= 15)
           .slice(0, 6);
-        for (const p of hits) dz(p, "persian-pop", "Persian");
+        for (const p of hits) dz(p, ["lang:fa"], "Persian");
       }
     } catch (e) {
       this.log.warn?.(`[platform] deezer: ${e.message}`);
     }
     // Spotify: editorial playlists.
-    for (const [id, tag] of SPOTIFY_PLAYLISTS) add({ source: "spotify", kind: "spotify", ref: `sp:${id}`, id, name: "", tag, description: "From Spotify" });
+    for (const [id, tags] of SPOTIFY_PLAYLISTS) add({ source: "spotify", kind: "spotify", ref: `sp:${id}`, id, name: "", tags, description: "From Spotify" });
     return out;
   }
 
@@ -208,7 +236,8 @@ export class PlatformPlaylists {
       name = pl.name;
       tracks = await this.#matchAll(pl.tracks.slice(0, 100));
     }
-    const id = this.store.upsertPlatform({ source: item.source, ref: item.ref, ownerName: OWNER[item.source], name, description: item.description, tag: item.tag, tracks }, { min: 8 }, this.now());
+    const tags = cleanTags([...(item.tags || []), ...tagsFromText(name, item.description), langFromTracks(tracks)].filter(Boolean));
+    const id = this.store.upsertPlatform({ source: item.source, ref: item.ref, ownerName: OWNER[item.source], name, description: item.description, tags, tracks }, { min: 8 }, this.now());
     return Boolean(id);
   }
 
@@ -226,6 +255,7 @@ export class PlatformPlaylists {
         if (at != null) this.store.platformSeen(it.ref, this.now());
         if (at != null && this.now() - at < REFRESH_MS) {
           sum.skipped++;
+          if (this.store.retagPlatform(it.ref, it.tags || [])) sum.retagged = (sum.retagged || 0) + 1;
           continue;
         }
         if (this.now() - started > budgetMs) break; // the rest next round

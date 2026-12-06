@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { cleanTags, FROM_LEGACY, legacyTag, tagsFromText, langFromTracks, ALL_TAGS } from "./explore_taxonomy.js";
 
 export const EXPLORE_TAGS = [
   "happy", "sad", "chill", "romantic", "party", "workout", "focus", "sleep",
@@ -23,6 +24,11 @@ const newId = () => {
   for (const b of randomBytes(8)) s += ALPHABET[b % ALPHABET.length];
   return s;
 };
+/** "genre:rock,lang:fr" or an array → known tags. */
+export function parseTags(v) {
+  const list = Array.isArray(v) ? v : String(v || "").split(",");
+  return [...new Set(list.map((t) => String(t).trim().toLowerCase()).filter((t) => ALL_TAGS.has(t)))].slice(0, 5);
+}
 export const isPublicId = (id) => /^[A-Z2-9]{8}$/.test(String(id || ""));
 
 export class PublicPlaylists {
@@ -63,6 +69,24 @@ export class PublicPlaylists {
         ALTER TABLE playlists ADD COLUMN seen_at INTEGER;`);
     }
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS playlists_ref ON playlists(source_ref) WHERE source_ref IS NOT NULL;");
+    // Grouped tags (explore_taxonomy.js): [tags_json] on the row, and one
+    // playlist_tags row per tag for filtering and Browse counts.
+    if (!cols.has("tags_json")) this.db.exec("ALTER TABLE playlists ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS playlist_tags (playlist TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (playlist, tag));
+      CREATE INDEX IF NOT EXISTS playlist_tags_tag ON playlist_tags(tag);`);
+    // Playlists from before the groups: their old tag and their name.
+    for (const r of this.db.prepare("SELECT id, name, description, tag FROM playlists WHERE tags_json='[]'").all()) {
+      this.#setTags(r.id, cleanTags([...(FROM_LEGACY[r.tag] || []), ...tagsFromText(r.name, r.description)]), { keepLegacy: true });
+    }
+  }
+
+  /** Stores [tags] on a playlist (and the old single tag, unless [keepLegacy]). */
+  #setTags(id, tags, { keepLegacy = false } = {}) {
+    this.db.prepare("UPDATE playlists SET tags_json=? WHERE id=?").run(JSON.stringify(tags), id);
+    if (!keepLegacy) this.db.prepare("UPDATE playlists SET tag=? WHERE id=?").run(legacyTag(tags), id);
+    this.db.prepare("DELETE FROM playlist_tags WHERE playlist=?").run(id);
+    const ins = this.db.prepare("INSERT OR IGNORE INTO playlist_tags(playlist, tag) VALUES(?,?)");
+    for (const t of tags) ins.run(id, t);
   }
 
   #row(r, { tracks = false } = {}) {
@@ -74,6 +98,7 @@ export class PublicPlaylists {
     };
     if (r.hidden) out.hidden = true;
     if (r.source) out.source = r.source;
+    out.tags = r.tags_json ? JSON.parse(r.tags_json) : [];
     if (r.score != null) out.score = r.score;
     if (tracks) out.tracks = JSON.parse(r.tracks_json);
     return out;
@@ -83,11 +108,14 @@ export class PublicPlaylists {
    * Publish (or update, when [id] is one of [owner]'s) a playlist.
    * Throws Error(code): no_tracks, bad_name, bad_tag, too_many, not_found, not_owner.
    */
-  publish({ owner, ownerName, id, name, description, tag, tracks }, now = Date.now()) {
+  publish({ owner, ownerName, id, name, description, tag, tags, tracks }, now = Date.now()) {
     const title = str(name, 80);
     if (!title) throw new Error("bad_name");
-    const t = EXPLORE_TAGS.includes(tag) ? tag : null;
-    if (!t) throw new Error("bad_tag");
+    // Newer apps send grouped [tags]; older ones one [tag].
+    let chosen = cleanTags(tags);
+    if (!chosen.length && EXPLORE_TAGS.includes(tag)) chosen = cleanTags(FROM_LEGACY[tag]);
+    if (!chosen.length && tag !== "other") throw new Error("bad_tag");
+    const t = legacyTag(chosen);
     const seen = new Set();
     const list = [];
     for (const raw of Array.isArray(tracks) ? tracks : []) {
@@ -107,6 +135,7 @@ export class PublicPlaylists {
       this.db.prepare(`UPDATE playlists SET owner_name=?, name=?, description=?, tag=?, tracks_json=?, count=?,
         cover_json=?, updated_at=? WHERE id=?`)
         .run(ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, id);
+      this.#setTags(id, chosen, { keepLegacy: true });
       return id;
     }
     const mine = this.db.prepare("SELECT COUNT(*) n FROM playlists WHERE owner=?").get(owner).n;
@@ -116,6 +145,7 @@ export class PublicPlaylists {
     this.db.prepare(`INSERT INTO playlists(id, owner, owner_name, name, description, tag, tracks_json, count,
       cover_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
       .run(pid, owner, ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, now);
+    this.#setTags(pid, chosen, { keepLegacy: true });
     return pid;
   }
 
@@ -127,6 +157,7 @@ export class PublicPlaylists {
     this.db.prepare("DELETE FROM playlists WHERE id=?").run(id);
     this.db.prepare("DELETE FROM events WHERE playlist=?").run(id);
     this.db.prepare("DELETE FROM reports WHERE playlist=?").run(id);
+    this.db.prepare("DELETE FROM playlist_tags WHERE playlist=?").run(id);
     return true;
   }
 
@@ -143,7 +174,7 @@ export class PublicPlaylists {
    * Browse: sort "popular" (plays + 3 × saves in the last 7 days, then all
    * time) or "new"; optional [tag] and text [q] (name, description, owner).
    */
-  list({ sort = "popular", tag = null, q = "", limit = 30, offset = 0, from = null } = {}, now = Date.now()) {
+  list({ sort = "popular", tag = null, tags = null, q = "", limit = 30, offset = 0, from = null } = {}, now = Date.now()) {
     limit = Math.max(1, Math.min(Number(limit) || 30, 60));
     offset = Math.max(0, Math.min(Number(offset) || 0, 2000));
     const where = ["p.hidden=0"];
@@ -154,6 +185,11 @@ export class PublicPlaylists {
     if (tag && EXPLORE_TAGS.includes(tag)) {
       where.push("p.tag=?");
       args.push(tag);
+    }
+    // Every one of [tags] (e.g. genre:rock and lang:fr = French rock).
+    for (const t of parseTags(tags)) {
+      where.push("EXISTS (SELECT 1 FROM playlist_tags x WHERE x.playlist=p.id AND x.tag=?)");
+      args.push(t);
     }
     const text = str(q, 60).toLowerCase();
     if (text) {
@@ -173,13 +209,39 @@ export class PublicPlaylists {
   }
 
   /**
+   * How many visible playlists have each tag, among those matching [tags]
+   * and [from] (Browse tiles and the "narrow down" chips).
+   */
+  tagCounts({ tags = null, from = null, q = "" } = {}) {
+    const where = ["p.hidden=0"];
+    const args = [];
+    if (from === "listeners") where.push("p.source IS NULL");
+    else if (from === "platforms") where.push("p.source IS NOT NULL");
+    const picked = parseTags(tags);
+    for (const t of picked) {
+      where.push("EXISTS (SELECT 1 FROM playlist_tags x WHERE x.playlist=p.id AND x.tag=?)");
+      args.push(t);
+    }
+    const text = str(q, 60).toLowerCase();
+    if (text) {
+      where.push("(lower(p.name) LIKE ? OR lower(p.description) LIKE ? OR lower(p.owner_name) LIKE ?)");
+      const like = `%${text.replace(/[%_]/g, "")}%`;
+      args.push(like, like, like);
+    }
+    const rows = this.db.prepare(`SELECT t.tag, COUNT(*) n FROM playlist_tags t JOIN playlists p ON p.id=t.playlist
+      WHERE ${where.join(" AND ")} GROUP BY t.tag`).all(...args);
+    return Object.fromEntries(rows.filter((r) => !picked.includes(r.tag)).map((r) => [r.tag, r.n]));
+  }
+
+  /**
    * A platform playlist, added or refreshed (same Explore id every time).
    * [tracks] are cleaned like a listener's; fewer than [min] good ones and
    * nothing is stored. Returns the id, or null.
    */
-  upsertPlatform({ source, ref, ownerName, name, description = "", tag, tracks }, { min = 8 } = {}, now = Date.now()) {
+  upsertPlatform({ source, ref, ownerName, name, description = "", tag, tags, tracks }, { min = 8 } = {}, now = Date.now()) {
     const title = str(name, 80);
-    const t = EXPLORE_TAGS.includes(tag) ? tag : "other";
+    const grouped = cleanTags(tags?.length ? tags : FROM_LEGACY[tag] || []);
+    const t = tags?.length ? legacyTag(grouped) : EXPLORE_TAGS.includes(tag) ? tag : "other";
     const seen = new Set();
     const list = [];
     for (const raw of Array.isArray(tracks) ? tracks : []) {
@@ -197,6 +259,7 @@ export class PublicPlaylists {
       this.db.prepare(`UPDATE playlists SET owner_name=?, name=?, description=?, tag=?, tracks_json=?, count=?,
         cover_json=?, updated_at=?, seen_at=? WHERE id=?`)
         .run(ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, now, cur.id);
+      this.#setTags(cur.id, grouped, { keepLegacy: true });
       return cur.id;
     }
     let pid = newId();
@@ -205,7 +268,22 @@ export class PublicPlaylists {
       cover_json, created_at, updated_at, source, source_ref, seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(pid, `platform:${source}`, ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover),
         now, now, source, ref, now);
+    this.#setTags(pid, grouped, { keepLegacy: true });
     return pid;
+  }
+
+  /**
+   * Re-tags a stored platform playlist without reading its platform again:
+   * [extra] (its category) + its name + its songs' language. True if changed.
+   */
+  retagPlatform(ref, extra = []) {
+    const r = this.db.prepare("SELECT id, name, description, tags_json, tracks_json FROM playlists WHERE source_ref=?").get(ref);
+    if (!r) return false;
+    const tags = cleanTags([...extra, ...tagsFromText(r.name, r.description), langFromTracks(JSON.parse(r.tracks_json))].filter(Boolean));
+    if (JSON.stringify(tags) === r.tags_json) return false;
+    this.db.prepare("UPDATE playlists SET tag=? WHERE id=?").run(legacyTag(tags), r.id);
+    this.#setTags(r.id, tags, { keepLegacy: true });
+    return true;
   }
 
   /** When a platform playlist was last refreshed (null: not stored). */

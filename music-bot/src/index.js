@@ -55,6 +55,7 @@ import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
 import { resolveLink } from "./link_resolve.js";
 import { ytCaptions, ytmLyrics } from "./lyrics_extra.js";
 import { PlatformPlaylists } from "./platform_playlists.js";
+import { taxonomyJson } from "./explore_taxonomy.js";
 import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
@@ -5717,11 +5718,19 @@ const server = http.createServer(async (req, res) => {
       try {
         if (req.method === "GET" && url.pathname === "/explore") {
           const q = url.searchParams;
+          const filter = { tags: q.get("t"), from: q.get("from"), q: q.get("q") || "" };
           sendJson(res, 200, {
-            items: publicPlaylists.list({ sort: q.get("sort") || "popular", tag: q.get("tag"), q: q.get("q") || "",
-              limit: q.get("limit"), offset: q.get("offset"), from: q.get("from") }),
-            tags: EXPLORE_TAGS,
+            items: publicPlaylists.list({ sort: q.get("sort") || "popular", tag: q.get("tag"), ...filter,
+              limit: q.get("limit"), offset: q.get("offset") }),
+            tags: EXPLORE_TAGS, // the old single tags (apps before the groups)
+            // With grouped tags picked: how many results each other tag has ("narrow down" chips).
+            ...(q.get("t") && !Number(q.get("offset")) ? { facets: publicPlaylists.tagCounts(filter) } : {}),
           });
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/explore/browse") {
+          // The tag groups and how many playlists each tag has (Browse tiles).
+          sendJson(res, 200, { groups: taxonomyJson(), counts: publicPlaylists.tagCounts({ from: url.searchParams.get("from") }) });
           return;
         }
         if (req.method === "GET" && url.pathname === "/explore/mine") {
@@ -5737,7 +5746,7 @@ const server = http.createServer(async (req, res) => {
           const body = (await readJsonMaybeGzip(req, 800_000)) || {};
           const id = publicPlaylists.publish({
             owner: uid, ownerName: account, id: isPublicId(body.id) ? body.id : null,
-            name: body.name, description: body.description, tag: body.tag, tracks: body.tracks,
+            name: body.name, description: body.description, tag: body.tag, tags: body.tags, tracks: body.tracks,
           });
           console.log(`[explore] publish -> 200 ${id} (${Array.isArray(body.tracks) ? body.tracks.length : 0} songs sent)`);
           sendJson(res, 200, { id });

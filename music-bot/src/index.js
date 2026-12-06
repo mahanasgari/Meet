@@ -1203,7 +1203,41 @@ if (syncDb) {
     console.warn("[browse] saved tiles unreadable:", e.message);
   }
 }
-if (syncDb && process.env.SONG_BROWSE !== "0") {
+/** The container's memory limit in MB (cgroup v2 / v1), or null. */
+function memoryLimitMb() {
+  for (const f of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
+    try {
+      const v = Number(readFileSync(f, "utf8").trim());
+      if (Number.isFinite(v) && v > 0 && v < 2 ** 50) return Math.round(v / 1048576);
+    } catch {}
+  }
+  return null;
+}
+// The build needs ~350 MB on top of the server: a smaller container (Turkey,
+// 350 MB) takes home's tiles instead, daily.
+const SONG_BROWSE_LOCAL = process.env.SONG_BROWSE !== "0" && (memoryLimitMb() ?? 4096) >= (Number(process.env.SONG_BROWSE_MIN_MB) || 512);
+if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL && archive) {
+  const fetchHome = async () => {
+    try {
+      const r = await fetch(`${archive.homeUrl}/browse/songs/data`, {
+        headers: { Authorization: `Bearer ${archive.token}` },
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const built = await r.json();
+      if (!built?.tiles || (songBrowse && built.builtAt <= songBrowse.builtAt)) return;
+      songBrowse = built;
+      songBrowseCache.clear();
+      writeFileSync(SONG_BROWSE_FILE, JSON.stringify(built));
+      console.log(`[browse] ${Object.keys(built.tiles).length} tiles from home`);
+    } catch (e) {
+      console.warn("[browse] from home:", e.message);
+    }
+  };
+  setTimeout(fetchHome, 120_000).unref();
+  setInterval(fetchHome, 6 * 3600_000).unref();
+}
+if (syncDb && SONG_BROWSE_LOCAL) {
   let running = false;
   const build = () => {
     if (running) return;
@@ -5710,6 +5744,16 @@ const server = http.createServer(async (req, res) => {
         songBrowseCache.set(key, body);
       }
       sendJson(res, 200, body);
+      return;
+    }
+    // --- The built tiles as they are (mirrors too small to build take these).
+    if (req.method === "GET" && url.pathname === "/browse/songs/data") {
+      if (!requireApiToken(req, res)) return;
+      if (!songBrowse) {
+        sendJson(res, 503, { error: "not_ready" });
+        return;
+      }
+      sendJson(res, 200, songBrowse);
       return;
     }
     // --- One tile's songs: sort top|new, sub = a narrower chip, paged.

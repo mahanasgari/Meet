@@ -48,7 +48,21 @@ export class PublicPlaylists {
       CREATE TABLE IF NOT EXISTS reports (
         playlist TEXT NOT NULL, uid TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (playlist, uid));
+      -- Songs of other platforms' playlists matched to YouTube videos
+      -- (title|artist key; video_id NULL = looked, not found).
+      CREATE TABLE IF NOT EXISTS platform_matches (
+        key TEXT PRIMARY KEY, video_id TEXT, title TEXT, artist TEXT, d INTEGER, at INTEGER NOT NULL);
     `);
+    // Platform playlists (YouTube Music, Deezer, Spotify): [source] names the
+    // platform, [source_ref] its playlist, [seen_at] the last time its list
+    // still had it. Listeners' playlists have source NULL.
+    const cols = new Set(this.db.prepare("PRAGMA table_info(playlists)").all().map((c) => c.name));
+    if (!cols.has("source")) {
+      this.db.exec(`ALTER TABLE playlists ADD COLUMN source TEXT;
+        ALTER TABLE playlists ADD COLUMN source_ref TEXT;
+        ALTER TABLE playlists ADD COLUMN seen_at INTEGER;`);
+    }
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS playlists_ref ON playlists(source_ref) WHERE source_ref IS NOT NULL;");
   }
 
   #row(r, { tracks = false } = {}) {
@@ -59,6 +73,7 @@ export class PublicPlaylists {
       createdAt: r.created_at, updatedAt: r.updated_at,
     };
     if (r.hidden) out.hidden = true;
+    if (r.source) out.source = r.source;
     if (r.score != null) out.score = r.score;
     if (tracks) out.tracks = JSON.parse(r.tracks_json);
     return out;
@@ -128,11 +143,14 @@ export class PublicPlaylists {
    * Browse: sort "popular" (plays + 3 × saves in the last 7 days, then all
    * time) or "new"; optional [tag] and text [q] (name, description, owner).
    */
-  list({ sort = "popular", tag = null, q = "", limit = 30, offset = 0 } = {}, now = Date.now()) {
+  list({ sort = "popular", tag = null, q = "", limit = 30, offset = 0, from = null } = {}, now = Date.now()) {
     limit = Math.max(1, Math.min(Number(limit) || 30, 60));
     offset = Math.max(0, Math.min(Number(offset) || 0, 2000));
     const where = ["p.hidden=0"];
     const args = [];
+    // "listeners": published by people; "platforms": YouTube Music, Deezer, Spotify.
+    if (from === "listeners") where.push("p.source IS NULL");
+    else if (from === "platforms") where.push("p.source IS NOT NULL");
     if (tag && EXPLORE_TAGS.includes(tag)) {
       where.push("p.tag=?");
       args.push(tag);
@@ -149,9 +167,78 @@ export class PublicPlaylists {
           LEFT JOIN (SELECT playlist, SUM(CASE kind WHEN 'save' THEN 3 ELSE 1 END) score
                      FROM events WHERE at > ? GROUP BY playlist) w ON w.playlist = p.id
           WHERE ${where.join(" AND ")}
-          ORDER BY score DESC, (p.plays + 3 * p.saves) DESC, MIN(p.count, 50) DESC, p.created_at DESC LIMIT ? OFFSET ?`;
+          ORDER BY score DESC, (p.plays + 3 * p.saves) DESC, (p.source IS NULL) DESC, MIN(p.count, 50) DESC, p.created_at DESC LIMIT ? OFFSET ?`;
     const params = sort === "new" ? [...args, limit, offset] : [now - WEEK, ...args, limit, offset];
     return this.db.prepare(sql).all(...params).map((r) => this.#row(r));
+  }
+
+  /**
+   * A platform playlist, added or refreshed (same Explore id every time).
+   * [tracks] are cleaned like a listener's; fewer than [min] good ones and
+   * nothing is stored. Returns the id, or null.
+   */
+  upsertPlatform({ source, ref, ownerName, name, description = "", tag, tracks }, { min = 8 } = {}, now = Date.now()) {
+    const title = str(name, 80);
+    const t = EXPLORE_TAGS.includes(tag) ? tag : "other";
+    const seen = new Set();
+    const list = [];
+    for (const raw of Array.isArray(tracks) ? tracks : []) {
+      const c = this.cleanTrack(raw);
+      if (!c || seen.has(c.id)) continue;
+      seen.add(c.id);
+      list.push(c);
+      if (list.length >= MAX_TRACKS) break;
+    }
+    if (!title || !source || !ref || list.length < min) return null;
+    const cover = list.map((x) => x.art).filter(Boolean).slice(0, 4);
+    const desc = str(description, 300);
+    const cur = this.db.prepare("SELECT id FROM playlists WHERE source_ref=?").get(ref);
+    if (cur) {
+      this.db.prepare(`UPDATE playlists SET owner_name=?, name=?, description=?, tag=?, tracks_json=?, count=?,
+        cover_json=?, updated_at=?, seen_at=? WHERE id=?`)
+        .run(ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, now, cur.id);
+      return cur.id;
+    }
+    let pid = newId();
+    while (this.db.prepare("SELECT 1 FROM playlists WHERE id=?").get(pid)) pid = newId();
+    this.db.prepare(`INSERT INTO playlists(id, owner, owner_name, name, description, tag, tracks_json, count,
+      cover_json, created_at, updated_at, source, source_ref, seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(pid, `platform:${source}`, ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover),
+        now, now, source, ref, now);
+    return pid;
+  }
+
+  /** When a platform playlist was last refreshed (null: not stored). */
+  platformUpdatedAt(ref) {
+    return this.db.prepare("SELECT updated_at FROM playlists WHERE source_ref=?").get(ref)?.updated_at ?? null;
+  }
+
+  /** Still in its platform's list: kept another round. */
+  platformSeen(ref, now = Date.now()) {
+    this.db.prepare("UPDATE playlists SET seen_at=? WHERE source_ref=?").run(now, ref);
+  }
+
+  /** Platform playlists their platform stopped listing [days] ago go. */
+  prunePlatform(days = 21, now = Date.now()) {
+    const ids = this.db.prepare("SELECT id FROM playlists WHERE source IS NOT NULL AND seen_at < ?").all(now - days * DAY).map((r) => r.id);
+    for (const id of ids) this.remove(id, null, { admin: true });
+    return ids.length;
+  }
+
+  platformCounts() {
+    return Object.fromEntries(this.db.prepare("SELECT source, COUNT(*) n FROM playlists WHERE source IS NOT NULL GROUP BY source").all().map((r) => [r.source, r.n]));
+  }
+
+  /** A remembered match for a platform song (undefined: never looked). */
+  matchGet(key, maxAgeMs, now = Date.now()) {
+    const r = this.db.prepare("SELECT * FROM platform_matches WHERE key=?").get(key);
+    if (!r || now - r.at > maxAgeMs) return undefined;
+    return r.video_id ? { videoId: r.video_id, title: r.title, artist: r.artist, d: r.d } : null;
+  }
+
+  matchSet(key, m, now = Date.now()) {
+    this.db.prepare("INSERT OR REPLACE INTO platform_matches(key, video_id, title, artist, d, at) VALUES(?,?,?,?,?,?)")
+      .run(key, m?.videoId || null, m?.title || null, m?.artist || null, Number.isFinite(m?.d) ? m.d : null, now);
   }
 
   /** [owner]'s playlists, hidden ones too. */

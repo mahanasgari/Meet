@@ -54,6 +54,7 @@ import { handlePrefill } from "./prefill_routes.js";
 import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
 import { resolveLink } from "./link_resolve.js";
 import { ytCaptions, ytmLyrics } from "./lyrics_extra.js";
+import { PlatformPlaylists } from "./platform_playlists.js";
 import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
@@ -1210,6 +1211,18 @@ const accounts = sharedDocs
 // On every server (synced from home); only home answers /explore for now.
 const publicPlaylists = sharedDocs ? new PublicPlaylists({ file: joinPath(SHARES, "explore", "playlists.db"), cleanTrack: (t) => cleanShareTrack(t) }) : null;
 if (publicPlaylists) addSmallFeed("explore", publicPlaylists.db);
+// Explore playlists from YouTube Music, Deezer and Spotify (home only;
+// PLATFORM_PLAYLISTS=0 turns it off).
+const platformPlaylists =
+  publicPlaylists && catalog && process.env.PLATFORM_PLAYLISTS !== "0"
+    ? new PlatformPlaylists({
+        store: publicPlaylists,
+        catalog,
+        searchYtm: (q, opts) => songSearchForMatch(q, opts),
+        listEntries: (u, opts) => listPlaylistEntries(u, opts),
+      })
+    : null;
+platformPlaylists?.start();
 const recommender = catalog ? new Recommender({ catalog, usersDir: joinPath(SHARES, "users") }) : null;
 // New songs of the artists a friend follows or plays (Home "New from your
 // artists"): YouTube newest-first search, confirmed on YouTube Music.
@@ -5706,7 +5719,7 @@ const server = http.createServer(async (req, res) => {
           const q = url.searchParams;
           sendJson(res, 200, {
             items: publicPlaylists.list({ sort: q.get("sort") || "popular", tag: q.get("tag"), q: q.get("q") || "",
-              limit: q.get("limit"), offset: q.get("offset") }),
+              limit: q.get("limit"), offset: q.get("offset"), from: q.get("from") }),
             tags: EXPLORE_TAGS,
           });
           return;

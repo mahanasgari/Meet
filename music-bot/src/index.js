@@ -53,6 +53,7 @@ import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
 import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
 import { resolveLink } from "./link_resolve.js";
+import { ytCaptions, ytmLyrics } from "./lyrics_extra.js";
 import { Uploads } from "./uploads.js";
 import { ArtistCrawler, crawlWeight } from "./artist_crawl.js";
 import { SpotifyClient, SpotifyEnricher } from "./spotify.js";
@@ -3750,6 +3751,11 @@ const LYRICS_ROUTES = {
     url: "https://lyrics-api.boidu.dev/getLyrics",
     params: ["s", "a", "d", "al"],
   },
+  // BetterLyrics' QQ Music karaoke timings (QRC inside JSON), "Portato".
+  "/lyrics/better/qq": {
+    url: "https://lyrics-api.boidu.dev/qq/getLyrics",
+    params: ["s", "a", "d", "al"],
+  },
   "/lyrics/lyricsplus": {
     url: "https://lyricsplus.binimum.org/v2/lyrics/get",
     params: ["title", "artist", "duration", "album"],
@@ -6124,6 +6130,34 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Lyrics that take more than one relayed request: YouTube Music's
+    // Lyrics tab and YouTube captions for the exact video. (Genius answers
+    // servers with 403, its bot check, so it isn't offered.)
+    // { lines: [{ms, text}], timed } or 404; cached like the relays.
+    if (req.method === "GET" && (url.pathname === "/lyrics/ytmusic" || url.pathname === "/lyrics/ytcaptions")) {
+      if (!requireApiToken(req, res)) return;
+      const id = String(url.searchParams.get("id") || "").replace(/^yt_/, "");
+      const key = `${url.pathname}|${id}`;
+      const hit = lyricsCache.get(key);
+      if (hit && Date.now() - hit.at < LYRICS_CACHE_MS) {
+        res.writeHead(hit.status, { "Content-Type": hit.type });
+        res.end(hit.body);
+        return;
+      }
+      try {
+        const out = url.pathname === "/lyrics/ytmusic" ? await ytmLyrics(id) : await ytCaptions(id);
+        const status = out ? 200 : 404;
+        const body = JSON.stringify(out || { error: "not_found" });
+        lyricsCache.set(key, { at: Date.now(), status, type: "application/json", body });
+        if (lyricsCache.size > LYRICS_CACHE_MAX) lyricsCache.delete(lyricsCache.keys().next().value);
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        sendJson(res, 502, { error: "lyrics_upstream_failed" });
+      }
+      return;
+    }
+
     // Proxy YouTube thumbnails: i.ytimg.com is blocked for some MiniPlayer
     // users (e.g. Iran without VPN) while this host stays reachable.
     if (req.method === "GET" && url.pathname === "/thumb") {
@@ -6224,6 +6258,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const meta = songMeta(await archive.home.lookup(id).catch(() => null));
+      // The recording's ISRC (lyrics by recording: lrc.red), from Deezer's
+      // song info when the song row has none.
+      if (meta && !meta.isrc) meta.isrc = catalog?.songInfo?.(id)?.isrc || null;
       sendJson(res, meta ? 200 : 404, meta || { error: "not_found" });
       return;
     }

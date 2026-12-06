@@ -77,10 +77,11 @@ export function songMeta(song) {
       album: song.album || null,
       durationS,
       exactDuration: true, // YouTube Music's own length for the song
+      isrc: song.isrc || null,
     };
   }
   const raw = song.meta?.videoTitle || song.title || "";
   const { title, artist } = splitUploadTitle(raw, song.ytChannel);
   // An upload's length includes any intro/outro, so it's only a rough guide.
-  return { title: title || song.title || null, artist: artist || song.artist || null, artists: artist ? [artist] : [], album: song.album || null, durationS, exactDuration: false };
+  return { title: title || song.title || null, artist: artist || song.artist || null, artists: artist ? [artist] : [], album: song.album || null, durationS, exactDuration: false, isrc: song.isrc || null };
 }

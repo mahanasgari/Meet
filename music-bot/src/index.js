@@ -1947,6 +1947,24 @@ function archiveStats(days) {
 }
 
 /** Everything the dashboard shows, for the last [days] days. */
+/**
+ * Every server's usage counts, each machine once: home is also watched as
+ * "germany" and "germany-cloudflare" (same process, same startedAt), which
+ * tripled every user's requests.
+ */
+function uniqueUsages() {
+  const local = serverStats();
+  const out = { home: local.usage };
+  const seen = new Set([local.server.startedAt]);
+  for (const s of monitor ? monitor.state.values() : []) {
+    const started = s.raw?.server?.startedAt;
+    if (!s.raw?.usage || s.id === "home" || (started && seen.has(started))) continue;
+    if (started) seen.add(started);
+    out[s.id] = s.raw.usage;
+  }
+  return out;
+}
+
 /** Everything known about one listener, for the dashboard's user page. */
 function userActivityData(uid) {
   const invite = invites.list().find((e) => e.uid === uid) || null;
@@ -1992,10 +2010,7 @@ function userActivityData(uid) {
   const history = playHistory ? Object.values(playHistory.since(uid, 0).months).flat() : [];
   const merged = mergeActivity({ serverPlays, syncEvents, history });
 
-  const state = monitor ? [...monitor.state.values()] : [];
-  const usages = {};
-  for (const s of state) if (s.raw?.usage) usages[s.id] = s.raw.usage;
-  if (!usages.home) usages.home = serverStats().usage;
+  const usages = uniqueUsages();
   const usage = { days: {}, servers: {}, lastSeen: null, kinds: {}, hours: {} };
   // One machine can be watched under several names (home, germany,
   // germany-cloudflare): the same record, counted once.
@@ -2118,7 +2133,7 @@ function dashboardData(days) {
     history: monitor ? monitor.history(7) : {},
     ytHistory,
     ...trafficStats(snaps, days),
-    ...userStats(invites.list(), usages, days),
+    ...userStats(invites.list(), uniqueUsages(), days),
     listening: listeningStats(joinPath(SHARES, "users"), days),
     app: { latest, ...appStats(snaps, days) },
     feedback,

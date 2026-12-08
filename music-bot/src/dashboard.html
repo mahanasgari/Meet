@@ -999,6 +999,22 @@ function upUploadsHtml(d) {
   }), "No lyric fixes");
   return h;
 }
+function upRequestsCard(d) {
+  // What the app asked the servers for (last 30 days; counted since 2026-12-08).
+  var U = d.usage || {}, kinds = U.kinds || {}, hours = U.hours || {}, tot = {}, all = 0;
+  Object.keys(kinds).forEach(function (day) { var k = kinds[day]; Object.keys(k).forEach(function (n) { tot[n] = (tot[n] || 0) + k[n]; all += k[n]; }); });
+  if (!all) return card("What the app asks the server for", empty("Counted from 8 Dec 2026; nothing yet"));
+  var dayN = Object.keys(kinds).length || 1;
+  var items = Object.keys(tot).sort(function (a, b) { return tot[b] - tot[a]; }).slice(0, 14).map(function (n) {
+    return { label: n, value: tot[n], text: fmt(tot[n]) + " · " + fmt(Math.round(tot[n] / dayN)) + "/day · " + pct(tot[n], all, 0) };
+  });
+  // Requests by Tehran hour (UTC + 3:30), summed over the days counted.
+  var byH = new Array(24).fill(0);
+  Object.keys(hours).forEach(function (day) { (hours[day] || []).forEach(function (n, i) { var th = Math.floor((i * 60 + 210) / 60) % 24; byH[th] += n || 0; }); });
+  var labels = byH.map(function (_, i) { return pad2(i); });
+  return '<div class="grid cols2">' + card("What the app asks the server for (" + fmt(all) + " requests, " + dayN + " d)", hbars(items)) +
+    card("Requests by hour (Tehran time)", chart(function (w) { return barChart(w, { labels: labels, series: [{ name: "Requests", color: COL[1], values: byH }] }); })) + "</div>";
+}
 function pageUser() {
   var uid = state.userUid, d = state.userData[uid], err = state.userErr[uid];
   var back = '<div class="toolbar"><button class="btn" data-act="userback">&larr; All users</button><button class="btn" data-act="userrefresh">Refresh</button></div>';
@@ -1010,6 +1026,7 @@ function pageUser() {
   }), upRangeBtns(rng));
   h += '<div style="height:12px"></div>' + card("Listening timeline (Tehran time)", chart(function (w) { return upTimeline(w, d, days); }) +
     '<div class="legend"><span style="--lc:var(--c1)">colour = artist</span><span style="--lc:var(--bad)">skipped</span><span>dashed = estimated heard time</span></div>', upRangeBtns(rng));
+  h += '<div style="height:12px"></div>' + upRequestsCard(d);
   h += '<div style="height:12px"></div>' + card("When they listen (Tehran time, minutes)", sum(d._P, function (p) { return p.h; }) > 0 ? chart(function (w) { return heatmap(w, A.heat, "min"); }) : empty()) + '<div style="height:12px"></div>';
   var songs = Object.keys(A.songs).map(function (k) { return A.songs[k]; }), arts = Object.keys(A.artists).map(function (k) { return A.artists[k]; });
   arts.sort(function (a, b) { return b.n - a.n || b.sec - a.sec; });

@@ -274,11 +274,23 @@ export class Usage {
     }
   }
 
-  touch(uid, now = new Date()) {
+  /**
+   * One request from [uid]. Also per day: by kind (first part of the path:
+   * audio, thumb, lyrics, search…) and by UTC hour, so the dashboard can
+   * show what an app is doing and when (a phone warned that the app used too
+   * much battery, 2026-12-08: 30 requests a minute, nothing to say which).
+   */
+  touch(uid, now = new Date(), path = "") {
     const day = now.toISOString().slice(0, 10);
     const u = (this.data[uid] ||= { days: {}, lastSeen: null });
     u.days[day] = (u.days[day] || 0) + 1;
     u.lastSeen = now.toISOString();
+    const m = /^\/(?:extractor\/)?([a-z][a-z0-9_-]{0,23})/.exec(String(path));
+    const kind = m ? m[1] : "other";
+    const k = ((u.kinds ||= {})[day] ||= {});
+    k[kind] = (k[kind] || 0) + 1;
+    const h = ((u.hours ||= {})[day] ||= new Array(24).fill(0));
+    h[now.getUTCHours()]++;
     this.dirty = true;
   }
 
@@ -287,6 +299,8 @@ export class Usage {
     const cutoff = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
     for (const u of Object.values(this.data)) {
       for (const d of Object.keys(u.days)) if (d < cutoff) delete u.days[d];
+      for (const d of Object.keys(u.kinds || {})) if (d < cutoff) delete u.kinds[d];
+      for (const d of Object.keys(u.hours || {})) if (d < cutoff) delete u.hours[d];
     }
     mkdirSync(this.dir, { recursive: true });
     const tmp = `${this.file}.tmp`;

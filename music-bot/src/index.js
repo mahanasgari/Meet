@@ -1996,14 +1996,28 @@ function userActivityData(uid) {
   const usages = {};
   for (const s of state) if (s.raw?.usage) usages[s.id] = s.raw.usage;
   if (!usages.home) usages.home = serverStats().usage;
-  const usage = { days: {}, servers: {}, lastSeen: null };
+  const usage = { days: {}, servers: {}, lastSeen: null, kinds: {}, hours: {} };
+  // One machine can be watched under several names (home, germany,
+  // germany-cloudflare): the same record, counted once.
+  const seenRecs = new Set();
   for (const [server, data] of Object.entries(usages)) {
     const rec = data?.[uid];
     if (!rec) continue;
+    const sig = JSON.stringify(rec.days || {});
+    if (seenRecs.has(sig)) continue;
+    seenRecs.add(sig);
     if (rec.lastSeen && (!usage.lastSeen || rec.lastSeen > usage.lastSeen)) usage.lastSeen = rec.lastSeen;
     for (const [d, n] of Object.entries(rec.days || {})) {
       usage.days[d] = (usage.days[d] || 0) + n;
       usage.servers[server] = (usage.servers[server] || 0) + n;
+    }
+    for (const [d, kinds] of Object.entries(rec.kinds || {})) {
+      const out = (usage.kinds[d] ||= {});
+      for (const [k, n] of Object.entries(kinds)) out[k] = (out[k] || 0) + n;
+    }
+    for (const [d, hours] of Object.entries(rec.hours || {})) {
+      const out = (usage.hours[d] ||= new Array(24).fill(0));
+      (Array.isArray(hours) ? hours : []).forEach((n, i) => (out[i] += Number(n) || 0));
     }
   }
   const lyricFixes = catalog
@@ -2154,7 +2168,7 @@ function requireApiToken(req, res, { optional = false } = {}) {
       sendJson(res, 429, { error: "slow_down" });
       return false;
     }
-    usage.touch(uid);
+    usage.touch(uid, new Date(), String(req.url || "").split("?")[0]);
     req.mpUser = uid;
     return true;
   }

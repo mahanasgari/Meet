@@ -58,3 +58,16 @@ test("likes come out separately; far-away sync listens don't steal a server play
   assert.equal(r.plays.length, 2);
   assert.equal(r.plays[1].f, 1);
 });
+
+test("a song fetched in pieces (many requests in a few seconds) is one play", () => {
+  const r = mergeActivity({
+    serverPlays: [
+      { at: T, id: "aaaaaaaaaaa", d: 200, srv: "home" },
+      ...Array.from({ length: 16 }, (_, i) => ({ at: T + 2000 + i * 10, id: "aaaaaaaaaaa", d: 200, srv: i === 15 ? "united-states" : "home" })),
+      { at: T + 10 * min, id: "aaaaaaaaaaa", d: 200, srv: "home" },
+    ],
+  }, T + 60 * min);
+  assert.equal(r.plays.length, 2);
+  assert.equal(r.plays[0].requests, 17);
+  assert.equal(r.plays[0].srv, "home, united-states");
+});

@@ -252,9 +252,13 @@ export function userStats(invites, usages, days, now = Date.now()) {
   const daily = new Map(keys.map((d) => [d, { day: d, active: new Set(), requests: 0 }]));
   const users = invites.map((inv) => {
     const u = { ...inv, lastSeen: null, today: 0, last7: 0, lastN: 0, days: {}, servers: {} };
+    const seen = new Set(); // one machine watched under several names: counted once
     for (const [server, data] of Object.entries(usages)) {
       const rec = data?.[inv.uid];
       if (!rec) continue;
+      const sig = JSON.stringify(rec.days || {});
+      if (seen.has(sig)) continue;
+      seen.add(sig);
       if (rec.lastSeen && (!u.lastSeen || rec.lastSeen > u.lastSeen)) u.lastSeen = rec.lastSeen;
       for (const [d, n] of Object.entries(rec.days || {})) {
         if (d === today) u.today += n;

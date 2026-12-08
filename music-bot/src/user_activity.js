@@ -12,6 +12,7 @@
 // the next play, capped by the song's length (est: 1).
 
 const MATCH_MS = 10 * 60_000;
+const CHUNK_MS = 90_000;
 const SESSION_GAP_MS = 20 * 60_000;
 const DEFAULT_LEN_S = 210;
 
@@ -30,6 +31,25 @@ export function mergeActivity({ serverPlays = [], syncEvents = [], history = [] 
       f: 0, skip: 0, ctx: p.ctx || null, srv: p.srv || null, src: p.src || null, from: "server",
     }));
   plays.sort((x, y) => x.at - y.at);
+  // The server logs every request for a song, and a player fetches one song
+  // in several pieces (and again after a stall): requests for the same song
+  // within [CHUNK_MS] of the last one are the same play.
+  const lastOf = new Map();
+  for (let i = 0; i < plays.length; i++) {
+    const p = plays[i];
+    const prev = lastOf.get(p.id);
+    if (prev && p.at - prev.lastAt <= CHUNK_MS) {
+      prev.lastAt = p.at;
+      prev.requests++;
+      if (p.srv && prev.srv !== p.srv && !prev.srv.includes(p.srv)) prev.srv += `, ${p.srv}`;
+      plays.splice(i--, 1);
+      continue;
+    }
+    p.lastAt = p.at;
+    p.requests = 1;
+    lastOf.set(p.id, p);
+  }
+  for (const p of plays) delete p.lastAt;
   const byId = new Map();
   for (const p of plays) {
     if (!byId.has(p.id)) byId.set(p.id, []);
@@ -48,7 +68,7 @@ export function mergeActivity({ serverPlays = [], syncEvents = [], history = [] 
   const addOrMerge = (e, from) => {
     let p = match(e.id, e.at);
     if (!p) {
-      p = { at: e.at, id: e.id, t: "", a: "", d: null, h: null, f: 0, skip: 0, ctx: e.ctx || null, srv: null, src: null, from };
+      p = { at: e.at, id: e.id, t: "", a: "", d: null, h: null, f: 0, skip: 0, ctx: e.ctx || null, srv: null, src: null, from, requests: 0 };
       plays.push(p);
       if (!byId.has(e.id)) byId.set(e.id, []);
       byId.get(e.id).push(p);

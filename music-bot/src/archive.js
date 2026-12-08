@@ -616,7 +616,9 @@ export class Archive {
       return true;
     }
     // A full read also fills the disk cache, even if the listener leaves.
-    const tmp = whole && !noCache ? this.cache.tmpPath(id) : null;
+    // Not for listeners' uploads (up_…): the cache only takes YouTube ids,
+    // and its error here broke every upload's playback (2026-12-08).
+    const tmp = whole && !noCache && DiskCache.validId(id) ? this.cache.tmpPath(id) : null;
     const file = tmp ? createWriteStream(tmp) : null;
     let gone = false;
     req.on("close", () => (gone = true));

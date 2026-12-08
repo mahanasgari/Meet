@@ -693,3 +693,30 @@ test("jobTick: with parallel 2, two songs download side by side", async () => {
   await archive.jobsIdle();
   assert.equal(peak, 2);
 });
+
+test("serveFromTelegram plays a listener's upload (up_ id) whole, without the YouTube-only disk cache", async () => {
+  const { DiskCache } = await import("../src/disk_cache.js");
+  const dir = tmpDir();
+  const buffer = Buffer.from(Array.from({ length: 64 }, (_, i) => i));
+  const tg = {
+    ready: true,
+    connect: async () => {},
+    open: async () => ({ size: buffer.length, mime: "audio/mp4", read: async function* (o, l) { yield buffer.subarray(o, o + l); } }),
+  };
+  const archive = makeArchive({ dir, cache: new DiskCache(join(dir, "cache"), 1e9), tg });
+  const srv = await listen(async (req, res) => {
+    if (!(await archive.serveFromTelegram(req, res, "up_8f55e9e7f07a", { msgId: 9 }))) {
+      res.writeHead(502);
+      res.end();
+    }
+  });
+  try {
+    for (const headers of [{}, { Range: "bytes=0-" }]) {
+      const r = await fetch(srv.url, { headers });
+      assert.ok(r.status === 200 || r.status === 206, `status ${r.status}`);
+      assert.deepEqual(Buffer.from(await r.arrayBuffer()), buffer);
+    }
+  } finally {
+    await srv.close();
+  }
+});

@@ -21,6 +21,7 @@ import { clipParams, makeClip } from "./clip.js";
 import { renderDownloadPage } from "./download_page.js";
 import { Metrics, routeKey } from "./metrics.js";
 import { appStats, listeningStats, playedIds, trafficStats, userStats } from "./analytics.js";
+import { mergeActivity } from "./user_activity.js";
 import { Monitor, isEdge, parseServices, slug } from "./monitor.js";
 import { TelegramBot, escHtml } from "./telegram_bot.js";
 import { updateYtdlp } from "./ytdlp_update.js";
@@ -1946,6 +1947,88 @@ function archiveStats(days) {
 }
 
 /** Everything the dashboard shows, for the last [days] days. */
+/** Everything known about one listener, for the dashboard's user page. */
+function userActivityData(uid) {
+  const invite = invites.list().find((e) => e.uid === uid) || null;
+  const username = accounts?.usernameOf(uid) || null;
+  const profile = username ? accounts.profile(username) : null;
+  const serverPlays = [];
+  if (catalog) {
+    const rows = catalog.db
+      .prepare(`SELECT p.at, p.video_id id, p.ctx, p.server srv, p.source src, s.title st, s.artist sa, s.duration_s sd,
+          t.title tt, t.artists_json tj, t.duration_s td
+        FROM plays p LEFT JOIN songs s ON s.video_id = p.video_id LEFT JOIN tracks t ON t.video_id = p.video_id
+        WHERE p.uid = ? ORDER BY p.at`)
+      .all(uid);
+    for (const r of rows) {
+      let ta = "";
+      try {
+        ta = (JSON.parse(r.tj || "[]") || []).map((x) => x?.name).filter(Boolean).join(", ");
+      } catch {
+        // no artists
+      }
+      serverPlays.push({ at: r.at, id: r.id, t: r.st || r.tt || "", a: r.sa || ta, d: r.sd || r.td || null, ctx: r.ctx, srv: r.srv, src: r.src });
+    }
+  }
+  const syncEvents = [];
+  const links = readSyncLinks();
+  for (const [syncId, owner] of Object.entries(links)) {
+    if (owner !== uid || !/^[A-Za-z0-9_-]{1,64}$/.test(syncId)) continue;
+    let text = "";
+    try {
+      text = readFileSync(joinPath(SHARES_DIR, "users", `${syncId}.jsonl`), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      try {
+        syncEvents.push(JSON.parse(line));
+      } catch {
+        // a torn line
+      }
+    }
+  }
+  const history = playHistory ? Object.values(playHistory.since(uid, 0).months).flat() : [];
+  const merged = mergeActivity({ serverPlays, syncEvents, history });
+
+  const state = monitor ? [...monitor.state.values()] : [];
+  const usages = {};
+  for (const s of state) if (s.raw?.usage) usages[s.id] = s.raw.usage;
+  if (!usages.home) usages.home = serverStats().usage;
+  const usage = { days: {}, servers: {}, lastSeen: null };
+  for (const [server, data] of Object.entries(usages)) {
+    const rec = data?.[uid];
+    if (!rec) continue;
+    if (rec.lastSeen && (!usage.lastSeen || rec.lastSeen > usage.lastSeen)) usage.lastSeen = rec.lastSeen;
+    for (const [d, n] of Object.entries(rec.days || {})) {
+      usage.days[d] = (usage.days[d] || 0) + n;
+      usage.servers[server] = (usage.servers[server] || 0) + n;
+    }
+  }
+  const lyricFixes = catalog
+    ? catalog.db
+        .prepare("SELECT created_at at, video_id id, title t, artist a, kind, status FROM lyric_timing WHERE uid = ? ORDER BY created_at DESC LIMIT 200")
+        .all(uid)
+    : [];
+  const up = uploads ? uploads.list(uid).songs : [];
+  return {
+    uid,
+    name: invite?.name || null,
+    code: invite?.code || null,
+    invitedAt: invite?.created || null,
+    disabled: Boolean(invite?.disabled),
+    username,
+    accountCreatedAt: profile?.createdAt || null,
+    lastLoginAt: profile?.lastLoginAt || null,
+    usage,
+    ...merged,
+    sources: { server: serverPlays.length, sync: syncEvents.length, history: history.length },
+    uploads: up.map((u) => ({ id: u.id, title: u.title, artist: u.artist, visibility: u.visibility, size: u.size, createdAt: u.createdAt })),
+    lyricFixes,
+  };
+}
+
 function dashboardData(days) {
   const hit = dataCache.get(days);
   if (hit && Date.now() - hit.at < 30_000) return hit.data;
@@ -5203,6 +5286,20 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, recommender.forUser(String(url.searchParams.get("uid") || ""), { limit: 30 }));
+      return;
+    }
+    // One listener's whole activity (dashboard → Users → a name).
+    if (req.method === "GET" && url.pathname === "/admin/api/user") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      const uid = String(url.searchParams.get("uid") || "");
+      if (!/^[a-f0-9]{12}$/.test(uid)) {
+        sendJson(res, 400, { error: "invalid_uid" });
+        return;
+      }
+      sendJson(res, 200, userActivityData(uid));
       return;
     }
     if (req.method === "GET" && url.pathname === "/admin/api/graph") {

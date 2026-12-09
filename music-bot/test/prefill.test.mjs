@@ -113,3 +113,15 @@ test("ChangeFeed: old changes pruned and the file shrinks", () => {
   assert.ok(statSync(outFile).size < before / 4, `${statSync(outFile).size} vs ${before}`);
   assert.equal(feed.out.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
 });
+
+test("baleMap: Bale copies in the order made, from a cursor, for one channel", () => {
+  const c = seed();
+  c.markBackupIn("song", id(1), "bale:42", 7, NOW, { fileId: "F1", size: 111 });
+  c.markBackupIn("song", id(2), "tg:99", 8, NOW); // another channel
+  c.markBackupIn("song", id(3), "bale:42", 9, NOW, { fileId: "F3", size: 333 });
+  const all = c.baleMap("bale:42", 0, 10);
+  assert.deepEqual(all.items, [[id(1), "F1", 111], [id(3), "F3", 333]]);
+  const rest = c.baleMap("bale:42", c.baleMap("bale:42", 0, 1).next, 10);
+  assert.deepEqual(rest.items, [[id(3), "F3", 333]]);
+  assert.equal(c.baleMap("bale:42", all.next, 10).items.length, 0);
+});

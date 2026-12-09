@@ -1315,6 +1315,19 @@ export class Catalog {
    * than one phase (the store already has it then). [after]: the last
    * page's next. Returns { ids: [{id, size}], next } (next null: phase done).
    */
+  /**
+   * Bale copies in the order they were made: [[videoId, fileId, size], ...]
+   * after backups row [after], for the Iran store's local Bale list.
+   */
+  baleMap(channel, after = 0, limit = 5000) {
+    const n = Math.max(1, Math.min(20000, Number(limit) || 5000));
+    const rows = this.#sql(
+      `SELECT rowid, video_id, file_id, size FROM backups
+       WHERE kind='song' AND channel=? AND rowid>? AND file_id IS NOT NULL ORDER BY rowid LIMIT ?`,
+    ).all(String(channel), Number(after) || 0, n);
+    return { items: rows.map((r) => [r.video_id, r.file_id, r.size || 0]), next: rows.length ? rows[rows.length - 1].rowid : Number(after) || 0 };
+  }
+
   prefillList(phase, after = "", limit = 500) {
     const n = Math.max(1, Math.min(1000, Number(limit) || 500));
     const row = (r) => ({ id: r.video_id, size: r.tg_size ?? null });

@@ -37,6 +37,13 @@ export async function handlePrefill({ req, res, url, catalog, archive, key, isMa
     const out = catalog.prefillList(phase, url.searchParams.get("after") || "", url.searchParams.get("limit"));
     return sendJson(res, 200, out);
   }
+  // The Iran store's own list of songs in Bale (it fetches them inside
+  // Iran when the international link is slow): [videoId, fileId, size].
+  if (path === "/prefill/bale-map") {
+    const ch = archive.bale?.backupChannel;
+    if (!ch) return sendJson(res, 404, { error: "no_bale" });
+    return sendJson(res, 200, catalog.baleMap(ch, url.searchParams.get("after"), url.searchParams.get("limit")));
+  }
   if (path === "/prefill/audio") {
     const id = String(url.searchParams.get("id") || "");
     if (!ID.test(id)) return sendJson(res, 400, { error: "invalid_id" });

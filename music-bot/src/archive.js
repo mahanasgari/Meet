@@ -10,6 +10,26 @@ import { join } from "node:path";
 import { DiskCache, parseRange, serveFile } from "./disk_cache.js";
 
 const ARCHIVE_FORMAT = "bestaudio[ext=m4a]/bestaudio";
+
+/**
+ * Resolves when [res] can take more (drain) or is gone (close/error), and
+ * removes its listeners either way. Racing two events.once() calls left the
+ * loser's listeners attached: one more per wait, hundreds on a long song
+ * to a slow phone (MaxListenersExceededWarning on home).
+ */
+export function drainOrClose(res) {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.on("drain", done);
+    res.on("close", done);
+    res.on("error", done);
+  });
+}
 const COOL_MS = 20 * 60_000;
 // Songs fetched ahead at once per server, and how long a play waits for a
 // download already running here before asking YouTube itself.
@@ -627,7 +647,7 @@ export class Archive {
         if (file) file.write(chunk);
         const key = source === "bale" ? "baleBytes" : "telegramBytes";
         this.counters[key] = (this.counters[key] || 0) + chunk.length;
-        if (!gone && !res.write(chunk)) await Promise.race([once(res, "drain"), once(res, "close")]);
+        if (!gone && !res.write(chunk)) await drainOrClose(res);
         if (gone && !file) break;
       }
       if (file) {
@@ -1104,7 +1124,7 @@ export class Archive {
         res.writeHead(r.status, h);
         this.counters.peer++;
         for await (const chunk of r.body) {
-          if (!res.write(chunk)) await Promise.race([once(res, "drain"), once(res, "close")]);
+          if (!res.write(chunk)) await drainOrClose(res);
           if (res.destroyed) break;
         }
         res.end();

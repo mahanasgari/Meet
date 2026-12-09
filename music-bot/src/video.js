@@ -1,8 +1,8 @@
 // Music-video archive helpers: download (yt-dlp + ffmpeg), caption, and
 // Range-aware serving. Telegram is the only storage: files here are temporary.
+import { drainOrClose } from "./archive.js";
 import { spawn } from "node:child_process";
 import { readFileSync, rmSync, statSync, existsSync } from "node:fs";
-import { once } from "node:events";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { normalize, similarity, splitUploadTitle } from "./song_meta.js";
@@ -213,7 +213,7 @@ export async function serveVideoFromTelegram(req, res, tg, msgId, { size, mime =
   try {
     for await (const chunk of f.read(start, end - start + 1)) {
       if (gone) break;
-      if (!res.write(chunk)) await Promise.race([once(res, "drain"), once(res, "close")]);
+      if (!res.write(chunk)) await drainOrClose(res);
       if (gone) break;
     }
     res.end();

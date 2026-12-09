@@ -259,8 +259,9 @@ class Handler(BaseHTTPRequestHandler):
                         if v:
                             self.send_header(h, v)
                 self.end_headers()
+                tf = time.time() - t0  # first sound handed to nginx
                 n = self.pipe(r, first)
-                log(f"{vid} {pick} first={time.time() - t0:.1f}s bytes={n}")
+                log(f"{vid} {pick} first={tf:.1f}s total={time.time() - t0:.1f}s bytes={n}")
             except (BrokenPipeError, ConnectionResetError):
                 r.close()
 

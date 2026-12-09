@@ -720,3 +720,21 @@ test("serveFromTelegram plays a listener's upload (up_ id) whole, without the Yo
     await srv.close();
   }
 });
+
+test("drainOrClose leaves no listeners behind, however many waits", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { drainOrClose } = await import("../src/archive.js");
+  const res = new EventEmitter();
+  for (let i = 0; i < 50; i++) {
+    const w = drainOrClose(res);
+    res.emit("drain");
+    await w;
+  }
+  assert.equal(res.listenerCount("close"), 0);
+  assert.equal(res.listenerCount("error"), 0);
+  assert.equal(res.listenerCount("drain"), 0);
+  const gone = drainOrClose(res);
+  res.emit("close");
+  await gone;
+  assert.equal(res.listenerCount("drain"), 0);
+});

@@ -1,0 +1,15 @@
+[Unit]
+Description=MiniPlayer Iran store: songs from Bale when the international link is slow
+After=network-online.target nginx.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/mp-bale-helper.py
+Restart=always
+RestartSec=3
+MemoryMax=150M
+User=root
+StandardOutput=append:/var/log/mp-bale.log
+StandardError=append:/var/log/mp-bale.log
+
+[Install]
+WantedBy=multi-user.target

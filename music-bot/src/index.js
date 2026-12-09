@@ -4338,6 +4338,14 @@ const server = http.createServer(async (req, res) => {
       res.setHeader("X-MP-Answered-By", SYNC_ORIGIN);
     }
 
+    // The app's second opinion on "is this an Iranian network?" (the Iran
+    // server answers first). Cloudflare names each visitor's country; null
+    // when not reached through Cloudflare.
+    if (req.method === "GET" && url.pathname === "/whereami") {
+      const cc = String(req.headers["cf-ipcountry"] || "").toUpperCase();
+      sendJson(res, 200, { iran: /^[A-Z]{2}$/.test(cc) ? cc === "IR" : null, edge: "home" });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/health") {
       res.setHeader("X-MP-Answered-By", SYNC_ORIGIN); // which server this is (crawl peers skip themselves)
       sendJson(res, 200, {

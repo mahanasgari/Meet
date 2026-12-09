@@ -3924,6 +3924,8 @@ function parseJamTrack(body) {
       typeof body.artworkUrl === "string" && body.artworkUrl.startsWith("http")
         ? body.artworkUrl.slice(0, 500)
         : null,
+    // Real length in seconds: a listener's cut stream mustn't end the song.
+    ...(Number.isFinite(Number(body.d)) && Number(body.d) > 0 && Number(body.d) < 36_000 ? { d: Math.round(Number(body.d)) } : {}),
   };
 }
 

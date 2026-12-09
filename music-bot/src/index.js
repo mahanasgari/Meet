@@ -3834,6 +3834,15 @@ function jamSkip(session, from) {
   return publicJamStatus(session);
 }
 
+/** Someone moved the song (slider, lyrics): everyone follows. */
+function jamSeek(session, positionMs) {
+  if (session.index < 0 || !Number.isFinite(positionMs)) return publicJamStatus(session);
+  session.basePositionMs = Math.max(0, Math.round(positionMs));
+  session.startedAtMs = session.status === "playing" ? Date.now() : null;
+  touchJam(session);
+  return publicJamStatus(session);
+}
+
 function jamPlayAt(session, index) {
   if (index < 0 || index >= session.queue.length) {
     const err = new Error("invalid_index");
@@ -4386,7 +4395,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const jamMatch = url.pathname.match(
-      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|stop|playAt|remove|chat|react))?$/,
+      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react))?$/,
     );
     if (jamMatch) {
       if (!requireApiToken(req, res)) return;
@@ -4446,6 +4455,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, jamStop(session));
         return;
       }
+      if (action === "seek") {
+        const body = await readBody(req);
+        sendJson(res, 200, jamSeek(session, Number(body.positionMs)));
+        return;
+      }
       if (action === "playAt") {
         const body = await readBody(req);
         const index = Number(body.index);
@@ -4465,6 +4479,8 @@ const server = http.createServer(async (req, res) => {
           name: jamName(body.name),
           text: text.slice(0, 300),
           ts: Date.now(),
+          // The sending device's random tag: "mine" by device, not by name.
+          ...(typeof body.from === "string" && /^[a-z0-9]{6,24}$/.test(body.from) ? { from: body.from } : {}),
         });
         if (msgs.length > JAM_MAX_MESSAGES) msgs.splice(0, msgs.length - JAM_MAX_MESSAGES);
         jamSeen(session, body.name);

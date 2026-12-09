@@ -8,7 +8,7 @@
 import { Worker } from "node:worker_threads";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, appendFileSync, statSync, createReadStream, readdirSync, statfsSync, existsSync, createWriteStream } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, rmSync, readFileSync, mkdirSync, appendFileSync, statSync, createReadStream, readdirSync, statfsSync, existsSync, createWriteStream } from "node:fs";
 import { cpus, freemem, loadavg, tmpdir, totalmem, uptime as osUptime } from "node:os";
 import { join as joinPath } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -3713,7 +3713,40 @@ function getJam(roomId) {
 
 function touchJam(session) {
   session.updatedAt = Date.now();
+  saveJamSoon();
 }
+
+// Rooms survive a restart (a deploy used to end every room: friends got
+// "Room not found" mid-song). Home only; mirrors pass /jam to home.
+const JAM_FILE = joinPath(SHARES, "jam-rooms.json");
+let jamSaveTimer = null;
+function saveJamSoon() {
+  if (HOME_URL || jamSaveTimer) return;
+  jamSaveTimer = setTimeout(() => {
+    jamSaveTimer = null;
+    try {
+      const rooms = [...jamSessions.values()].map(({ seen, ...s }) => s);
+      writeFileSync(`${JAM_FILE}.tmp`, JSON.stringify(rooms));
+      renameSync(`${JAM_FILE}.tmp`, JAM_FILE);
+    } catch (e) {
+      console.warn(`[jam] save failed: ${e.message}`);
+    }
+  }, 3000);
+}
+function loadJamRooms() {
+  if (HOME_URL) return;
+  try {
+    for (const s of JSON.parse(readFileSync(JAM_FILE, "utf8"))) {
+      if (s && isValidRoomId(s.roomId) && Date.now() - s.updatedAt < JAM_IDLE_TTL_MS) {
+        jamSessions.set(s.roomId, { ...s, seen: new Map() });
+      }
+    }
+    if (jamSessions.size) console.log(`[jam] ${jamSessions.size} rooms restored`);
+  } catch {
+    // no saved rooms
+  }
+}
+loadJamRooms();
 
 function createJamSession() {
   let roomId = randomRoomId(8);
@@ -3769,7 +3802,13 @@ function jamResume(session) {
   return publicJamStatus(session);
 }
 
-function jamSkip(session) {
+/**
+ * [from]: the song index the caller is moving on from. When every listener's
+ * player reaches the end of a song they all ask to skip; only the first one
+ * counts (the rest would skip the following songs for everyone).
+ */
+function jamSkip(session, from) {
+  if (Number.isInteger(from) && from !== session.index) return publicJamStatus(session);
   if (session.queue.length === 0) {
     session.index = -1;
     session.status = "idle";
@@ -3850,6 +3889,7 @@ setInterval(() => {
   for (const [id, session] of jamSessions) {
     if (now - session.updatedAt > JAM_IDLE_TTL_MS) {
       jamSessions.delete(id);
+      saveJamSoon();
     }
   }
 }, 60_000);
@@ -4363,7 +4403,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 404, { error: "room_not_found" });
           return;
         }
-        touchJam(existing);
+        existing.updatedAt = Date.now(); // a poll keeps the room, no save
         jamSeen(existing, url.searchParams.get("name"));
         sendJson(res, 200, publicJamStatus(existing));
         return;
@@ -4398,7 +4438,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (action === "skip") {
-        sendJson(res, 200, jamSkip(session));
+        const body = await readBody(req).catch(() => ({}));
+        sendJson(res, 200, jamSkip(session, Number.isInteger(body?.from) ? body.from : undefined));
         return;
       }
       if (action === "stop") {

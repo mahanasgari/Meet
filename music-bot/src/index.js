@@ -907,8 +907,10 @@ if (catalog) {
   });
   if (process.env.GRAPH !== "0") {
     setTimeout(() => void graph.tick(), 4 * 60_000).unref();
-    // One song per server each tick (about 2 requests per server every 20 s).
-    setInterval(() => void graph.tick(), (Number(process.env.GRAPH_EVERY_S) || 20) * 1000).unref();
+    // One song per server each tick (about 2 requests per server every
+    // 10 s). Every 20 s mapped ~10k songs a day while ~9k a day were
+    // archived: the ~113k waiting never shrank (2026-12-11).
+    setInterval(() => void graph.tick(), (Number(process.env.GRAPH_EVERY_S) || 10) * 1000).unref();
   }
 
   // Every artist's YouTube Music page and songs, in rounds that never end

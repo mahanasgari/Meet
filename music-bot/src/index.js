@@ -16,6 +16,7 @@ import { createGzip, gzipSync, gunzipSync } from "node:zlib";
 import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
 import { discoverNew, discoverTrending } from "./discover.js";
+import { persianNewItems } from "./fa_new.js";
 import { audioFormat } from "./quality.js";
 import { clipParams, makeClip } from "./clip.js";
 import { renderDownloadPage } from "./download_page.js";
@@ -1299,6 +1300,60 @@ if (syncDb && SONG_BROWSE_LOCAL) {
   };
   const daily = () => setTimeout(() => { build(); daily(); }, untilHour()).unref();
   daily();
+}
+
+// "New in Persian" (fa_new.js): home builds it every 6 h on a worker (a 20 s
+// catalog scan), kept in fa-new.json; mirrors ask home (kept 1 h).
+const FA_NEW_FILE = joinPath(SHARES, "catalog", "fa-new.json");
+let faNew = null; // { at, list }
+try {
+  if (existsSync(FA_NEW_FILE)) faNew = JSON.parse(readFileSync(FA_NEW_FILE, "utf8"));
+} catch {}
+if (catalog && !HOME_URL) {
+  let running = false;
+  const buildFaNew = () => {
+    if (running) return;
+    running = true;
+    const w = new Worker(new URL("./fa_new_worker.js", import.meta.url), {
+      workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
+      resourceLimits: { maxOldGenerationSizeMb: 192 },
+    });
+    w.once("message", (m) => {
+      running = false;
+      if (!m.ok) return console.error("[fa-new]", m.error);
+      faNew = { at: Date.now(), list: m.list };
+      try {
+        writeFileSync(FA_NEW_FILE, JSON.stringify(faNew));
+      } catch {}
+      console.log(`[fa-new] ${m.list.length} new Persian songs (${Math.round(m.ms / 1000)} s)`);
+    });
+    w.once("error", (e) => {
+      running = false;
+      console.error("[fa-new]", e.message);
+    });
+    w.once("exit", () => (running = false));
+  };
+  if (!faNew || Date.now() - faNew.at > 6 * 3600_000) setTimeout(buildFaNew, 90_000).unref();
+  setInterval(buildFaNew, 6 * 3600_000).unref();
+}
+/** Mirrors: home's list, asked at most hourly. */
+async function faNewList() {
+  if (!HOME_URL) return faNew?.list || null;
+  if (faNew && Date.now() - faNew.at < 3600_000) return faNew.list;
+  try {
+    const r = await fetch(`${HOME_URL}/discover/new?lang=fa&limit=80`, {
+      headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    const j = r.ok ? await r.json() : null;
+    if (j?.source === "fa_new" && Array.isArray(j.items)) {
+      faNew = {
+        at: Date.now(),
+        list: j.items.map((i) => ({ id: String(i.id).replace(/^yt_/, ""), title: i.title, artist: i.artist, at: i.at })),
+      };
+    }
+  } catch {}
+  return faNew?.list || null;
 }
 
 /** Song cards for [ids], in order (ones the catalog doesn't know are left out). */
@@ -5750,6 +5805,11 @@ const server = http.createServer(async (req, res) => {
       const lang = ["fa", "en", "tr", "ar"].includes(langRaw) ? langRaw : null;
       try {
         if (url.pathname === "/discover/new") {
+          const fa = lang === "fa" ? await faNewList() : null;
+          if (fa?.length) {
+            sendJson(res, 200, { items: persianNewItems(fa, limit), source: "fa_new", lang });
+            return;
+          }
           const items = discoverNew(catalog, { limit, lang });
           sendJson(res, 200, { items, source: "catalog", lang });
           return;

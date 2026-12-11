@@ -46,7 +46,7 @@ import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js
 import { isHomeOnlyPath, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
 import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
-import { smartSearch } from "./smart_search.js";
+import { smartSearch, toSearchResults, searchWithFallback } from "./smart_search.js";
 import { songRelated } from "./song_related.js";
 import { moodShelf, isMood } from "./mood_songs.js";
 import { browseGroups, tileSongs } from "./song_browse.js";
@@ -2796,6 +2796,29 @@ async function searchYouTubeMusicSongs(query, opts = {}) {
  * @param {{ limit?: number, offset?: number, type?: 'video'|'playlist'|'mix' }} [opts]
  * @returns {Promise<Array<{ id: string, title: string, url: string, duration: number | null, channel: string | null, kind: string, count: number | null }>>}
  */
+const SEARCH_CATALOG_AFTER_MS = 6000;
+
+/** Our catalog's answer to [q] in /search form ([] when there's no catalog or no match). */
+function catalogSearch(q, limit, offset) {
+  const cat = catalog || replica;
+  if (!cat) return [];
+  try {
+    const lim = Math.min(Math.max(Number(limit) || SEARCH_LIMIT_DEFAULT, 1), SEARCH_LIMIT_MAX);
+    const off = Math.max(Number(offset) || 0, 0);
+    return toSearchResults(smartSearch(cat, q, Math.min(off + lim, 100)).songs).slice(off, off + lim);
+  } catch (e) {
+    console.warn(`[search] catalog: ${e.message}`);
+    return [];
+  }
+}
+
+/** YouTube's search via [run], else the catalog's results (see searchWithFallback). */
+function withCatalogFallback(run, q, limit, offset) {
+  return searchWithFallback(run, () => catalogSearch(q, limit, offset), SEARCH_CATALOG_AFTER_MS, (why) =>
+    console.warn(`[search] youtube ${why}: catalog answered`),
+  );
+}
+
 async function searchYouTube(query, opts = {}) {
   try {
     return await searchYouTubeOnce(query, opts, true);
@@ -6285,10 +6308,15 @@ const server = http.createServer(async (req, res) => {
         const h = { "Content-Type": r.headers.get("content-type") || "application/json", "X-MP-Relay": YTM_RELAY.replace(/^https?:\/\//, "") };
         res.writeHead(r.status, h);
         res.end(out);
+        return;
       } catch {
-        sendJson(res, 502, { error: "ytm_relay_failed" });
+        // Home out of reach: a search is answered here (YouTube, else the
+        // catalog copy); other calls fail as before.
+        if (url.pathname !== "/search") {
+          sendJson(res, 502, { error: "ytm_relay_failed" });
+          return;
+        }
       }
-      return;
     }
 
     if (req.method === "GET" && url.pathname === "/search") {
@@ -6305,12 +6333,20 @@ const server = http.createServer(async (req, res) => {
         typeRaw === "playlist" || typeRaw === "mix" || typeRaw === "song"
           ? typeRaw
           : "video";
-      const results =
-        type === "song"
-          ? await searchYouTubeMusicSongs(q, { limit, offset })
-          : await searchYouTube(q, { limit, offset, type });
+      // Songs: YouTube first; if it fails or takes over 6 s, our own
+      // catalog answers (search used to break whenever YouTube did).
+      const { results, source } =
+        type === "song" || type === "video"
+          ? await withCatalogFallback(
+              () => (type === "song" ? searchYouTubeMusicSongs(q, { limit, offset }) : searchYouTube(q, { limit, offset, type })),
+              q,
+              limit,
+              offset,
+            )
+          : { results: await searchYouTube(q, { limit, offset, type }), source: "youtube" };
       sendJson(res, 200, {
         results,
+        source,
         type,
         limit: Math.min(
           Math.max(limit || SEARCH_LIMIT_DEFAULT, 1),

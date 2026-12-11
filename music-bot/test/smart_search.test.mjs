@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Catalog } from "../src/catalog.js";
-import { smartSearch } from "../src/smart_search.js";
+import { smartSearch, toSearchResults, searchWithFallback } from "../src/smart_search.js";
 import { normSearch } from "../src/search_text.js";
 
 const id = (n) => `vid${String(n).padStart(8, "0")}`;
@@ -162,4 +162,29 @@ test("ranking: several words need all of them; OR fallback only when nothing mat
   assert.deepEqual(r.songs.map((s) => s.videoId), [id(1)]); // not the one-word matches
   r = smartSearch(c, "khalij mars");
   assert.deepEqual(r.songs.map((s) => s.videoId).sort(), [id(1), id(3)]); // OR fallback
+});
+
+test("toSearchResults: catalog songs in /search form, bad ids dropped", () => {
+  const out = toSearchResults([
+    { videoId: "Vn7Io9kGqQo", title: "Gheseh Eshgh", artists: [{ name: "Ebi" }], durationS: 251, archived: true },
+    { videoId: "bad", title: "x" },
+    { videoId: "AAAAAAAAAAA", title: "", artists: [] },
+  ]);
+  assert.deepEqual(out, [
+    { id: "Vn7Io9kGqQo", title: "Gheseh Eshgh", url: "https://www.youtube.com/watch?v=Vn7Io9kGqQo", duration: 251, channel: "Ebi", kind: "video", count: null, archived: true },
+    { id: "AAAAAAAAAAA", title: "AAAAAAAAAAA", url: "https://www.youtube.com/watch?v=AAAAAAAAAAA", duration: null, channel: null, kind: "video", count: null, archived: false },
+  ]);
+});
+
+test("searchWithFallback: YouTube first; the catalog when YouTube fails or is slow", async () => {
+  const own = () => [{ id: "own" }];
+  const none = () => [];
+  const later = (v, ms) => () => new Promise((r) => setTimeout(() => r(v), ms));
+  const fail = () => Promise.reject(new Error("2 bytes missing"));
+  assert.deepEqual(await searchWithFallback(later([{ id: "yt" }], 5), own, 200), { results: [{ id: "yt" }], source: "youtube" });
+  assert.deepEqual(await searchWithFallback(fail, own, 200), { results: [{ id: "own" }], source: "catalog" });
+  assert.deepEqual(await searchWithFallback(later([{ id: "yt" }], 300), own, 50), { results: [{ id: "own" }], source: "catalog" });
+  // Nothing in the catalog: YouTube's answer, slow or not, or its error.
+  assert.deepEqual(await searchWithFallback(later([{ id: "yt" }], 100), none, 20), { results: [{ id: "yt" }], source: "youtube" });
+  await assert.rejects(searchWithFallback(fail, none, 200), /2 bytes missing/);
 });

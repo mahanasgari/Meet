@@ -137,3 +137,57 @@ export function smartSearch(catalog, query, limit = 30) {
   songs.sort((a, b) => b.score - a.score);
   return { songs: songs.slice(0, lim), artists, tags };
 }
+
+/**
+ * Catalog songs in the shape of /search results, for when YouTube's search
+ * fails or is slow: [{id, title, url, duration, channel, kind, count,
+ * archived}].
+ */
+export function toSearchResults(songs) {
+  return (songs || [])
+    .filter((s) => s && typeof s.videoId === "string" && /^[A-Za-z0-9_-]{11}$/.test(s.videoId))
+    .map((s) => ({
+      id: s.videoId,
+      title: String(s.title || s.videoId).slice(0, 120),
+      url: `https://www.youtube.com/watch?v=${s.videoId}`,
+      duration: Number.isFinite(s.durationS) && s.durationS > 0 ? s.durationS : null,
+      channel: (s.artists || []).map((a) => a?.name).filter(Boolean).join(", ").slice(0, 64) || null,
+      kind: "video",
+      count: null,
+      archived: Boolean(s.archived),
+    }));
+}
+
+/**
+ * [run]'s results (YouTube) unless it fails or hasn't answered within
+ * [afterMs]: then [fallback]'s (the catalog) if it has any, else [run]'s
+ * answer or error as usual. {results, source: "youtube" | "catalog"}.
+ */
+export async function searchWithFallback(run, fallback, afterMs, note = () => {}) {
+  const SLOW = Symbol("slow");
+  const yt = Promise.resolve().then(run);
+  let timer;
+  const slow = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(SLOW), afterMs);
+  });
+  try {
+    const first = await Promise.race([yt, slow]);
+    clearTimeout(timer);
+    if (first !== SLOW) return { results: first, source: "youtube" };
+  } catch (e) {
+    clearTimeout(timer);
+    const own = fallback();
+    if (own.length) {
+      note(`failed (${String(e?.message).slice(0, 80)})`);
+      return { results: own, source: "catalog" };
+    }
+    throw e;
+  }
+  const own = fallback();
+  if (own.length) {
+    yt.catch(() => {}); // finishes on its own; nobody waits for it
+    note("slow");
+    return { results: own, source: "catalog" };
+  }
+  return { results: await yt, source: "youtube" };
+}

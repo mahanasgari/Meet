@@ -80,7 +80,7 @@ export const SPOTIFY_PLAYLISTS = [
   ["37i9dQZF1DX2sUQwD7tbmL", ["genre:indie"]],
 ];
 
-const OWNER = { youtube: "YouTube Music", deezer: "Deezer", spotify: "Spotify" };
+const OWNER = { youtube: "MiniPlayer", deezer: "Deezer", spotify: "Spotify" };
 
 function all(o, k, out = []) {
   if (o && typeof o === "object") {

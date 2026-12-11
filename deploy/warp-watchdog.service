@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconnect Cloudflare WARP (YouTube proxy) when it stops working
+After=network-online.target warp-svc.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/warp-watchdog.sh
+TimeoutStartSec=180

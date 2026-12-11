@@ -241,6 +241,10 @@ const MIGRATIONS = [
   CREATE INDEX IF NOT EXISTS lyric_timing_status ON lyric_timing(status, created_at);
   ALTER TABLE lyrics ADD COLUMN timing_at INTEGER;
   ALTER TABLE lyrics ADD COLUMN timing_req INTEGER;`,
+  // v29: Persian artists read in full (persian_deep.js): every song page,
+  // every album and single, redone monthly for new releases.
+  `CREATE TABLE IF NOT EXISTS persian_deep (artist_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
+    songs INTEGER, albums INTEGER, ok INTEGER, error TEXT);`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
@@ -1297,6 +1301,30 @@ export class Catalog {
       const ins = this.#sql("INSERT OR IGNORE INTO persian_artists(artist_id,why,found_at) VALUES(?,?,?)");
       for (const [id, why] of list) ins.run(id, why, now);
     });
+  }
+
+  /**
+   * The next Persian artist to read in full: never read first, then the
+   * longest ago (before [before]); the most subscribed first. Null: none due.
+   */
+  persianDeepNext(before, retryBefore = before) {
+    const r = this.#sql(`SELECT p.artist_id id FROM persian_artists p
+      LEFT JOIN artists a ON a.id = p.artist_id LEFT JOIN persian_deep d ON d.artist_id = p.artist_id
+      WHERE d.at IS NULL OR d.at < ? OR (d.ok = 0 AND d.at < ?)
+      ORDER BY (d.at IS NOT NULL), COALESCE(a.subscribers, 0) DESC LIMIT 1`).get(before, retryBefore);
+    return r?.id ?? null;
+  }
+
+  markPersianDeep(id, { songs = null, albums = null, ok = true, error = null } = {}, now = Date.now()) {
+    this.#sql(`INSERT OR REPLACE INTO persian_deep(artist_id, at, songs, albums, ok, error) VALUES(?,?,?,?,?,?)`)
+      .run(id, now, songs, albums, ok ? 1 : 0, error ? String(error).slice(0, 200) : null);
+  }
+
+  /** {artists, read, songs} for the deep read's progress line. */
+  persianDeepStats() {
+    const r = this.#sql(`SELECT (SELECT COUNT(*) FROM persian_artists) artists,
+      (SELECT COUNT(*) FROM persian_deep WHERE ok=1) read, (SELECT COALESCE(SUM(songs),0) FROM persian_deep WHERE ok=1) songs`).get();
+    return { artists: r.artists, read: r.read, songs: r.songs };
   }
 
   isPersianArtist(id) {

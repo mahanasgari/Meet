@@ -32,6 +32,7 @@ import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { SongGraph } from "./song_graph.js";
+import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
 import { Recommender } from "./recommend.js";
 import { LastfmClient, LastfmEnricher } from "./lastfm.js";
@@ -905,6 +906,13 @@ if (catalog) {
       return r.json();
     },
   });
+  // Persian artists read in full (every song page, album and single), so
+  // the archive gets all their songs, not just the top ~100 (persian_deep.js).
+  if (process.env.PERSIAN_DEEP !== "0") {
+    const deep = new PersianDeepCrawler({ catalog, transport: graph.transport, gapMs: (Number(process.env.PERSIAN_DEEP_GAP_S) || 4) * 1000 });
+    setTimeout(() => void deep.step(), 6 * 60_000).unref();
+    setInterval(() => void deep.step(), 15_000).unref();
+  }
   if (process.env.GRAPH !== "0") {
     setTimeout(() => void graph.tick(), 4 * 60_000).unref();
     // One song per server each tick (about 2 requests per server every

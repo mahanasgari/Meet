@@ -147,7 +147,16 @@ const MUSIC_API_TOKEN = process.env.MUSIC_API_TOKEN || "";
 const YTDLP_PROXY = process.env.YTDLP_PROXY || "";
 /** Optional: relay YouTube Music API calls (/search, /ytm/*) to this server. */
 const YTM_RELAY = (process.env.YTM_RELAY || "").replace(/\/+$/, "");
-function ytdlpNetArgs() {
+/**
+ * yt-dlp failed because the WARP proxy did (it lost its registration on
+ * home, 2026-12-11: every search failed on every server, mirrors relay
+ * searches to home). Such calls are worth one try without the proxy.
+ */
+function proxyFailed(message) {
+  return Boolean(YTDLP_PROXY) && /TransportError|bytes missing|Unable to download API page|Connection refused|ProxyError|SOCKS|timed out|EOF occurred/i.test(String(message || ""));
+}
+
+function ytdlpNetArgs({ proxy = true } = {}) {
   // Deno (if present) + Node: without a JS runtime YouTube serves fewer
   // formats and flags the server as a bot more often.
   const runtimes = [];
@@ -158,7 +167,7 @@ function ytdlpNetArgs() {
   return [
     "--js-runtimes",
     runtimes.join(","),
-    ...(YTDLP_PROXY ? ["--proxy", YTDLP_PROXY] : []),
+    ...(YTDLP_PROXY && proxy ? ["--proxy", YTDLP_PROXY] : []),
   ];
 }
 
@@ -2787,7 +2796,17 @@ async function searchYouTubeMusicSongs(query, opts = {}) {
  * @param {{ limit?: number, offset?: number, type?: 'video'|'playlist'|'mix' }} [opts]
  * @returns {Promise<Array<{ id: string, title: string, url: string, duration: number | null, channel: string | null, kind: string, count: number | null }>>}
  */
-function searchYouTube(query, opts = {}) {
+async function searchYouTube(query, opts = {}) {
+  try {
+    return await searchYouTubeOnce(query, opts, true);
+  } catch (e) {
+    if (!proxyFailed(e?.message)) throw e;
+    console.warn(`[search] proxy failed (${String(e.message).slice(0, 80)}), trying without it`);
+    return searchYouTubeOnce(query, opts, false);
+  }
+}
+
+function searchYouTubeOnce(query, opts = {}, proxy = true) {
   const trimmed = query.trim();
   const type = opts.type === "playlist" || opts.type === "mix" ? opts.type : "video";
   const limit = Math.min(
@@ -2812,7 +2831,7 @@ function searchYouTube(query, opts = {}) {
       "--no-warnings",
       "--no-download",
       `--playlist-end=${fetchCount}`,
-      ...ytdlpNetArgs(),
+      ...ytdlpNetArgs({ proxy }),
         ...ytdlpCookieArgs(),
     ];
   } else {
@@ -2822,7 +2841,7 @@ function searchYouTube(query, opts = {}) {
       "-J",
       "--no-warnings",
       "--no-download",
-      ...ytdlpNetArgs(),
+      ...ytdlpNetArgs({ proxy }),
         ...ytdlpCookieArgs(),
     ];
   }

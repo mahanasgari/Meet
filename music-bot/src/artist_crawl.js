@@ -83,7 +83,7 @@ export function parseSongList(json) {
  * page), songsPlaylist ("See all", VL…), albums, related }.
  */
 export function parseArtistPage(json) {
-  const out = { name: null, subscribers: null, description: null, songs: [], songsPlaylist: null, albums: [], related: [], videos: [] };
+  const out = { name: null, subscribers: null, description: null, thumb: null, songs: [], songsPlaylist: null, albums: [], related: [], videos: [] };
   const h = json?.header?.musicImmersiveHeaderRenderer ?? json?.header?.musicVisualHeaderRenderer ?? json?.header?.musicHeaderRenderer;
   if (h) {
     out.name = textOf(h.title) || null;
@@ -91,6 +91,9 @@ export function parseArtistPage(json) {
     out.subscribers = parseCount(textOf(sub?.subscriberCountText) || textOf(sub?.longSubscriberCountText));
     const d = textOf(h.description).trim();
     if (d) out.description = d.slice(0, 1000);
+    // The artist's photo (largest size offered).
+    const th = (h.thumbnail ?? h.foregroundThumbnail)?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+    if (Array.isArray(th) && th.length && typeof th[th.length - 1]?.url === "string") out.thumb = th[th.length - 1].url;
   }
   const seenSong = new Set();
   const seenRel = new Set();

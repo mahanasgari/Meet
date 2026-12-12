@@ -17,6 +17,7 @@ import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
 import { discoverNew, discoverTrending } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
+import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
 import { clipParams, makeClip } from "./clip.js";
 import { renderDownloadPage } from "./download_page.js";
@@ -230,6 +231,8 @@ function extractBearerOrHeader(req) {
 // The home server keeps invites.json; workers (HOME_URL set) fetch the list
 // of blocked users from it every few minutes.
 const HOME_URL = (process.env.HOME_URL || "").replace(/\/+$/, "");
+// YouTube Music InnerTube for home's own reads (set with the song graph).
+let ytmTransport = null;
 const invites = new InviteStore(process.env.SHARES_DIR || "/shares");
 const usage = new Usage(process.env.SHARES_DIR || "/shares");
 const userLimiter = new RateLimiter(
@@ -907,6 +910,7 @@ if (catalog) {
       return r.json();
     },
   });
+  ytmTransport = graph.transport;
   // Persian artists read in full (every song page, album and single), so
   // the archive gets all their songs, not just the top ~100 (persian_deep.js).
   if (process.env.PERSIAN_DEEP !== "0") {
@@ -1336,6 +1340,39 @@ if (catalog && !HOME_URL) {
   if (!faNew || Date.now() - faNew.at > 6 * 3600_000) setTimeout(buildFaNew, 90_000).unref();
   setInterval(buildFaNew, 6 * 3600_000).unref();
 }
+// The new listener's artist board (onboarding.js): home answers; photos are
+// read in the background the first time they're missing.
+let artistFaces = null;
+const boardCache = new Map(); // kind -> { at, body }
+async function artistBoard(kind) {
+  const hit = boardCache.get(kind);
+  if (hit && Date.now() - hit.at < 3600_000) return hit.body;
+  let body = null;
+  if (HOME_URL) {
+    try {
+      const r = await fetch(`${HOME_URL}/onboarding/artists?kind=${kind}`, {
+        headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.ok) body = await r.json();
+    } catch {}
+  } else if (catalog?.db) {
+    artistFaces ??= new ArtistFaces({ file: joinPath(SHARES, "catalog", "artist-faces.json"), transport: ytmTransport });
+    artistFaces.transport ??= ytmTransport;
+    const { items, missing } = boardItems(catalog.db, artistFaces, kind);
+    if (missing.length) {
+      void artistFaces.fill(missing).then((added) => added && boardCache.delete(kind));
+    }
+    body = { kind, items };
+    if (missing.length) {
+      boardCache.set(kind, { at: Date.now() - 3600_000 + 120_000, body }); // ask again in 2 min
+      return body;
+    }
+  }
+  if (body?.items?.length) boardCache.set(kind, { at: Date.now(), body });
+  return body ?? hit?.body ?? { kind, items: [] };
+}
+
 /** Mirrors: home's list, asked at most hourly. */
 async function faNewList() {
   if (!HOME_URL) return faNew?.list || null;
@@ -5825,6 +5862,18 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         console.error("[discover]", e.message);
         sendJson(res, 500, { error: "discover_failed" });
+      }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/onboarding/artists") {
+      if (!requireApiToken(req, res)) return;
+      const kind = url.searchParams.get("kind") === "world" ? "world" : "fa";
+      try {
+        sendJson(res, 200, await artistBoard(kind));
+      } catch (e) {
+        console.error("[board]", e.message);
+        sendJson(res, 500, { error: "board_failed" });
       }
       return;
     }

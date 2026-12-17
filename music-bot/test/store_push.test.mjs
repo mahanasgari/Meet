@@ -1,0 +1,173 @@
+import { strict as assert } from "node:assert";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Catalog } from "../src/catalog.js";
+import { ChangeFeed, syncPosition } from "../src/catalog_sync.js";
+import { catalogRowIds } from "../src/catalog_counts.js";
+import { createStorePush, retryMs } from "../src/store_push.js";
+import { createStore } from "../../deploy/catalog-store/mp-catalog-store.mjs";
+
+const NOW = Date.UTC(2026, 11, 17, 12);
+const KEY = "test-key";
+const quiet = { log() {}, error() {} };
+const dir = () => mkdtempSync(join(tmpdir(), "spush-"));
+
+async function setup() {
+  const d = dir();
+  const c = new Catalog(join(d, "home.db"));
+  const feed = new ChangeFeed({ db: c.db, outFile: join(d, "home-out.db"), origin: "home" });
+  // The store's copy starts as its own Catalog (same schema), as a seed would give.
+  new Catalog(join(d, "full.db")).db.close();
+  const store = createStore({ dbFile: join(d, "full.db"), key: KEY, log: quiet });
+  await new Promise((r) => store.server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${store.server.address().port}`;
+  return { d, c, feed, store, url };
+}
+const song = (c, feed, id, at = NOW) => {
+  c.stored(id, { msgId: 1, title: `t ${id}`, artist: "a" }, at);
+  feed.flush(at);
+};
+const push = (feed, url, extra = {}) => createStorePush({ feed, url, key: KEY, intervalMs: 3_600_000, log: quiet, now: () => NOW + 5000, ...extra });
+
+test("changes reach the store, replays are harmless, a restart resumes", async () => {
+  const { c, feed, store, url, d } = await setup();
+  try {
+    for (let i = 0; i < 5; i++) song(c, feed, `song000000${i}`);
+    const p = push(feed, url);
+    await p.tick();
+    assert.equal(p.status().lastError, null);
+    assert.equal(p.status().position, feed.lastSeq());
+    assert.equal(syncPosition(store.db, "home"), feed.lastSeq());
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 5);
+    assert.equal(p.status().pendingRows, 0);
+    assert.equal(p.status().lagSeconds, 0);
+    // New changes: a fresh pusher (restart) starts from the store's answer.
+    song(c, feed, "song0000009");
+    const p2 = push(feed, url);
+    await p2.tick();
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 6);
+    // Replay of rows the store has: position unchanged, no error.
+    const rows = feed.read(0, { maxBytes: 1e9 });
+    assert.equal(store.applyBatch("home", rows).applied, 0);
+    assert.equal(syncPosition(store.db, "home"), feed.lastSeq());
+    // Same fingerprint on both sides.
+    assert.deepEqual(catalogRowIds(c.db).tables.songs, catalogRowIds(store.db).tables.songs);
+    p.stop();
+    p2.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("batches are split by size and all arrive in order", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    for (let i = 0; i < 30; i++) song(c, feed, `song00000${String(i).padStart(2, "0")}`);
+    const p = push(feed, url, { maxBatchBytes: 1 }); // forces one row per batch
+    await p.tick();
+    assert.equal(p.status().sent.batches, feed.lastSeq());
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 30);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("a gap is refused by the store and reported, nothing applied", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    song(c, feed, "song0000001");
+    song(c, feed, "song0000002");
+    const rows = feed.read(0, { maxBytes: 1e9 });
+    assert.throws(() => store.applyBatch("home", rows.slice(1)), /gap/);
+    assert.equal(syncPosition(store.db, "home"), 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
+    // The key is required.
+    const r = await fetch(`${url}/position?origin=home`);
+    assert.equal(r.status, 401);
+  } finally {
+    store.close();
+  }
+});
+
+test("a failed batch rolls back as a whole (position and rows together)", async () => {
+  const { c, feed, store } = await setup();
+  try {
+    song(c, feed, "song0000001");
+    song(c, feed, "song0000002");
+    const rows = feed.read(0, { maxBytes: 1e9 });
+    rows[1] = { ...rows[1], data: new Uint8Array([1, 2, 3]) }; // corrupt changeset
+    assert.throws(() => store.applyBatch("home", rows));
+    assert.equal(syncPosition(store.db, "home"), 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
+    assert.equal(store.applyBatch("home", feed.read(0, { maxBytes: 1e9 })).applied, rows.length);
+  } finally {
+    store.close();
+  }
+});
+
+test("link errors: status shows the error, retry waits, then it resumes", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    song(c, feed, "song0000001");
+    let t = NOW;
+    let down = true;
+    const flaky = (u, o) => (down ? Promise.reject(new Error("fetch failed")) : fetch(u, o));
+    const p = createStorePush({ feed, url, key: KEY, fetchImpl: flaky, intervalMs: 3_600_000, log: quiet, now: () => t });
+    await p.tick();
+    assert.match(p.status().lastError, /fetch failed/);
+    assert.equal(p.status().fails, 1);
+    await p.tick();
+    assert.equal(p.status().fails, 2);
+    down = false;
+    await p.tick(); // inside the retry wait: nothing happens
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
+    t += retryMs(2) + 1;
+    await p.tick();
+    assert.equal(p.status().lastError, null);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 1);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("rows applied from another server are relayed under their own origin", async () => {
+  const { c, feed, store, url, d } = await setup();
+  try {
+    // A second server writes; Germany applies its rows (not in Germany's outbox) and relays them.
+    const w = new Catalog(join(d, "w.db"));
+    const wf = new ChangeFeed({ db: w.db, outFile: join(d, "w-out.db"), origin: "turkey" });
+    song(w, wf, "song0000007");
+    const rows = wf.read(0, { maxBytes: 1e9 });
+    feed.apply("turkey", rows);
+    const p = push(feed, url, { relayFile: join(d, "relay.db") });
+    p.relay("turkey", rows);
+    await p.tick();
+    assert.equal(p.status().lastError, null);
+    assert.equal(syncPosition(store.db, "turkey"), rows.at(-1).seq);
+    assert.ok(store.db.prepare("SELECT 1 FROM songs WHERE video_id='song0000007'").get() || store.db.prepare("SELECT COUNT(*) n FROM songs").get().n === 1);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("store too far behind the outbox is reported, not skipped", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    song(c, feed, "song0000001", NOW - 10 * 864e5);
+    song(c, feed, "song0000002", NOW);
+    feed.keepMs = 864e5;
+    feed.prune(NOW);
+    const p = push(feed, url);
+    await p.tick();
+    assert.match(p.status().lastError, /too_far_behind/);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});

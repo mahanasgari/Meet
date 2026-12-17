@@ -32,6 +32,8 @@ import { ReportStore } from "./error_reports.js";
 import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
+import { start as startStorePush, storePushStatus } from "./store_push.js";
+import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
@@ -342,6 +344,7 @@ function serverStats() {
     // unsupported
   }
   return {
+    storePush: storePushStatus(),
     server: {
       startedAt,
       uptimeS: Math.round(process.uptime()),
@@ -635,6 +638,8 @@ const catalogFeed = syncDb
       keepMs: (Number(process.env.SYNC_KEEP_DAYS) || 2) * 864e5,
     })
   : null;
+// Push every catalog change to the full copy on Iran storage (STORE_PUSH=1).
+const storePush = catalogFeed && SYNC_ORIGIN === "home" ? startStorePush({ feed: catalogFeed, relayFile: joinPath(SHARES, "catalog", "store-relay.db") }) : null;
 // A consistent copy for the nightly backup (the live file is in WAL mode).
 // VACUUM INTO takes minutes on home's disk: on a worker thread with its own
 // connection, so the server keeps answering meanwhile.
@@ -763,7 +768,7 @@ if (catalogFeed && SYNC_PEERS.length) {
     if (pulling) return;
     pulling = true;
     try {
-      syncState.last = await pullOnce(catalogFeed, SYNC_PEERS, { token: MUSIC_API_TOKEN });
+      syncState.last = await pullOnce(catalogFeed, SYNC_PEERS, { token: MUSIC_API_TOKEN, onApplied: (o, rows) => storePush?.relay(o, rows) });
       syncState.at = Date.now();
       logSyncErrors("catalog", syncState.last);
     } finally {
@@ -5629,6 +5634,14 @@ const server = http.createServer(async (req, res) => {
         "Referrer-Policy": "no-referrer",
       });
       res.end(dashboardPage());
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/admin/catalog-rowids") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      sendJson(res, 200, catalog ? catalogRowIds(catalog.db) : {});
       return;
     }
     if (req.method === "GET" && url.pathname === "/admin/stats") {

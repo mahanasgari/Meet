@@ -1,0 +1,25 @@
+[Unit]
+Description=MiniPlayer catalog store (full catalog copy fed by Germany)
+After=network.target
+
+[Service]
+Type=simple
+# Key for X-Store-Key: STORE_PUSH_KEY=... (chmod 600, never in git)
+EnvironmentFile=/etc/mp-catalog-store.env
+Environment=CATALOG_DB=/srv/mp-catalog/catalog-full.db PORT=8095
+ExecStart=/opt/mp-catalog/node /opt/mp-catalog/mp-catalog-store.mjs
+WorkingDirectory=/opt/mp-catalog
+Restart=on-failure
+RestartSec=10
+User=root
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=200M
+MemoryMax=250M
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/srv/mp-catalog
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+Streaming catalog backup (2026-12-17)
+1. Order matters: bl-store first (new receiver understands put/commit/ping; it
+   still accepts the old bare-name command), then Germany.
+     deploy/home-backup/update.sh --no-run      # scp receiver + sender
+2. Check without writing anything:
+     ssh bl-de /usr/local/bin/mp-home-backup.sh --dry-run
+   (prints free disk, catalog size, bl-store "pong free=..GB", Telegram plan)
+3. First real run now (or wait for 23:30 UTC):
+     ssh bl-de 'setsid -f /usr/local/bin/mp-home-backup.sh </dev/null >/dev/null 2>&1'
+     ssh bl-de tail -f /var/log/mp-home-backup.log
+   Skip Telegram for the catalog: MP_BACKUP_NO_TG=1 mp-home-backup.sh
+Notes: needs /run (tmpfs) for two fifos; the catalog read-hold lasts for the
+whole stream, so the WAL grows meanwhile; watch df on the first run.

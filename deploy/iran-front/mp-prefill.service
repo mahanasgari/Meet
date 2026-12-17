@@ -1,0 +1,19 @@
+[Unit]
+Description=MiniPlayer: fill the song cache ahead of listeners
+After=nginx.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/mp-prefill
+User=www-data
+StateDirectory=mp-prefill
+StandardOutput=append:/var/log/mp-prefill.log
+StandardError=append:/var/log/mp-prefill.log
+Environment=BUDGET_GB=100
+Restart=always
+RestartSec=60
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=150M
+
+[Install]
+WantedBy=multi-user.target

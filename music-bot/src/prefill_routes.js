@@ -9,7 +9,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 const ID = /^[A-Za-z0-9_-]{11}$/;
-const PHASES = new Set(["played", "persian", "all"]);
+const PHASES = new Set(["played", "persian", "recent", "all"]);
 
 /** True when [got] is [key] (constant time; an empty key matches nothing). */
 export function prefillKeyOk(key, got) {
@@ -31,6 +31,9 @@ export async function handlePrefill({ req, res, url, catalog, archive, key, isMa
   if (!catalog || !archive) return sendJson(res, 404, { error: "no_archive" });
   if (req.method !== "GET") return sendJson(res, 405, { error: "method" });
   const path = url.pathname;
+  if (path === "/prefill/new") {
+    return sendJson(res, 200, catalog.prefillNew(url.searchParams.get("since") || "0", url.searchParams.get("limit")));
+  }
   if (path === "/prefill/list") {
     const phase = String(url.searchParams.get("phase") || "");
     if (!PHASES.has(phase)) return sendJson(res, 400, { error: "invalid_phase" });

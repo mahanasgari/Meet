@@ -1505,14 +1505,59 @@ export class Catalog {
     return { items: rows.map((r) => [r.video_id, r.file_id, r.size || 0]), next: rows.length ? rows[rows.length - 1].rowid : Number(after) || 0 };
   }
 
+  #storedAfter(at, rid, n) {
+    // +status: walk songs_stored_at in order rather than all stored songs by status.
+    return this.#sql(`SELECT rowid r, video_id, tg_size, stored_at FROM songs
+      WHERE +status='stored' AND tg_msg_id IS NOT NULL AND (stored_at, rowid) > (?, ?)
+      ORDER BY stored_at, rowid LIMIT ?`).all(at, rid, n);
+  }
+
+  #playedCache = { at: 0, ids: [] };
+
+  /** Archived songs played in the last 30 days, most played first (top 20000, cached 1 h). */
+  #playedRecent(now = Date.now()) {
+    const c = this.#playedCache;
+    if (c.at && now - c.at < 3600_000) return c.ids;
+    const top = this.#sql(`SELECT video_id, COUNT(*) n FROM plays WHERE at > ?
+      GROUP BY video_id ORDER BY n DESC, video_id LIMIT 20000`).all(now - 30 * 86400_000);
+    const one = this.#sql("SELECT tg_size FROM songs WHERE video_id=? AND status='stored' AND tg_msg_id IS NOT NULL");
+    const ids = [];
+    for (const t of top) {
+      const r = one.get(t.video_id);
+      if (r) ids.push({ id: t.video_id, size: r.tg_size ?? null });
+    }
+    this.#playedCache = { at: now, ids };
+    return ids;
+  }
+
+  /**
+   * Songs archived after [since] (a ms timestamp, or the "at:rowid" cursor
+   * this returned), oldest first, up to [limit] (max 500): the feed the Iran
+   * store polls for newly archived songs. {ids, next, more}: pass next again.
+   */
+  prefillNew(since = "0", limit = 500) {
+    const n = Math.max(1, Math.min(500, Number(limit) || 500));
+    const [at, rid = 0] = String(since || "0").split(":").map((x) => Number(x) || 0);
+    const rows = this.#storedAfter(at, rid, n);
+    const end = rows.at(-1);
+    return {
+      ids: rows.map((r) => ({ id: r.video_id, size: r.tg_size ?? null })),
+      next: end ? `${end.stored_at}:${end.r}` : (rid ? `${at}:${rid}` : String(at)),
+      more: rows.length === n,
+    };
+  }
+
   prefillList(phase, after = "", limit = 500) {
     const n = Math.max(1, Math.min(1000, Number(limit) || 500));
     const row = (r) => ({ id: r.video_id, size: r.tg_size ?? null });
     if (phase === "played") {
+      // Songs listeners played in the last 30 days, most played first. One
+      // bounded read of plays(at), kept for an hour (the page cursor is an
+      // offset into that list).
       const offset = Math.max(0, Number(after) || 0);
-      const rows = this.#sql(`SELECT video_id, tg_size FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL
-        AND plays>0 ORDER BY plays DESC, video_id LIMIT ? OFFSET ?`).all(n, offset);
-      return { ids: rows.map(row), next: rows.length === n ? String(offset + n) : null };
+      const ids = this.#playedRecent();
+      const page = ids.slice(offset, offset + n);
+      return { ids: page, next: offset + n < ids.length ? String(offset + n) : null };
     }
     if (phase === "persian") {
       // Whole artists per page (a page can run a little over [limit]).
@@ -1530,10 +1575,16 @@ export class Catalog {
     }
     if (phase === "all") {
       const [at, rid] = String(after || "0:0").split(":").map((x) => Number(x) || 0);
-      // +status: walk songs_stored_at in order rather than all stored songs by status.
+      const rows = this.#storedAfter(at, rid, n);
+      const end = rows.at(-1);
+      return { ids: rows.map(row), next: rows.length === n ? `${end.stored_at}:${end.r}` : null };
+    }
+    if (phase === "recent") {
+      // Newest archived first (keyset on stored_at, rowid; walks the index backwards).
+      const [at, rid] = after ? String(after).split(":").map((x) => Number(x) || 0) : [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
       const rows = this.#sql(`SELECT rowid r, video_id, tg_size, stored_at FROM songs
-        WHERE +status='stored' AND tg_msg_id IS NOT NULL AND (stored_at, rowid) > (?, ?)
-        ORDER BY stored_at, rowid LIMIT ?`).all(at, rid, n);
+        WHERE +status='stored' AND tg_msg_id IS NOT NULL AND (stored_at, rowid) < (?, ?)
+        ORDER BY stored_at DESC, rowid DESC LIMIT ?`).all(at, rid, n);
       const end = rows.at(-1);
       return { ids: rows.map(row), next: rows.length === n ? `${end.stored_at}:${end.r}` : null };
     }

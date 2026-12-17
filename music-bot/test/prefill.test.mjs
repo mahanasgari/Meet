@@ -20,8 +20,10 @@ function seed() {
   c.saveArtistPage("UCpersianB", { name: "Moein", songs: songs("UCpersianB", 3, 5) }, NOW);
   c.saveArtistPage("UCother", { name: "Other", songs: songs("UCother", 5, 10) }, NOW);
   for (let i = 0; i < 10; i++) c.stored(id(i), { msgId: 100 + i, size: 1000 + i, durationS: 200 }, NOW + i * 1000);
-  c.db.prepare("UPDATE songs SET plays=? WHERE video_id=?").run(9, id(7));
-  c.db.prepare("UPDATE songs SET plays=? WHERE video_id=?").run(4, id(2));
+  const play = (v, n, at = Date.now()) => { for (let i = 0; i < n; i++) c.db.prepare("INSERT INTO plays(video_id,at) VALUES(?,?)").run(v, at - i); };
+  play(id(7), 9);
+  play(id(2), 4);
+  play(id(5), 50, Date.now() - 40 * 86400_000); // too old: not in the last 30 days
   c.setPersianArtists([["UCpersianA", "seed"], ["UCpersianB", "seed"]], NOW);
   return c;
 }
@@ -31,6 +33,7 @@ test("prefillList: most played first, then Persian artists, then everything by a
   const played = c.prefillList("played", "", 500);
   assert.deepEqual(played.ids.map((r) => r.id), [id(7), id(2)]);
   assert.equal(played.ids[0].size, 1007);
+  assert.deepEqual(c.prefillList("played", "1", 1).ids.map((r) => r.id), [id(2)]);
   assert.equal(played.next, null);
 
   const p1 = c.prefillList("persian", "", 2); // whole artists: A's 3 songs
@@ -54,6 +57,9 @@ test("prefillList: most played first, then Persian artists, then everything by a
   c.saveArtistPage("UCnew", { name: "New", songs: [{ videoId: "latesong001", title: "L", durationS: 200, artists: [{ name: "New", id: "UCnew" }] }] }, NOW);
   c.stored("latesong001", { msgId: 999, size: 5, durationS: 200 }, NOW + 60_000);
   assert.deepEqual(c.prefillList("all", after, 4).ids.map((r) => r.id).at(-1), "latesong001");
+  const recent = c.prefillList("recent", "", 3);
+  assert.deepEqual(recent.ids.map((r) => r.id), ["latesong001", id(9), id(8)]);
+  assert.deepEqual(c.prefillList("recent", recent.next, 3).ids.map((r) => r.id), [id(7), id(6), id(5)]);
   assert.throws(() => c.prefillList("nope"), /invalid_phase/);
   c.close();
 });
@@ -124,4 +130,20 @@ test("baleMap: Bale copies in the order made, from a cursor, for one channel", (
   const rest = c.baleMap("bale:42", c.baleMap("bale:42", 0, 1).next, 10);
   assert.deepEqual(rest.items, [[id(3), "F3", 333]]);
   assert.equal(c.baleMap("bale:42", all.next, 10).items.length, 0);
+});
+
+test("prefillNew: songs archived since a timestamp, in pages, cursor never goes back", () => {
+  const c = seed();
+  const first = c.prefillNew(String(NOW + 4500), 3); // ids 5..9 archived after
+  assert.deepEqual(first.ids.map((r) => r.id), [id(5), id(6), id(7)]);
+  assert.equal(first.more, true);
+  const second = c.prefillNew(first.next, 3);
+  assert.deepEqual(second.ids.map((r) => r.id), [id(8), id(9)]);
+  assert.equal(second.more, false);
+  const idle = c.prefillNew(second.next, 3);
+  assert.deepEqual(idle.ids, []);
+  assert.equal(idle.next, second.next);
+  c.stored("newer00001a", { msgId: 7, size: 1, durationS: 200 }, NOW + 99_000);
+  assert.deepEqual(c.prefillNew(idle.next, 3).ids.map((r) => r.id), ["newer00001a"]);
+  c.close();
 });

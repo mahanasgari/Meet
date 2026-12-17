@@ -103,7 +103,7 @@ function seeded() {
   ins.run("played", "Played", JSON.stringify([{ id: "y", name: "A2" }]), 200, 3);
   ins.run("stored", "Stored", JSON.stringify([{ id: "z", name: "A3" }]), 300, 4);
   ins.run("untitled", null, null, null, 0);
-  cat.db.prepare("INSERT INTO songs(video_id,status) VALUES('stored','stored')").run();
+  cat.db.prepare("INSERT INTO songs(video_id,status,stored_at) VALUES('stored','stored',1)").run();
   const pl = cat.db.prepare("INSERT INTO plays(video_id,at) VALUES(?,?)");
   pl.run("played", 1); pl.run("played", 2); pl.run("old", 3);
   return cat;

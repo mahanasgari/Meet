@@ -333,6 +333,7 @@ export function baseTitle(title, artistNames = new Set()) {
 
 const OTHER_VERSION_RE = /\b(live|unplugged|acoustic|remix|cover|karaoke|teaser|trailer|behind the scenes)\b|لایو|آنپلاگد|ریمیکس|کاور|تیزر/i;
 
+const BALE_DONE_MARGIN_MS = 30 * 60_000;
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
 
 /**
@@ -429,6 +430,8 @@ export class Catalog {
     watchSlowQueries(this.db);
     this.#migrate();
     this.#initFts(ftsTokenizer);
+    // The queue index is built a couple of minutes after start, not during it.
+    this.#scheduleIndexes();
   }
 
   /** "trigram", "unicode61" or null (no fts5). Chosen at runtime, remembered by the table's own SQL. */
@@ -569,15 +572,20 @@ export class Catalog {
   archivedIds(videoIds) {
     const ids = [...new Set(videoIds)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 200);
     if (!ids.length) return [];
-    return this.#sql(`SELECT video_id FROM songs WHERE status='stored' AND video_id IN (${ids.map(() => "?").join(",")})`)
+    // No status in the WHERE: with it the planner walked the songs_status
+    // index (every stored song, 8-13 s) instead of the video_id primary key.
+    return this.#sql(`SELECT video_id, status FROM songs WHERE video_id IN (${ids.map(() => "?").join(",")})`)
       .all(...ids)
+      .filter((r) => r.status === "stored")
       .map((r) => r.video_id);
   }
 
   // Stored songs with no source kind yet, oldest first.
   // Uses songs_stored_no_kind (partial) so home doesn't scan the whole catalog.
   missingMeta(limit = 20) {
-    return this.#sql(`SELECT video_id FROM songs
+    // INDEXED BY: left alone, the planner walked songs_stored_at through every
+    // stored song to find the few without a kind (11 s).
+    return this.#sql(`SELECT video_id FROM songs INDEXED BY songs_stored_no_kind
       WHERE status='stored' AND source_kind IS NULL
       ORDER BY stored_at LIMIT ?`).all(limit).map((r) => r.video_id);
   }
@@ -709,6 +717,87 @@ export class Catalog {
   }
 
   /**
+   * Indexes built in the background, one at a time, a few minutes after start
+   * (never during startup): each is a single scan of its table that blocks the
+   * event loop while it runs, and the queries that need them check for them
+   * and fall back (or skip a tier) until they exist.
+   *   jobs_queued_prio  jobs: queued non-crawl jobs by (reason, created_at).
+   *                     ~830k-row scan, several seconds.
+   *   songs_played      songs(plays) WHERE plays>0: the played songs only.
+   *                     Scan of the songs table (~840k rows), est. 10-60 s on home's disk.
+   *   artists_failed    artists(page_ok) WHERE page_ok=0: a few thousand rows.
+   *                     Scan of the artists table, est. 3-6 s.
+   * CATALOG_BG_INDEX=0 turns the timers off (build them offline with sqlite3
+   * using the same CREATE INDEX statements instead).
+   */
+  static BG_INDEXES = [
+    ["jobs_queued_prio", `CREATE INDEX IF NOT EXISTS jobs_queued_prio ON jobs(reason, created_at)
+        WHERE state='queued' AND reason IS NOT 'crawl'`],
+    ["songs_played", "CREATE INDEX IF NOT EXISTS songs_played ON songs(plays) WHERE plays>0"],
+    ["artists_failed", "CREATE INDEX IF NOT EXISTS artists_failed ON artists(page_ok) WHERE page_ok=0"],
+  ];
+
+  #haveIndex = new Set();
+  #prioIndex = false;
+
+  #checkIndexes() {
+    try {
+      for (const r of this.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all()) {
+        if (Catalog.BG_INDEXES.some(([n]) => n === r.name)) this.#haveIndex.add(r.name);
+      }
+    } catch { /* keep what is known */ }
+    this.#prioIndex = this.#haveIndex.has("jobs_queued_prio");
+    return this.#haveIndex.size === Catalog.BG_INDEXES.length;
+  }
+
+  #scheduleIndexes() {
+    if (this.#checkIndexes() || process.env.CATALOG_BG_INDEX === "0") return;
+    let delay = 120_000;
+    for (const [name] of Catalog.BG_INDEXES) {
+      if (this.#haveIndex.has(name)) continue;
+      setTimeout(() => this.ensureIndex(name), delay).unref();
+      delay += 120_000;
+    }
+  }
+
+  /** Builds one background index (see BG_INDEXES); true when it exists. Safe to repeat. */
+  ensureIndex(name) {
+    if (this.#haveIndex.has(name)) return true;
+    const def = Catalog.BG_INDEXES.find(([n]) => n === name);
+    if (!def) return false;
+    try {
+      this.db.exec(def[1]);
+      this.#checkIndexes();
+    } catch (e) {
+      console.error(`[catalog] ${name}:`, e.message);
+    }
+    return this.#haveIndex.has(name);
+  }
+
+  ensureJobPrioIndex() {
+    return this.ensureIndex("jobs_queued_prio");
+  }
+
+  /** Same rows and order as the jobs_queued_main query, read tier by tier, at most [cap]. */
+  #queuedByTier(now, cap, urgentOnly) {
+    const tiers = urgentOnly ? [["play", "retry"], ["next"]] : [["play", "retry"], ["next"], ["interest"], ["prefetch"]];
+    const out = [];
+    for (const reasons of tiers) {
+      if (out.length >= cap) break;
+      const parts = [];
+      for (const reason of reasons) {
+        const desc = reason === "next" || reason === "interest";
+        parts.push(...this.#sql(`SELECT *, rowid _rid FROM jobs INDEXED BY jobs_queued_prio
+          WHERE state='queued' AND reason IS NOT 'crawl' AND reason=? AND next_at<=?
+          ORDER BY ${desc ? "-created_at" : "created_at"}, rowid LIMIT ?`).all(reason, now, cap - out.length));
+      }
+      if (reasons.length > 1) parts.sort((a, b) => a.created_at - b.created_at || a._rid - b._rid);
+      out.push(...parts.slice(0, cap - out.length));
+    }
+    return out;
+  }
+
+  /**
    * Claim up to [limit] queued downloads. Plays and retries first, then
    * songs about to play ("next"), then what listeners opened ("interest",
    * newest first: the freshest intent), then background prefetch.
@@ -723,7 +812,9 @@ export class Catalog {
       // LIMIT: tens of thousands wait (prefetch); reading them all on every
       // call, for several servers at once, ran home out of memory (crash
       // loop every ~40 s, 2026-11-29). A few hundred cover blocked/refused ones.
-      const rows = this.#sql(`SELECT * FROM jobs INDEXED BY jobs_queued_main
+      const rows = this.#prioIndex
+        ? this.#queuedByTier(now, limit * 50 + 200, urgentOnly)
+        : this.#sql(`SELECT * FROM jobs INDEXED BY jobs_queued_main
         WHERE state='queued' AND next_at<=? AND reason IS NOT 'crawl'
         ${urgentOnly ? "AND reason IN ('play','retry','next')" : ""}
         ORDER BY ${JOB_PRIORITY},
@@ -963,16 +1054,36 @@ export class Catalog {
    * fits [maxBytes] and that [channel] doesn't have yet. Rows carry their
    * cursor, so a song that fails is passed over instead of blocking the walk.
    */
+  #baleDoneFrom = new Map(); // channel|maxBytes -> {from: stored_at to restart empty walks from, until}
+
   baleBacklog(channel, limit = 10, maxBytes = 20 * 1024 * 1024, cursor = null) {
-    const at = cursor?.at ?? -1;
+    // A walk from the start that found nothing means every fitting song is
+    // already copied; reading all ~840k stored songs again (a backups lookup
+    // for each) took 10-30 s of frozen server, every pass. Later walks from
+    // the start begin where that empty one began (minus a margin): songs
+    // stored since have newer stored_at. In memory: after a restart the first
+    // walk reads everything once.
+    const key = `${channel}|${maxBytes}`;
+    const mark = cursor ? null : this.#baleDoneFrom.get(key);
+    // A full walk is still repeated hourly (late-arriving or re-queued songs).
+    const useMark = mark && Date.now() < mark.until;
+    const at = cursor?.at ?? (useMark ? mark.from : -1);
     const rowid = cursor?.rowid ?? -1;
+    const startedAt = Date.now();
     // Row value: walks the index from the cursor (an OR form scanned all of it, ~1.5 s).
-    return this.#sql(`SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
+    const rows = this.#sql(`SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
       WHERE (stored_at, rowid) > (?, ?) AND status='stored' AND tg_msg_id IS NOT NULL
       AND tg_size > 0 AND tg_size <= ?
       AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='song' AND b.video_id=s.video_id AND b.channel=?)
       ORDER BY stored_at, rowid LIMIT ?`).all(at, rowid, maxBytes, String(channel), limit)
       .map((r) => ({ kind: "song", videoId: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, cursor: { at: r.stored_at, rowid: r.rowid } }));
+    if (!cursor) {
+      if (rows.length) this.#baleDoneFrom.delete(key);
+      else if (this.#baleDoneFrom.size < 50) {
+        this.#baleDoneFrom.set(key, { from: Math.max(0, startedAt - BALE_DONE_MARGIN_MS), until: startedAt + 3600_000 });
+      }
+    }
+    return rows;
   }
 
   /** Bale (or other Bot-API) copy of a song, if one was recorded. */
@@ -1114,12 +1225,41 @@ export class Catalog {
     return n;
   }
 
-  /** Stored YouTube Music songs with no video match yet, most played first. */
+  /**
+   * Stored YouTube Music songs with no video match yet: most played first,
+   * then a slow walk over the rest, newest first. (One query grouping every
+   * stored song's plays took 15-34 s.) The played tier needs songs_played
+   * (background index, see BG_INDEXES); the walk reads at most two windows
+   * of 500 songs per call and remembers where it stopped.
+   */
+  #videoWalk = null; // [stored_at, rowid] of the last song looked at; null = from the newest
+
   nextVideoMatches(limit = 100) {
-    return this.#sql(`SELECT s.video_id FROM songs s LEFT JOIN plays p ON p.video_id=s.video_id
-      WHERE s.status='stored' AND s.source_kind='ytm_track'
-        AND NOT EXISTS (SELECT 1 FROM video_map m WHERE m.video_id=s.video_id)
-      GROUP BY s.video_id ORDER BY COUNT(p.id) DESC, s.stored_at DESC LIMIT ?`).all(limit).map((r) => r.video_id);
+    const out = [];
+    if (this.#haveIndex.has("songs_played")) {
+      out.push(...this.#sql(`SELECT s.video_id FROM songs s INDEXED BY songs_played
+        WHERE s.plays>0 AND s.status='stored' AND s.source_kind='ytm_track'
+          AND NOT EXISTS (SELECT 1 FROM video_map m WHERE m.video_id=s.video_id)
+        ORDER BY s.plays DESC, s.stored_at DESC LIMIT ?`).all(limit).map((r) => r.video_id));
+    }
+    const seen = new Set(out);
+    for (let w = 0; w < 2 && out.length < limit; w++) {
+      const [at, rid] = this.#videoWalk ?? [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+      const win = this.#sql(`SELECT v.rid, v.stored_at, v.video_id, v.status, v.source_kind, v.plays FROM (
+          SELECT rowid rid, stored_at, video_id, status, source_kind, plays FROM songs INDEXED BY songs_stored_at
+          WHERE (stored_at, rowid) < (?, ?) ORDER BY stored_at DESC, rowid DESC LIMIT 500) v`).all(at, rid);
+      this.#videoWalk = win.length < 500 ? null : [win.at(-1).stored_at, win.at(-1).rid];
+      const cand = win.filter((r) => r.status === "stored" && r.source_kind === "ytm_track" && !seen.has(r.video_id) && !out.includes(r.video_id));
+      const count = this.#sql("SELECT COUNT(*) n FROM plays WHERE video_id=?");
+      for (const r of cand) r.n = r.plays ? r.plays : count.get(r.video_id).n;
+      cand.sort((a, b) => b.n - a.n); // stable: newest first among equals
+      for (const r of cand) {
+        if (out.length >= limit) break;
+        if (!this.#sql("SELECT 1 FROM video_map WHERE video_id=?").get(r.video_id)) out.push(r.video_id);
+      }
+      if (win.length < 500) break; // reached the oldest song: the walk starts over next call
+    }
+    return out;
   }
 
   // --- Shared lyrics ----------------------------------------------------
@@ -1281,12 +1421,20 @@ export class Catalog {
   // ---- Artist pages (artist_crawl.js) ----
 
   /** Artists known since before [cutoff] whose page hasn't been fetched. */
+  #persianIdleUntil = 0;
+
   nextArtistPages(limit = 1, cutoff = Date.now()) {
     // Persian artists first (persian.js).
     // CROSS JOIN: walk the (short) Persian list, not every artist without a
     // page (a plain JOIN took 721 ms on home, every 8 s).
-    const persian = this.#sql(`SELECT p.artist_id id FROM persian_artists p CROSS JOIN artists a ON a.id=p.artist_id
+    // Nothing due last time: don't look again for 30 s (it cost 0.4 s, every 8 s).
+    const nowMs = Date.now();
+    let persian = [];
+    if (nowMs >= this.#persianIdleUntil) {
+      persian = this.#sql(`SELECT p.artist_id id FROM persian_artists p CROSS JOIN artists a ON a.id=p.artist_id
       WHERE a.page_at IS NULL AND a.first_seen<=? LIMIT ?`).all(cutoff, limit).map((r) => r.id);
+      this.#persianIdleUntil = persian.length ? 0 : nowMs + 30_000;
+    }
     if (persian.length >= limit) return persian;
     return [...persian, ...this.#sql(`SELECT id FROM artists INDEXED BY artists_page_todo WHERE page_at IS NULL AND first_seen<=?
       ORDER BY first_seen, rowid LIMIT ?`).all(cutoff, limit).map((r) => r.id).filter((id) => !persian.includes(id))].slice(0, limit);
@@ -1297,6 +1445,7 @@ export class Catalog {
   /** Replace the Persian artist list: [[id, why], ...]. */
   setPersianArtists(list, now = Date.now()) {
     this.#tx(() => {
+      this.#persianIdleUntil = 0;
       this.#sql("DELETE FROM persian_artists").run();
       const ins = this.#sql("INSERT OR IGNORE INTO persian_artists(artist_id,why,found_at) VALUES(?,?,?)");
       for (const [id, why] of list) ins.run(id, why, now);
@@ -1463,14 +1612,30 @@ export class Catalog {
     this.#sql("UPDATE artists SET page_at=?, page_ok=0 WHERE id=?").run(now, id);
   }
 
+  #counts = new Map();
+
+  /** [fn]'s number, recomputed at most every [ttl] ms (a count over a big table froze home for 4-10 s each time). */
+  #cachedCount(key, fn, ttl = 30 * 60_000) {
+    const c = this.#counts.get(key);
+    if (c && Date.now() - c.at < ttl) return c.n;
+    const n = fn();
+    this.#counts.set(key, { n, at: Date.now() });
+    return n;
+  }
+
+  /** Number of tracks: the highest rowid (tracks are only added; COUNT(*) took 10 s). */
+  #trackCount() {
+    return this.#cachedCount("tracks", () => this.#sql("SELECT COALESCE(MAX(rowid), 0) n FROM tracks").get().n, 5 * 60_000);
+  }
+
   artistPageStats(cutoff = Date.now()) {
     const n = (sql, ...a) => this.#sql(sql).get(...a).n;
     return {
       fetched: n("SELECT COUNT(*) n FROM artists WHERE page_ok=1"),
-      failed: n("SELECT COUNT(*) n FROM artists WHERE page_ok=0"),
-      pending: n("SELECT COUNT(*) n FROM artists WHERE page_at IS NULL AND first_seen<=?", cutoff),
+      failed: this.#cachedCount("artists_failed", () => n("SELECT COUNT(*) n FROM artists WHERE page_ok=0")),
+      pending: n("SELECT COUNT(*) n FROM artists INDEXED BY artists_page_todo WHERE page_at IS NULL AND first_seen<=?", cutoff),
       artists: n("SELECT COUNT(*) n FROM artists"),
-      songs: n("SELECT COUNT(*) n FROM tracks"),
+      songs: this.#trackCount(),
     };
   }
 
@@ -1528,7 +1693,7 @@ export class Catalog {
         next: n("SELECT COUNT(*) n FROM related WHERE kind='next'"),
         related: n("SELECT COUNT(*) n FROM related WHERE kind='related'"),
       },
-      tracks: n("SELECT COUNT(*) n FROM tracks"),
+      tracks: this.#trackCount(),
       artists: n("SELECT COUNT(*) n FROM artists"),
       artistLinks: n("SELECT COUNT(*) n FROM artist_related"),
       albums: n("SELECT COUNT(*) n FROM albums"),
@@ -1649,6 +1814,47 @@ export class Catalog {
     };
   }
 
+  #storedCur = {};
+
+  /**
+   * Stored songs not yet in [doneTable] (spotify_tracks, song_info, lastfm_tracks,
+   * mb_recordings, discogs_releases), read in oldest-stored-first windows of 500
+   * songs from a remembered spot, so no call reads the whole catalog (the
+   * old "stored songs first" query sorted all of them: 36-65 s).
+   */
+  #storedTier(doneTable, limit) {
+    const cur = this.#storedCur[doneTable] ?? [-1, -1];
+    const end = this.#sql(`SELECT stored_at, rowid rid FROM songs INDEXED BY songs_stored_at
+      WHERE (stored_at, rowid) > (?, ?) ORDER BY stored_at, rowid LIMIT 1 OFFSET 499`).get(cur[0], cur[1]);
+    const rows = this.#sql(`SELECT s.rowid rid, s.stored_at, s.video_id, COALESCE(s.title, t.title) title, s.artist,
+        COALESCE(s.artists_json, t.artists_json) artists_json, t.duration_s
+      FROM songs s INDEXED BY songs_stored_at LEFT JOIN tracks t ON t.video_id = s.video_id
+      WHERE (s.stored_at, s.rowid) > (?, ?) ${end ? "AND (s.stored_at, s.rowid) <= (?, ?)" : ""}
+        AND s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
+        AND NOT EXISTS (SELECT 1 FROM ${doneTable} x WHERE x.video_id = s.video_id)
+      ORDER BY s.stored_at, s.rowid LIMIT ?`).all(...(end ? [cur[0], cur[1], end.stored_at, end.rid, limit] : [cur[0], cur[1], limit]));
+    if (rows.length >= limit) this.#storedCur[doneTable] = [rows.at(-1).stored_at, rows.at(-1).rid];
+    else this.#storedCur[doneTable] = end ? [end.stored_at, end.rid] : [-1, -1]; // no end: wrapped
+    return rows;
+  }
+
+  #addStored(out, doneTable, limit, row) {
+    if (out.length >= limit) return out;
+    const seen = new Set(out.map((o) => o.videoId));
+    for (const r of this.#storedTier(doneTable, limit - out.length)) if (!seen.has(r.video_id)) out.push(row(r));
+    return out;
+  }
+
+  #playedIdle = {};
+
+  /** Played, stored songs not yet looked up, most played first (needs songs_played; else none). */
+  #playedTier(key, sql, limit) {
+    if (!this.#haveIndex.has("songs_played") || Date.now() < (this.#playedIdle[key] ?? 0)) return [];
+    const rows = this.#sql(sql).all(limit);
+    if (!rows.length) this.#playedIdle[key] = Date.now() + 10 * 60_000;
+    return rows;
+  }
+
   /** Tracks not yet looked up on Spotify: archived + most played first, then the rest. */
   // Picks without sorting the whole catalog (the artist crawl makes it
   // hundreds of thousands of songs; a full sort froze the server for a
@@ -1659,12 +1865,13 @@ export class Catalog {
       videoId: r.video_id, title: r.title,
       artist: parse(r.artists_json, [])[0]?.name ?? null, durationS: r.duration_s,
     });
-    const out = this.#sql(`SELECT t.video_id, t.title, t.artists_json, t.duration_s
-      FROM songs s JOIN tracks t ON t.video_id = s.video_id
-      WHERE s.status = 'stored' AND t.title IS NOT NULL AND t.title != ''
+    const out = this.#playedTier("spotify_tracks", `SELECT t.video_id, t.title, t.artists_json, t.duration_s
+      FROM songs s INDEXED BY songs_played JOIN tracks t ON t.video_id = s.video_id
+      WHERE s.plays > 0 AND s.status = 'stored' AND t.title IS NOT NULL AND t.title != ''
         AND NOT EXISTS (SELECT 1 FROM spotify_tracks x WHERE x.video_id = t.video_id)
-      ORDER BY (SELECT COUNT(*) FROM plays p WHERE p.video_id = s.video_id) DESC
-      LIMIT ?`).all(limit).map(row);
+      ORDER BY s.plays DESC
+      LIMIT ?`, limit).map(row);
+    this.#addStored(out, "spotify_tracks", limit, row);
     if (out.length >= limit || Date.now() < (this.#cursorIdle.spotify_tracks ?? 0)) return out;
     const seen = new Set(out.map((t) => t.videoId));
     const rest = this.#sql(`SELECT t.rowid r, t.video_id, t.title, t.artists_json, t.duration_s
@@ -1739,12 +1946,13 @@ export class Catalog {
       videoId: r.video_id, title: r.title,
       artist: parse(r.artists_json, [])[0]?.name ?? null, durationS: r.duration_s,
     });
-    const out = this.#sql(`SELECT t.video_id, t.title, t.artists_json, t.duration_s
-      FROM songs s JOIN tracks t ON t.video_id = s.video_id
-      WHERE s.status = 'stored' AND t.title IS NOT NULL AND t.title != ''
+    const out = this.#playedTier("song_info", `SELECT t.video_id, t.title, t.artists_json, t.duration_s
+      FROM songs s INDEXED BY songs_played JOIN tracks t ON t.video_id = s.video_id
+      WHERE s.plays > 0 AND s.status = 'stored' AND t.title IS NOT NULL AND t.title != ''
         AND NOT EXISTS (SELECT 1 FROM song_info x WHERE x.video_id = t.video_id)
-      ORDER BY (SELECT COUNT(*) FROM plays p WHERE p.video_id = s.video_id) DESC
-      LIMIT ?`).all(limit).map(row);
+      ORDER BY s.plays DESC
+      LIMIT ?`, limit).map(row);
+    this.#addStored(out, "song_info", limit, row);
     if (out.length >= limit || Date.now() < (this.#cursorIdle.song_info ?? 0)) return out;
     const seen = new Set(out.map((t) => t.videoId));
     const rest = this.#sql(`SELECT t.rowid r, t.video_id, t.title, t.artists_json, t.duration_s
@@ -1799,12 +2007,13 @@ export class Catalog {
       videoId: r.video_id, title: r.title,
       artist: parse(r.artists_json, [])[0]?.name ?? r.artist ?? null,
     });
-    const out = this.#sql(`SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
-      FROM songs s LEFT JOIN tracks t ON t.video_id = s.video_id
-      WHERE s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
+    const out = this.#playedTier("lastfm_tracks", `SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
+      FROM songs s INDEXED BY songs_played LEFT JOIN tracks t ON t.video_id = s.video_id
+      WHERE s.plays > 0 AND s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
         AND NOT EXISTS (SELECT 1 FROM lastfm_tracks x WHERE x.video_id = s.video_id)
       ORDER BY s.plays DESC
-      LIMIT ?`).all(limit).map(row);
+      LIMIT ?`, limit).map(row);
+    this.#addStored(out, "lastfm_tracks", limit, row);
     if (out.length >= limit || Date.now() < (this.#cursorIdle.lastfm ?? 0)) return out;
     const seen = new Set(out.map((t) => t.videoId));
     const rest = this.#sql(`SELECT t.rowid r, t.video_id, t.title, t.artists_json
@@ -1946,12 +2155,13 @@ export class Catalog {
       videoId: r.video_id, title: r.title,
       artist: parse(r.artists_json, [])[0]?.name ?? r.artist ?? null,
     });
-    const out = this.#sql(`SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
-      FROM songs s LEFT JOIN tracks t ON t.video_id = s.video_id
-      WHERE s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
+    const out = this.#playedTier("mb_recordings", `SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
+      FROM songs s INDEXED BY songs_played LEFT JOIN tracks t ON t.video_id = s.video_id
+      WHERE s.plays > 0 AND s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
         AND NOT EXISTS (SELECT 1 FROM mb_recordings x WHERE x.video_id = s.video_id)
       ORDER BY s.plays DESC
-      LIMIT ?`).all(limit).map(row);
+      LIMIT ?`, limit).map(row);
+    this.#addStored(out, "mb_recordings", limit, row);
     if (out.length >= limit || Date.now() < (this.#cursorIdle.musicbrainz ?? 0)) return out;
     const seen = new Set(out.map((t) => t.videoId));
     const rest = this.#sql(`SELECT t.rowid r, t.video_id, t.title, t.artists_json
@@ -2384,12 +2594,13 @@ export class Catalog {
       videoId: r.video_id, title: r.title,
       artist: parse(r.artists_json, [])[0]?.name ?? r.artist ?? null,
     });
-    const out = this.#sql(`SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
-      FROM songs s LEFT JOIN tracks t ON t.video_id = s.video_id
-      WHERE s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
+    const out = this.#playedTier("discogs_releases", `SELECT s.video_id, COALESCE(s.title, t.title) title, s.artist, COALESCE(s.artists_json, t.artists_json) artists_json
+      FROM songs s INDEXED BY songs_played LEFT JOIN tracks t ON t.video_id = s.video_id
+      WHERE s.plays > 0 AND s.status = 'stored' AND COALESCE(s.title, t.title, '') != ''
         AND NOT EXISTS (SELECT 1 FROM discogs_releases x WHERE x.video_id = s.video_id)
       ORDER BY s.plays DESC
-      LIMIT ?`).all(limit).map(row);
+      LIMIT ?`, limit).map(row);
+    this.#addStored(out, "discogs_releases", limit, row);
     if (out.length >= limit || Date.now() < (this.#cursorIdle.discogs ?? 0)) return out;
     const seen = new Set(out.map((t) => t.videoId));
     const rest = this.#sql(`SELECT t.rowid r, t.video_id, t.title, t.artists_json

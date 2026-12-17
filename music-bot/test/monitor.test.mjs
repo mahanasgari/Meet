@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Monitor, nextAlerts, parseServices, probeAlerts, resourceAlerts, slug } from "../src/monitor.js";
+import { Monitor, cycleVerdict, nextAlerts, parseServices, probeAlerts, resourceAlerts, slug } from "../src/monitor.js";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "mon-"));
 const DAY = 864e5;
@@ -295,4 +295,61 @@ test("an Iran edge reports its own status file, not Germany's /admin/stats", asy
   assert.equal(st.raw.edge, true);
   assert.equal(st.raw.traffic.requests1h, 5);
   assert.ok(!asked.includes("/x/admin/stats"), "never Germany's stats through the edge");
+});
+
+test("cycleVerdict: late cycle or frozen loop counts nothing; all home targets failing spares the others", () => {
+  const r = (id, ok, role = "worker") => ({ id, role, ok });
+  assert.equal(cycleVerdict({ lateMs: 25_000, results: [r("us", false)] }).skipAll, true);
+  assert.equal(cycleVerdict({ lagMs: 9_000, results: [r("us", false)] }).skipAll, true);
+  const stalled = cycleVerdict({ results: [r("home", false, "home"), r("germany", false), r("germany-cloudflare", false), r("us", false)] });
+  assert.deepEqual([stalled.skipAll, stalled.skipOthers], [false, true]);
+  // a real outage: home answers, only the US is down
+  const real = cycleVerdict({ results: [r("home", true, "home"), r("germany", true), r("us", false)] });
+  assert.deepEqual([real.skipAll, real.skipOthers], [false, false]);
+  // only one home target failing alone is a real problem too
+  assert.equal(cycleVerdict({ results: [r("home", true, "home"), r("germany-cloudflare", false), r("us", false)] }).skipOthers, false);
+});
+
+async function runCycles(urls, n, dir = tmp()) {
+  const targets = [
+    { id: "home", label: "Home", url: urls.home, role: "home" },
+    { id: "germany", label: "Germany", url: urls.germany, role: "worker" },
+    { id: "us", label: "US", url: urls.us, role: "worker" },
+  ];
+  const sent = [];
+  const m = new Monitor({ dir, token: "t", targets: () => targets, localStats: () => ({}), probes: false, notify: async (t) => sent.push(t) });
+  const origErr = console.error;
+  console.error = () => {};
+  try {
+    for (let i = 0; i < n; i++) await m.checkAll();
+  } finally {
+    console.error = origErr;
+  }
+  return { m, sent };
+}
+
+test("monitor: everything failing together (home stalled) never raises a down alert", async () => {
+  const bad = "http://127.0.0.1:1/x";
+  const { m, sent } = await runCycles({ home: bad, germany: bad, us: bad }, 4);
+  assert.deepEqual(sent.filter((t) => /us is down/i.test(t)), [], "US not blamed");
+  assert.equal(m.state.get("us").fails, 0);
+  assert.equal(m.state.get("us").down, false);
+});
+
+test("monitor: a target failing while home is healthy goes down after 3 checks, not 2", async () => {
+  const srv = createServer((req, res) => {
+    res.writeHead(200);
+    res.end("{}");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const ok = `http://127.0.0.1:${srv.address().port}/x`;
+  const bad = "http://127.0.0.1:1/x";
+  const dir = tmp();
+  let { m, sent } = await runCycles({ home: ok, germany: ok, us: bad }, 2, dir);
+  assert.equal(m.state.get("us").down, false, "two failures are not enough");
+  assert.deepEqual(sent, []);
+  ({ m, sent } = await runCycles({ home: ok, germany: ok, us: bad }, 3));
+  srv.close();
+  assert.equal(m.state.get("us").down, true);
+  assert.ok(sent.some((t) => /US is down/.test(t)), "real outage still alerts");
 });

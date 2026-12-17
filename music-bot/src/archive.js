@@ -50,6 +50,13 @@ const BLOCKED_RE = /confirm you.?re not a bot|sign in to confirm|HTTP Error 429|
 // Age-restricted songs need a signed-in YouTube account, so retrying on
 // another server never helps either.
 const UNAVAILABLE_RE = /private video|has been removed|account associated with this video has been terminated|copyright claim|members-only|no longer available because|confirm your age|age-restricted|inappropriate for some users/i;
+// Not retried on THIS server for 30 days once yt-dlp said so (about 540 failed
+// runs a day asked YouTube again and again). Only this server skips: others
+// still try, because YouTube also says "Video unavailable" to a server it
+// distrusts. "Sign in to confirm you're not a bot" is never in here (BLOCKED_RE).
+export const PERMANENT_RE = /video unavailable|this video is not available|requested format is not available/i;
+export const DEAD_MS = 30 * 864e5;
+const DEAD_MAX = 100_000;
 const SERVER_REFUSED_RE = /video unavailable|this video is unavailable|not available in your country|uploader has not made this video available/i;
 
 /** YouTube / YouTube Music page URL → 11-char video id, or null. */
@@ -388,6 +395,14 @@ export class Archive {
     this.parallel = Math.max(1, Math.min(Number(this.parallel) || 1, 4));
     this.jobActive = 0;
     this.refusedIds = new Set();
+    this.deadFile = o.dir ? join(o.dir, "unavailable-ids.json") : null;
+    /** @type {Map<string, number>} video id -> when yt-dlp last said it is unavailable */
+    this.dead = new Map();
+    try {
+      for (const [id, at] of JSON.parse(readFileSync(this.deadFile, "utf8"))) this.dead.set(id, at);
+    } catch {
+      // none yet
+    }
     this.jobRuns = new Set();
     this.stallMs ??= STALL_MS;
     this.exitGraceMs ??= EXIT_GRACE_MS;
@@ -668,12 +683,63 @@ export class Archive {
     return true;
   }
 
+  /** True while [id] is remembered as unavailable on this server (30 days). */
+  isDead(id, now = Date.now()) {
+    const at = this.dead.get(id);
+    if (at === undefined) return false;
+    if (now - at > DEAD_MS) {
+      this.dead.delete(id);
+      return false;
+    }
+    return true;
+  }
+
+  markDead(id, now = Date.now()) {
+    if (this.dead.size >= DEAD_MAX) {
+      for (const [k, at] of this.dead) if (now - at > DEAD_MS) this.dead.delete(k);
+      if (this.dead.size >= DEAD_MAX) this.dead.delete(this.dead.keys().next().value);
+    }
+    this.dead.set(id, now);
+    if (!this.deadFile || this.deadSaving) return;
+    this.deadSaving = setTimeout(() => {
+      this.deadSaving = null;
+      try {
+        const tmp = `${this.deadFile}.tmp`;
+        writeFileSync(tmp, JSON.stringify([...this.dead]));
+        renameSync(tmp, this.deadFile);
+      } catch {
+        // kept in memory
+      }
+    }, 5_000);
+    this.deadSaving.unref?.();
+  }
+
   /**
    * Downloads [id] from YouTube to the cache (one request), streaming it to
    * the listener when there is one, then queues the upload. The download
    * finishes even if the listener skips.
    */
   download(id, pageUrl, { req = null, res = null } = {}) {
+    if (this.isDead(id)) {
+      // yt-dlp already said no here: no new run, same answer as that failure
+      // (peers take over, as for a refusal in this server's country).
+      const last = "Video unavailable (remembered, not asked again)";
+      this.lastRefused = true;
+      this.refusedIds.add(id);
+      return Promise.resolve(this.home.failed(id, this.serverId, last, { blocked: true, unavailable: false, refused: true }))
+        .catch(() => undefined)
+        .then(async () => {
+          if (res && !res.headersSent) {
+            const hopped = req?.headers?.["x-mp-hop"] !== "1" && (await this.proxyToPeer(req, res, pageUrl, ""));
+            if (!hopped && !res.headersSent) {
+              res.mpError = last;
+              res.writeHead(502, { "Content-Type": "application/json", "X-MP-Source": `youtube:${this.serverId}:failed` });
+              res.end(JSON.stringify({ error: last }));
+            }
+          }
+          return false;
+        });
+    }
     this.inflight.add(id);
     const tmp = this.cache.tmpPath(id);
     const metaFile = `${tmp}.json`;
@@ -782,6 +848,7 @@ export class Archive {
       const unavailable = ageGate || (!blocked && UNAVAILABLE_RE.test(stderr));
       // Refused on this server only: skip this server for the song, no cooldown.
       const refusedHere = !blocked && !unavailable && SERVER_REFUSED_RE.test(stderr);
+      if (!blocked && PERMANENT_RE.test(stderr)) this.markDead(id);
       this.lastRefused = refusedHere;
       if (refusedHere) this.refusedIds.add(id); // per song: downloads may run side by side
       if (blocked) {

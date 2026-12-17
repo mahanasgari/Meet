@@ -8,7 +8,30 @@ import { runProbes } from "./probes.js";
 
 const CHECK_MS = 2 * 60_000;
 const KEEP_DAYS = 30;
-const DOWN_AFTER = 2; // failed checks in a row before "down"
+const DOWN_AFTER = 3; // failed checks in a row before "down"
+const HEALTH_TIMEOUT_MS = 25_000;
+const LATE_MS = 20_000; // a check cycle starting this much late: home itself was stalled
+const LAG_MS = 8_000; // the event loop stood still this long during a cycle
+/** Targets served by this very process (the monitor runs inside home). */
+const HOME_IDS = new Set(["home", "germany", "germany-cloudflare"]);
+export const isHomeGroup = (t) => t?.role === "home" || HOME_IDS.has(t?.id);
+
+/**
+ * Was this check cycle spoiled by home's own stall (pure, for tests)?
+ * lateMs: how late the cycle started; lagMs: worst event-loop delay seen during
+ * it; results: [{id, role, ok}] health results of every target.
+ * Returns {skipAll, skipOthers, reason}: skipAll = no failure counts this
+ * cycle; skipOthers = failures of targets outside the home group don't count
+ * (home, germany and germany-cloudflare all failed at once = home was frozen,
+ * not everyone else down). A home-group target failing alone still counts.
+ */
+export function cycleVerdict({ lateMs = 0, lagMs = 0, results = [] } = {}) {
+  if (lateMs > LATE_MS) return { skipAll: true, skipOthers: true, reason: `check started ${Math.round(lateMs / 1000)} s late` };
+  if (lagMs > LAG_MS) return { skipAll: true, skipOthers: true, reason: `event loop stood still ${Math.round(lagMs / 1000)} s` };
+  const home = results.filter(isHomeGroup);
+  if (home.length && home.every((r) => !r.ok)) return { skipAll: false, skipOthers: true, reason: "home targets all failed together" };
+  return { skipAll: false, skipOthers: false, reason: null };
+}
 const dayKey = (t) => new Date(t).toISOString().slice(0, 10);
 
 /** An Iran edge server (label "Iran", "Iran (storage)"): nginx, no music bot. */
@@ -199,19 +222,46 @@ export class Monitor {
   async checkAll() {
     if (this.running) return;
     this.running = true;
+    const started = Date.now();
+    // Late = the timer fired long after it was due (this process was frozen).
+    const lateMs = this.lastDue ? started - this.lastDue : 0;
+    this.lastDue = started + CHECK_MS;
+    let lagMs = 0;
+    let tick = Date.now();
+    const lagTimer = setInterval(() => {
+      const n = Date.now();
+      lagMs = Math.max(lagMs, n - tick - 1000);
+      tick = n;
+    }, 1000);
+    lagTimer.unref();
     try {
       const targets = this.targets();
-      await Promise.all(targets.map((t) => this.checkOne(t).catch(() => undefined)));
+      const results = new Map();
+      let settle;
+      const verdict = new Promise((r) => (settle = r));
+      const report = (t, ok) => {
+        if (results.has(t.id)) return;
+        results.set(t.id, { id: t.id, role: t.role, ok });
+        if (results.size >= targets.length) {
+          settle(cycleVerdict({ lateMs, lagMs: Math.max(lagMs, Date.now() - tick - 1000), results: [...results.values()] }));
+        }
+      };
+      const ctx = { verdict, report };
+      if (!targets.length) settle(cycleVerdict({ lateMs, lagMs }));
+      await Promise.all(targets.map((t) => this.checkOne(t, ctx).catch(() => undefined).finally(() => report(t, false))));
+      const v = await verdict;
+      if (v.skipAll || v.skipOthers) console.error(`[monitor] home stalled: ${v.reason}; failed checks not counted`);
       // A server taken off servers.json leaves the panel and the bot.
       const ids = new Set(targets.map((t) => t.id));
       for (const id of [...this.state.keys()]) if (!ids.has(id)) this.state.delete(id);
       this.prune();
     } finally {
+      clearInterval(lagTimer);
       this.running = false;
     }
   }
 
-  async checkOne(t) {
+  async checkOne(t, ctx = null) {
     const now = Date.now();
     const prev = this.state.get(t.id) || { fails: 0, down: false, downSince: null };
     const cur = {
@@ -228,7 +278,7 @@ export class Monitor {
     const healthUrl = t.role === "service" ? t.url : `${t.url}/health`;
     const t0 = Date.now();
     try {
-      const r = await fetch(healthUrl, { signal: AbortSignal.timeout(15_000), redirect: "follow" });
+      const r = await fetch(healthUrl, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS), redirect: "follow" });
       cur.ms = Date.now() - t0;
       cur.ok = r.ok;
       cur.error = r.ok ? null : `HTTP ${r.status}`;
@@ -238,6 +288,7 @@ export class Monitor {
       cur.ok = false;
       cur.error = e?.name === "TimeoutError" ? "timeout" : String(e?.cause?.code || e?.message || e).slice(0, 80);
     }
+    ctx?.report(t, cur.ok);
     if (t.role === "home") {
       cur.raw = this.localStats();
       fresh = true;
@@ -270,9 +321,22 @@ export class Monitor {
         // keep the last stats
       }
     }
-    cur.fails = cur.ok ? 0 : prev.fails + 1;
-    cur.down = cur.ok ? false : prev.down || cur.fails >= DOWN_AFTER;
-    cur.downSince = cur.down ? prev.downSince || cur.checkedAt : null;
+    // A cycle spoiled by home's own stall must not count against anyone.
+    const v = ctx ? await ctx.verdict : null;
+    const skip = !cur.ok && v && (v.skipAll || (v.skipOthers && !isHomeGroup(t)));
+    if (skip) {
+      cur.ok = prev.ok ?? true; // keep what was known
+      cur.error = prev.error ?? null;
+      cur.ms = prev.ms ?? null;
+      cur.fails = prev.fails;
+      cur.down = prev.down;
+      cur.downSince = prev.downSince;
+      cur.stalledSkip = true;
+    } else {
+      cur.fails = cur.ok ? 0 : prev.fails + 1;
+      cur.down = cur.ok ? false : prev.down || cur.fails >= DOWN_AFTER;
+    }
+    if (!skip) cur.downSince = cur.down ? prev.downSince || cur.checkedAt : null;
     const yt = cur.raw?.metrics?.yt || [];
     // Two failed self-tests in a row = blocked; one success = fine again.
     if (yt.length) {
@@ -285,7 +349,8 @@ export class Monitor {
       for (const a of res.alerts) await this.alert(a.level, t.id, a.text);
     }
     this.state.set(t.id, cur);
-    appendFileSync(join(this.dir, `${dayKey(now)}.jsonl`), `${JSON.stringify([now, t.id, cur.ok ? 1 : 0, cur.ms])}\n`);
+    // A skipped (stalled) check is left out of the history: no false red bar.
+    if (!skip) appendFileSync(join(this.dir, `${dayKey(now)}.jsonl`), `${JSON.stringify([now, t.id, cur.ok ? 1 : 0, cur.ms])}\n`);
     for (const a of nextAlerts(prev, cur, t.label)) await this.alert(a.level, t.id, a.text);
     this.maybeProbe(t, cur);
   }

@@ -738,3 +738,23 @@ test("drainOrClose leaves no listeners behind, however many waits", async () => 
   await gone;
   assert.equal(res.listenerCount("drain"), 0);
 });
+
+test("a song yt-dlp called unavailable is not run again for 30 days (this server only); bot checks are not remembered", async () => {
+  const dir = tmpDir();
+  const home = fakeHome();
+  const log = join(dir, "runs.txt");
+  const bin = fakeYtdlp(dir, `echo run >> ${log}\necho "ERROR: [youtube] ${ID}: Video unavailable" >&2\nexit 1`);
+  const archive = makeArchive({ dir, home, ytdlpBin: bin });
+  assert.equal(await archive.download(ID, PAGE), false);
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1);
+  assert.equal(archive.isDead(ID), true);
+  assert.equal(await archive.download(ID, PAGE), false);
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1, "no second yt-dlp run");
+  assert.ok(home.calls.filter((c) => c[0] === "failed").length >= 2, "home still told, so peers take over");
+  assert.equal(archive.isDead(ID, Date.now() + 31 * 864e5), false, "forgotten after 30 days");
+
+  const bot = fakeYtdlp(dir, `echo run >> ${log}\necho "ERROR: Sign in to confirm you're not a bot" >&2\nexit 1`);
+  const a2 = makeArchive({ dir: tmpDir(), home: fakeHome(), ytdlpBin: bot });
+  await a2.download(ID, PAGE);
+  assert.equal(a2.isDead(ID), false);
+});

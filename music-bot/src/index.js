@@ -84,6 +84,7 @@ import { downloadVideo, needsVideo, pickOfficialVideo, serveFileRange, serveVide
 import { DiskCache } from "./disk_cache.js";
 import { TgStore } from "./tg_store.js";
 import { BaleStore, BALE_MAX_DOWNLOAD_BYTES } from "./bale_store.js";
+import { UpstreamCache, stableJson } from "./upstream_cache.js";
 import {
   InviteStore,
   RateLimiter,
@@ -1537,7 +1538,7 @@ function songLinkAllowed(req) {
 // "prefetch" jobs, so real plays always go first and the per-server hourly
 // download budget (ARCHIVE_JOBS_PER_HOUR) keeps YouTube happy.
 if (recommender) {
-  const seedFromGraph = () => {
+  const seedFromGraph = async () => {
     try {
       const want = new Set();
       for (const u of recommender.users()) {
@@ -1549,12 +1550,22 @@ if (recommender) {
       for (const { video_id } of top) {
         for (const x of recommender.similarTo(video_id, { limit: 10 })) if (!x.archived) want.add(x.videoId);
       }
-      // Up next of every archived song: what autoplay picks after them.
-      const upNext = catalog.db
-        .prepare(`SELECT r.related_id id FROM related r LEFT JOIN songs s ON s.video_id=r.related_id
-          WHERE r.kind='next' AND r.rank < 5 AND s.video_id IS NULL
-          GROUP BY r.related_id ORDER BY COUNT(*) DESC LIMIT 300`)
-        .all();
+      // Up next of every archived song: what autoplay picks after them. A
+      // scan of every "next" edge (up to 100 s), so it runs on a worker
+      // thread with its own read-only connection, not on the server's.
+      const upNext = await new Promise((resolve) => {
+        const w = new Worker(new URL("./heavy_query_worker.js", import.meta.url), {
+          workerData: {
+            file: joinPath(SHARES, "catalog", "catalog.db"),
+            sql: `SELECT r.related_id id FROM related r LEFT JOIN songs s ON s.video_id=r.related_id
+              WHERE r.kind='next' AND r.rank < 5 AND s.video_id IS NULL
+              GROUP BY r.related_id ORDER BY COUNT(*) DESC LIMIT 300`,
+          },
+          resourceLimits: { maxOldGenerationSizeMb: 128 },
+        });
+        w.once("message", (m) => resolve(m.ok ? m.rows : (console.error("[archive] graph seed:", m.error), [])));
+        w.once("error", (e) => (console.error("[archive] graph seed:", e.message), resolve([])));
+      });
       for (const { id } of upNext) want.add(id);
       const ids = [...want].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 600);
       const n = catalog.enqueue(ids, "prefetch");
@@ -4088,8 +4099,8 @@ function findContinuation(node) {
 }
 
 /** JSON reply, gzip-compressed when the client accepts it (≈10× smaller). */
-function sendMaybeGzip(req, res, status, text) {
-  const headers = { "Content-Type": "application/json" };
+function sendMaybeGzip(req, res, status, text, extra = {}) {
+  const headers = { "Content-Type": "application/json", ...extra };
   if (/\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
     const body = gzipSync(text);
     res.writeHead(status, { ...headers, "Content-Encoding": "gzip", "Content-Length": body.length });
@@ -4098,6 +4109,36 @@ function sendMaybeGzip(req, res, status, text) {
   }
   res.writeHead(status, headers);
   res.end(text);
+}
+
+/**
+ * Answers from YouTube (search, anonymous innertube, thumbnails) kept briefly:
+ * identical calls share one upstream request, stale answers are served while
+ * refreshing, and failures are remembered for 30 s. Never used for calls that
+ * carry a listener's YouTube session (see ytmIsSignedIn).
+ */
+const upstreamCache = new UpstreamCache({ maxEntries: 2000, maxBytes: 40 * 1024 * 1024 });
+setInterval(() => {
+  const line = upstreamCache.summary();
+  if (line) console.log(line);
+}, 10 * 60_000).unref();
+
+/** Per-endpoint TTLs for anonymous /ytm/* calls. `player` is never cached. */
+const YTM_CACHE_TTL_MS = {
+  browse: 30 * 60_000,
+  next: 10 * 60_000,
+  search: 10 * 60_000,
+  "music/get_search_suggestions": 10 * 60_000,
+};
+
+/** A signed-in call: MiniPlayer sends the session as X-YT-Cookie / X-YT-Auth
+ *  (plain or -B64); X-Goog-Visitor-Id is only sent with a session too. Any of
+ *  them means "this listener's own account": never cached or shared. */
+function ytmIsSignedIn(req) {
+  for (const k of ["x-yt-cookie", "x-yt-cookie-b64", "x-yt-auth", "x-yt-auth-b64", "x-goog-visitor-id", "cookie"]) {
+    if (req.headers[k]) return true;
+  }
+  return false;
 }
 
 /** Innertube calls MiniPlayer may relay with the listener's own session. */
@@ -6454,15 +6495,30 @@ const server = http.createServer(async (req, res) => {
           : "video";
       // Songs: YouTube first; if it fails or takes over 6 s, our own
       // catalog answers (search used to break whenever YouTube did).
-      const { results, source } =
-        type === "song" || type === "video"
-          ? await withCatalogFallback(
-              () => (type === "song" ? searchYouTubeMusicSongs(q, { limit, offset }) : searchYouTube(q, { limit, offset, type })),
-              q,
-              limit,
-              offset,
-            )
-          : { results: await searchYouTube(q, { limit, offset, type }), source: "youtube" };
+      const runSearch = async () => {
+        const out =
+          type === "song" || type === "video"
+            ? await withCatalogFallback(
+                () => (type === "song" ? searchYouTubeMusicSongs(q, { limit, offset }) : searchYouTube(q, { limit, offset, type })),
+                q,
+                limit,
+                offset,
+              )
+            : { results: await searchYouTube(q, { limit, offset, type }), source: "youtube" };
+        // A catalog answer (YouTube was down/slow) is not kept: retry YouTube next time.
+        return { value: out, bytes: JSON.stringify(out).length, cache: out.source === "youtube" };
+      };
+      const searchKey = [q.trim().replace(/\s+/g, " ").toLowerCase(), type, limit, offset, url.searchParams.get("lang") || ""].join("|");
+      let cached;
+      try {
+        cached = await upstreamCache.get(`search|${searchKey}`, runSearch, { ttlMs: 10 * 60_000, route: "search" });
+      } catch (e) {
+        // A remembered failure (30 s): answer from the catalog rather than error.
+        const results = catalogSearch(q, limit, offset);
+        cached = { value: { results, source: "catalog" }, state: "NEG" };
+      }
+      res.setHeader("X-MP-Cache", cached.state);
+      const { results, source } = cached.value;
       sendJson(res, 200, {
         results,
         source,
@@ -6545,6 +6601,7 @@ const server = http.createServer(async (req, res) => {
         // request instead of several with long continuation tokens.
         const pages = Math.min(Number(url.searchParams.get("pages") || 0), 8);
         const skip = Math.min(Number(url.searchParams.get("skip") || 0), pages);
+        const compute = async () => {
         let status;
         let text;
         if (ytmMatch[1] === "browse" && pages > 0) {
@@ -6568,7 +6625,38 @@ const server = http.createServer(async (req, res) => {
           status = r.status;
           text = await r.text();
         }
-        sendMaybeGzip(req, res, status, text);
+        return { status, text };
+        };
+        // Cache ONLY anonymous calls of the listed endpoints (never a listener's session).
+        const ttlMs = YTM_CACHE_TTL_MS[ytmMatch[1]];
+        let status;
+        let text;
+        let cacheState = "BYPASS";
+        if (ttlMs && !ytmIsSignedIn(req)) {
+          const key = `ytm|${ytmMatch[1]}|${pages}|${skip}|${stableJson(body)}`;
+          try {
+            const r = await upstreamCache.get(
+              key,
+              async () => {
+                const out = await compute();
+                // Throttling / outages are remembered (30 s) and replayed; other
+                // non-200 answers are passed through without being stored.
+                if (out.status >= 500 || out.status === 429) throw Object.assign(new Error("ytm_status"), { ytm: out });
+                return { value: out, bytes: Buffer.byteLength(out.text), cache: out.status === 200 };
+              },
+              { ttlMs, route: `ytm/${ytmMatch[1]}` },
+            );
+            ({ status, text } = r.value);
+            cacheState = r.state;
+          } catch (e) {
+            if (!e?.ytm) throw e;
+            ({ status, text } = e.ytm);
+            cacheState = "MISS";
+          }
+        } else {
+          ({ status, text } = await compute());
+        }
+        sendMaybeGzip(req, res, status, text, { "X-MP-Cache": cacheState });
         // The artist crawl borrowing this server (X-MP-Crawl) is no listener: it
         // queued ~80k "interest" songs a day ahead of what friends opened.
         if (status === 200 && archive && req.headers["x-mp-crawl"] !== "1") setImmediate(() => queueInterest(ytmMatch[1], body, text));
@@ -6798,12 +6886,24 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (url.searchParams.get("hd") === "1") {
-        const body = await hdThumb(id).catch(() => null);
+        const hd = await upstreamCache
+          .get(
+            `thumb|${id}|hd`,
+            async () => {
+              const b = await hdThumb(id);
+              if (!b) throw new Error("thumb_not_found");
+              return { value: b, bytes: b.length };
+            },
+            { ttlMs: 24 * 3600_000, route: "thumb", maxEntryBytes: 300 * 1024 },
+          )
+          .catch(() => null);
+        const body = hd?.value;
         if (body) {
           res.writeHead(200, {
             "Content-Type": "image/jpeg",
             "Content-Length": body.length,
             "Cache-Control": "public, max-age=604800, immutable",
+            "X-MP-Cache": hd.state,
           });
           res.end(body);
         } else {
@@ -6811,26 +6911,38 @@ const server = http.createServer(async (req, res) => {
         }
         return;
       }
-      for (const name of ["hqdefault", "mqdefault", "default"]) {
-        try {
-          const upstream = await fetch(
-            `https://i.ytimg.com/vi/${id}/${name}.jpg`,
-            { signal: AbortSignal.timeout(10_000) },
-          );
-          if (!upstream.ok) continue;
-          const body = Buffer.from(await upstream.arrayBuffer());
-          res.writeHead(200, {
-            "Content-Type": upstream.headers.get("content-type") || "image/jpeg",
-            "Content-Length": body.length,
-            "Cache-Control": "public, max-age=604800, immutable",
-          });
-          res.end(body);
-          return;
-        } catch {
-          // try the next size
+      const loadThumb = async () => {
+        for (const name of ["hqdefault", "mqdefault", "default"]) {
+          try {
+            const upstream = await fetch(
+              `https://i.ytimg.com/vi/${id}/${name}.jpg`,
+              { signal: AbortSignal.timeout(10_000) },
+            );
+            if (!upstream.ok) continue;
+            const body = Buffer.from(await upstream.arrayBuffer());
+            return { value: { body, type: upstream.headers.get("content-type") || "image/jpeg" }, bytes: body.length };
+          } catch {
+            // try the next size
+          }
         }
+        throw new Error("thumb_not_found");
+      };
+      try {
+        const { value, state } = await upstreamCache.get(`thumb|${id}|sd`, loadThumb, {
+          ttlMs: 24 * 3600_000,
+          route: "thumb",
+          maxEntryBytes: 300 * 1024,
+        });
+        res.writeHead(200, {
+          "Content-Type": value.type,
+          "Content-Length": value.body.length,
+          "Cache-Control": "public, max-age=604800, immutable",
+          "X-MP-Cache": state,
+        });
+        res.end(value.body);
+      } catch {
+        sendJson(res, 404, { error: "thumb_not_found" });
       }
-      sendJson(res, 404, { error: "thumb_not_found" });
       return;
     }
 

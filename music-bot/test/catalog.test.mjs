@@ -774,3 +774,67 @@ test("baleBacklog: whole archive oldest first, cursor passes over a failing song
   assert.deepEqual(rest.map((x) => x.videoId), ["bbbbbbbbbb4"], "copied and too-big songs are skipped");
   c.close();
 });
+
+test("baleBacklog: a finished walk is not repeated from the start (late songs still found)", () => {
+  const c = new Catalog(tmp());
+  const old = Date.now() - 5 * DAY;
+  c.stored("cccccccccc1", { title: "1", msgId: 1, size: 1_000_000 }, old);
+  c.markBackupIn("song", "cccccccccc1", "bale:2", 9, old, { fileId: "f", size: 1 });
+  assert.deepEqual(c.baleBacklog("bale:2", 5, 20 << 20, null), []);
+  // The old song would show up if the walk restarted at the beginning: un-copy it.
+  c.db.exec("DELETE FROM backups");
+  assert.deepEqual(c.baleBacklog("bale:2", 5, 20 << 20, null), [], "second walk starts after the first empty one");
+  const now = Date.now();
+  c.stored("cccccccccc2", { title: "2", msgId: 2, size: 1_000_000 }, now);
+  assert.deepEqual(c.baleBacklog("bale:2", 5, 20 << 20, null).map((x) => x.videoId), ["cccccccccc2"]);
+  c.close();
+});
+
+test("nextJobs: reading the queue tier by tier (jobs_queued_prio) gives the same order", () => {
+  const plain = open();
+  const fast = open();
+  assert.equal(fast.ensureJobPrioIndex(), true);
+  for (const c of [plain, fast]) {
+    c.enqueue(["p1"], "prefetch", NOW);
+    c.enqueue(["i1", "i2"], "interest", NOW + 1);
+    c.enqueue(["i3"], "interest", NOW + 5);
+    c.enqueue(["n1"], "next", NOW + 2);
+    c.claim("r1", "s9", NOW + 3);
+    c.failed("r1", "s9", "x", {}, NOW + 3);
+    c.claim("pl", "s9", NOW + 4);
+    c.failed("pl", "s9", "x", {}, NOW + 4);
+    c.enqueue(["p2"], "prefetch", NOW + 6);
+  }
+  const t = NOW + HOUR;
+  for (const lim of [2, 3, 10]) {
+    assert.deepEqual(fast.nextJobs("s1", lim, t), plain.nextJobs("s1", lim, t));
+  }
+  // urgent only: no interest or prefetch
+  for (const c of [plain, fast]) c.enqueue(["u1"], "next", NOW + 7);
+  assert.deepEqual(fast.nextJobs("s1", 5, t + 1, { urgentOnly: true }), plain.nextJobs("s1", 5, t + 1, { urgentOnly: true }));
+  plain.close();
+  fast.close();
+});
+
+test("slow-query rewrites: archivedIds, missingMeta, track count, nextVideoMatches walk, played tiers", () => {
+  const c = new Catalog(tmp());
+  const T = Date.now() - HOUR;
+  c.stored("dddddddddd1", { title: "A", msgId: 1, size: 1, sourceKind: "ytm_track" }, T);
+  c.stored("dddddddddd2", { title: "B", msgId: 2, size: 1 }, T + 1);
+  c.claim("dddddddddd3", "s1", T); // pending, not stored
+  assert.deepEqual(c.archivedIds(["dddddddddd1", "dddddddddd2", "dddddddddd3", "zzzzzzzzzzz"]).sort(), ["dddddddddd1", "dddddddddd2"]);
+  assert.ok(c.missingMeta(10).includes("dddddddddd2"));
+  assert.ok(!c.missingMeta(10).includes("dddddddddd1"));
+  assert.ok(c.artistPageStats().songs >= 0);
+  // walk finds the unmatched ytm_track song without the played index
+  assert.deepEqual(c.nextVideoMatches(5), c.db.prepare("SELECT video_id FROM songs WHERE source_kind='ytm_track'").all().map((r) => r.video_id));
+  // played tiers appear once the background index exists
+  assert.deepEqual(c.nextLastfmTracks(5).map((x) => x.videoId).includes("dddddddddd1"), true, "cursor still reaches it");
+  assert.equal(c.ensureIndex("songs_played"), true);
+  c.db.prepare("UPDATE songs SET plays=3 WHERE video_id='dddddddddd1'").run();
+  assert.equal(c.nextLastfmTracks(1)[0].videoId, "dddddddddd1");
+  assert.equal(c.nextVideoMatches(1)[0], "dddddddddd1");
+  assert.equal(c.nextSpotifyTracks(1)[0].videoId, "dddddddddd1");
+  assert.equal(c.ensureIndex("artists_failed"), true);
+  c.close();
+});

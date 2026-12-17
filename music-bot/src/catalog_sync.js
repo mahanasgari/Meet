@@ -227,15 +227,36 @@ export function decodeRows(buf) {
   return rows;
 }
 
+const BACKOFF_BASE_MS = 30_000;
+const BACKOFF_MAX_MS = 30 * 60_000;
+/** Wait after the [n]th failure in a row: 30 s, 1 min, 2 min ... up to 30 min. */
+export const backoffMs = (n) => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, Math.min(n, 20) - 1));
+
+const backoffs = new WeakMap(); // feed -> Map("name|origin" -> {fails, until, reported})
+function peerBackoff(feed, name, origin) {
+  let m = backoffs.get(feed);
+  if (!m) backoffs.set(feed, (m = new Map()));
+  const k = `${name}|${origin}`;
+  let b = m.get(k);
+  if (!b) m.set(k, (b = { fails: 0, until: 0, reported: null }));
+  return b;
+}
+
 /**
  * Keeps this catalog in step with [peers] ({origin, url}): asks each for
  * its changes after the position held here and applies them. One round per
  * call; quiet about peers that don't answer (they're caught up later).
  */
-export async function pullOnce(feed, peers, { fetchImpl = fetch, token, timeoutMs = 20_000, maxRounds = 20, name = "catalog", onApplied } = {}) {
+export async function pullOnce(feed, peers, { fetchImpl = fetch, token, timeoutMs = 20_000, maxRounds = 20, name = "catalog", onApplied, now = Date.now, log = console, backoff = true } = {}) {
   const result = {};
   for (const p of peers) {
     if (p.origin === feed.origin) continue;
+    const bo = backoff ? peerBackoff(feed, name, p.origin) : null;
+    if (bo?.until > now()) {
+      // Failed repeatedly: left alone until its backoff ends (same error as reported before).
+      result[p.origin] = { error: bo.reported, applied: 0, backoff: true };
+      continue;
+    }
     let applied = 0;
     try {
       for (let round = 0; round < maxRounds; round++) {
@@ -263,8 +284,23 @@ export async function pullOnce(feed, peers, { fetchImpl = fetch, token, timeoutM
         if (r.headers.get("x-sync-more") !== "1") break;
       }
       result[p.origin] ??= { applied, at: syncPosition(feed.db, p.origin) };
+      if (bo && !result[p.origin].error && bo.fails) {
+        log.log?.(`[sync] ${name} from ${p.origin}: answering again after ${bo.fails} failed tries`);
+        bo.fails = 0;
+        bo.until = 0;
+        bo.reported = null;
+      }
     } catch (e) {
-      result[p.origin] = { error: String(e?.message || e).slice(0, 120), applied };
+      const msg = String(e?.message || e).slice(0, 120);
+      if (bo) {
+        bo.fails++;
+        bo.reported ??= msg;
+        const wait = backoffMs(bo.fails);
+        bo.until = now() + wait;
+        // One line per backoff step (the wait doubles, so a dead peer is a few lines an hour).
+        log.error?.(`[sync] ${name} from ${p.origin}: ${msg} (failed ${bo.fails}x in a row, next try in ${Math.round(wait / 1000)} s)`);
+      }
+      result[p.origin] = { error: bo?.reported ?? msg, applied };
     }
   }
   return result;

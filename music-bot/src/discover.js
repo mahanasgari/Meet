@@ -35,8 +35,25 @@ function rowOut(r, { dateKind, at, extra = {} } = {}) {
  * Prefers Spotify release_date when present; otherwise stored_at as "stored"
  * (catalog arrival), never labeled as a release.
  */
-export function discoverNew(catalog, { limit = 40, lang = null, maxAgeMs = 90 * DAY, now = Date.now() } = {}) {
+const NEW_TTL_MS = 30 * 60_000;
+const newCache = new WeakMap(); // catalog -> Map(key -> {at, items})
+
+export function discoverNew(catalog, opts = {}) {
   if (!catalog?.db) return [];
+  // The query ranks every stored song (13 s on home): the answer is reused for
+  // half an hour. An explicit [now] (tests) bypasses the cache.
+  if (opts.now !== undefined) return discoverNewUncached(catalog, opts);
+  let m = newCache.get(catalog);
+  if (!m) newCache.set(catalog, (m = new Map()));
+  const key = `${opts.limit ?? 40}|${opts.lang ?? ""}|${opts.maxAgeMs ?? ""}`;
+  const hit = m.get(key);
+  if (hit && Date.now() - hit.at < NEW_TTL_MS) return hit.items;
+  const items = discoverNewUncached(catalog, opts);
+  m.set(key, { at: Date.now(), items });
+  return items;
+}
+
+function discoverNewUncached(catalog, { limit = 40, lang = null, maxAgeMs = 90 * DAY, now = Date.now() } = {}) {
   const since = now - maxAgeMs;
   const rows = catalog.db
     .prepare(

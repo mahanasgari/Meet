@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const KEEP_DAYS = 30;
+const SAVE_ERROR_LOG_MS = 3600_000;
 
 /** Dashboard route group for a request path. */
 export function routeKey(pathname) {
@@ -105,14 +106,23 @@ export class Metrics {
     }
   }
 
-  save() {
+  save(now = Date.now()) {
     if (!this.dirty) return;
-    this.prune();
-    mkdirSync(this.dir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data));
-    renameSync(tmp, this.file);
-    this.dirty = false;
+    try {
+      this.prune();
+      mkdirSync(this.dir, { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.data));
+      renameSync(tmp, this.file);
+      this.dirty = false;
+    } catch (e) {
+      // A full disk (ENOSPC) must not crash the server: keep the numbers in
+      // memory (still dirty, retried next save) and say so once an hour.
+      if (!this.lastSaveError || now - this.lastSaveError >= SAVE_ERROR_LOG_MS) {
+        this.lastSaveError = now;
+        console.error(`metrics save ${e?.code || ""} ${e?.message || e}`.trim());
+      }
+    }
   }
 
   /** What /admin/stats returns (visitor ids reduced to counts). */

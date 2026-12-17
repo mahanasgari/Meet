@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -167,4 +167,28 @@ test("saved file holds no raw IPs", () => {
   m.updateCheck("203.0.113.7", Date.now());
   m.save();
   assert.ok(!readFileSync(join(dir, "metrics.json"), "utf8").includes("203.0.113.7"));
+});
+
+test("save survives a write error (ENOSPC), keeps the data and logs once an hour", () => {
+  const dir = mkdtempSync(join(tmpdir(), "met-"));
+  const m = new Metrics(dir);
+  m.record("audio", 200, 10, NOW);
+  // A directory where the temp file goes makes the write fail.
+  mkdirSync(`${m.file}.tmp`);
+  const logged = [];
+  const orig = console.error;
+  console.error = (...a) => logged.push(a.join(" "));
+  try {
+    assert.doesNotThrow(() => m.save(NOW));
+    assert.doesNotThrow(() => m.save(NOW + 60_000));
+    assert.equal(logged.length, 1, "once, not on every try");
+    assert.ok(m.dirty, "still dirty: retried later");
+    assert.doesNotThrow(() => m.save(NOW + 3600_000 + 1));
+    assert.equal(logged.length, 2, "again after an hour");
+  } finally {
+    console.error = orig;
+  }
+  rmSync(`${m.file}.tmp`, { recursive: true });
+  m.save(NOW + 7200_000);
+  assert.equal(m.dirty, false);
 });

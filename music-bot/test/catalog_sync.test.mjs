@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Catalog } from "../src/catalog.js";
-import { ChangeFeed, decodeRows, encodeRows, pullOnce, syncPosition, syncPositions, syncTables } from "../src/catalog_sync.js";
+import { ChangeFeed, decodeRows, encodeRows, backoffMs, pullOnce, syncPosition, syncPositions, syncTables } from "../src/catalog_sync.js";
 
 const NOW = Date.UTC(2026, 10, 11, 12);
 const dir = () => mkdtempSync(join(tmpdir(), "csync-"));
@@ -147,4 +147,51 @@ test("home down: a mirror writes into its own copy, and that reaches home later"
   ship(de, home);
   assert.equal(home.c.lookup("song0000009").msgId, 9);
   assert.equal(home.c.videoLookup("song0000009").msgId, 99);
+});
+
+test("pullOnce backs off a peer that keeps failing, logs once per step, and recovers", async () => {
+  const d = dir();
+  const home = node(d, "home");
+  const de = node(d, "germany");
+  home.c.stored("song0000001", { msgId: 1 }, NOW);
+  home.feed.flush(NOW);
+  let down = true;
+  let asked = 0;
+  const fetchImpl = async (url) => {
+    asked++;
+    if (down) throw new Error(`fail ${asked}`);
+    const since = Number(new URL(url).searchParams.get("since"));
+    return new Response(encodeRows(home.feed.read(since, { maxRows: 10 })), { headers: { "x-sync-origin": "home", "x-sync-more": "0" } });
+  };
+  const lines = [];
+  const log = { error: (m) => lines.push(m), log: (m) => lines.push(m) };
+  let t = 1_000_000;
+  const opts = { fetchImpl, token: "t", log, now: () => t };
+  const peers = [{ origin: "home", url: "http://home" }];
+  let r = await pullOnce(de.feed, peers, opts);
+  assert.equal(asked, 1);
+  assert.equal(r.home.error, "fail 1");
+  r = await pullOnce(de.feed, peers, opts); // inside the 30 s wait: not asked
+  assert.equal(asked, 1);
+  assert.equal(r.home.error, "fail 1", "same error text, so the caller logs nothing new");
+  t += 31_000;
+  await pullOnce(de.feed, peers, opts);
+  assert.equal(asked, 2);
+  t += 30_000; // 2nd wait is 60 s
+  await pullOnce(de.feed, peers, opts);
+  assert.equal(asked, 2);
+  t += 31_000;
+  r = await pullOnce(de.feed, peers, opts);
+  assert.equal(asked, 3);
+  assert.equal(lines.length, 3, "one line per failed try, none while waiting");
+  assert.match(lines[2], /failed 3x/);
+  assert.equal(backoffMs(1), 30_000);
+  assert.equal(backoffMs(2), 60_000);
+  assert.equal(backoffMs(30), 30 * 60_000, "capped at 30 min");
+  down = false;
+  t += 5 * 60_000;
+  r = await pullOnce(de.feed, peers, opts);
+  assert.equal(r.home.error, undefined);
+  assert.equal(de.c.lookup("song0000001").msgId, 1);
+  assert.match(lines.at(-1), /answering again/);
 });

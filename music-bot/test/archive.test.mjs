@@ -677,6 +677,25 @@ test("the stored index syncs from home in pages and comes back after a restart",
 });
 
 
+test("jobTick: spacing leaves room for the 5 s tick, so a high hourly cap is reachable (was 1 start per 20 s tick = 180/h)", async () => {
+  let n = 0;
+  const home = fakeHome({ nextJobs: async (_s, _n, opts) => (opts?.urgentOnly ? [] : [`aaaaaaaaaa${++n}`]) });
+  const archive = makeArchive({ home, jobsPerHour: 320, parallel: 2 });
+  archive.download = async () => true;
+  // Last start 3 s ago: due at 320/h (spacing 5.6 s minus one tick; it used to wait for the next 20 s tick).
+  archive.jobTimes = [Date.now() - 3000];
+  await archive.jobTick();
+  await archive.jobsIdle();
+  assert.equal(archive.jobTimes.length, 2);
+  // At 120/h the gap stays 10 s.
+  const slow = makeArchive({ home, jobsPerHour: 120, parallel: 2 });
+  slow.download = async () => true;
+  slow.jobTimes = [Date.now() - 3000];
+  await slow.jobTick();
+  await slow.jobsIdle();
+  assert.equal(slow.jobTimes.length, 1, "120/h keeps a 10 s gap");
+});
+
 test("jobTick: with parallel 2, two songs download side by side", async () => {
   let n = 0;
   const home = fakeHome({ nextJobs: async () => [`aaaaaaaaaa${++n}`] });

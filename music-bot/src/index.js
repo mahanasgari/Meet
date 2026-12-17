@@ -83,6 +83,7 @@ import { songMeta } from "./song_meta.js";
 import { downloadVideo, needsVideo, pickOfficialVideo, serveFileRange, serveVideoFromTelegram, videoCandidates, videoCaption, videoKind } from "./video.js";
 import { DiskCache } from "./disk_cache.js";
 import { TgStore } from "./tg_store.js";
+import { poolFromEnv } from "./tg_pool.js";
 import { BaleStore, BALE_MAX_DOWNLOAD_BYTES } from "./bale_store.js";
 import { UpstreamCache, stableJson } from "./upstream_cache.js";
 import {
@@ -579,6 +580,22 @@ tgBot?.startReports({
   weekly: async () => weeklyReport(weeklyReportCtx()),
 });
 
+// One store (TG_STORE_CHANNEL + TG_STORE_BOT_TOKEN), or a pool when
+// TG_STORE_TARGETS adds more channel+bot pairs (see tg_pool.js).
+function makeTgStore() {
+  const minUploadIntervalMs = Number(process.env.TG_UPLOAD_INTERVAL_MS) || 8000;
+  const primary = new TgStore({
+    apiId: Number(process.env.TG_API_ID),
+    apiHash: process.env.TG_API_HASH,
+    botToken: process.env.TG_STORE_BOT_TOKEN,
+    channelId: Number(process.env.TG_STORE_CHANNEL),
+    sessionFile: joinPath(SHARES, "archive", "tg.session"),
+    // Default 8s (was 12s). Override with TG_UPLOAD_INTERVAL_MS (per target).
+    minUploadIntervalMs,
+  });
+  return poolFromEnv({ primary, sessionDir: joinPath(SHARES, "archive"), minUploadIntervalMs }) || primary;
+}
+
 // --- Song archive (Telegram channel + catalog on the home server).
 const ARCHIVE_ON =
   process.env.ARCHIVE !== "0" &&
@@ -788,16 +805,7 @@ const archive = ARCHIVE_ON
   ? new Archive({
       serverId: process.env.ARCHIVE_SERVER_ID || (HOME_URL ? "worker" : "home"),
       home: new HomeLink({ catalog, replica, homeUrl: HOME_URL, token: MUSIC_API_TOKEN, peers: healthyPeers }),
-      tg: new TgStore({
-        apiId: Number(process.env.TG_API_ID),
-        apiHash: process.env.TG_API_HASH,
-        botToken: process.env.TG_STORE_BOT_TOKEN,
-        channelId: Number(process.env.TG_STORE_CHANNEL),
-        sessionFile: joinPath(SHARES, "archive", "tg.session"),
-        // Default 8s (was 12s): main channel only for now, so archive can
-        // push faster. Override with TG_UPLOAD_INTERVAL_MS.
-        minUploadIntervalMs: Number(process.env.TG_UPLOAD_INTERVAL_MS) || 8000,
-      }),
+      tg: makeTgStore(),
       bale: baleStore,
       cache: new DiskCache(joinPath(SHARES, "archive", "cache"), {
         maxBytes: (Number(process.env.ARCHIVE_CACHE_GB) || 3) * 1024 ** 3,
@@ -816,7 +824,7 @@ archive?.start();
 const uploads = catalog && archive
   ? new Uploads({
       dir: joinPath(SHARES, "uploads"),
-      store: { uploadAudio: (p, m) => archive.tg.uploadAudio(p, m), delete: (id) => archive.tg.delete(id) },
+      store: { uploadAudio: (p, m) => archive.tg.uploadAudio(p, m, { primaryOnly: true }), delete: (id) => archive.tg.delete(id) },
       ffmpeg: FFMPEG_BIN,
       ffprobe: process.env.FFPROBE_PATH || "ffprobe",
     })
@@ -885,7 +893,7 @@ if (catalog) {
         const info = songInfoFromYtdlp(j);
         const song = catalog.stored(id, info);
         if (song?.msgId && archive?.tg.ready) {
-          await archive.tg.editCaption(song.msgId, songCaption(id, { ...info, ...song, quality: info.quality, sourceKind: info.sourceKind })).catch((e) => console.error("[archive] caption:", e.message));
+          await archive.tg.editCaption(song.msgId, songCaption(id, { ...info, ...song, quality: info.quality, sourceKind: info.sourceKind }), song.chan).catch((e) => console.error("[archive] caption:", e.message));
         }
         await new Promise((r) => setTimeout(r, 15_000));
       }
@@ -1940,7 +1948,7 @@ if (catalog && archive && process.env.TG_BACKUP_ENABLE === "1") {
       for (const ch of channels) {
         for (const item of catalog.needsBackupIn(ch, 3)) {
           try {
-            const copy = await archive.tg.forwardTo(item.msgId, ch);
+            const copy = await archive.tg.forwardTo(item.msgId, ch, item.chan);
             catalog.markBackupIn(item.kind, item.videoId, ch, copy);
           } catch (e) {
             console.error(`[backup] ${ch}:`, e.message);

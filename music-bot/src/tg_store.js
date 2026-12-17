@@ -53,6 +53,7 @@ export class TgStore {
     this._uploadChain = Promise.resolve();
     this._lastUploadStart = 0;
     this._msgs = new Map();
+    this.floodUntil = 0;
   }
 
   get ready() { return this._ready; }
@@ -140,6 +141,7 @@ export class TgStore {
           const secs = floodSeconds(e);
           if (secs === null || attempt >= MAX_FLOOD_RETRIES) throw new Error(`upload failed: ${errText(e).slice(0, 120)}`);
           this.log.warn?.(`tg flood wait ${secs}s (attempt ${attempt + 1})`);
+          this.floodUntil = this.now() + secs * 1000 + this.floodPadMs; // a TgPool steers new songs elsewhere meanwhile
           await sleep(secs * 1000 + this.floodPadMs);
         }
       }
@@ -164,6 +166,7 @@ export class TgStore {
           const secs = floodSeconds(e);
           if (secs === null || attempt >= MAX_FLOOD_RETRIES) throw new Error(`${label} failed: ${errText(e).slice(0, 120)}`);
           this.log.warn?.(`tg flood wait ${secs}s (attempt ${attempt + 1})`);
+          this.floodUntil = this.now() + secs * 1000 + this.floodPadMs; // a TgPool steers new songs elsewhere meanwhile
           await sleep(secs * 1000 + this.floodPadMs);
         }
       }

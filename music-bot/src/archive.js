@@ -41,6 +41,8 @@ const WAIT_INFLIGHT_MS = 45_000;
 // started can hang on YouTube's connection for hours).
 const STALL_MS = 2 * 60_000;
 const MAX_REFUSED_PER_HOUR = 60;
+// How often background downloads are considered (each tick starts at most one per spacing).
+const JOB_TICK_MS = 5_000;
 // After yt-dlp exits, how long a leftover child may keep its output open.
 const EXIT_GRACE_MS = 5_000;
 const BLOCKED_RE = /confirm you.?re not a bot|sign in to confirm|HTTP Error 429|too many requests/i;
@@ -437,7 +439,7 @@ export class Archive {
     }
     setInterval(() => void this.flushPlays(), 30_000).unref();
     setInterval(() => void this.uploadTick(), 5_000).unref();
-    setInterval(() => void this.jobTick(), 20_000).unref();
+    setInterval(() => void this.jobTick(), JOB_TICK_MS).unref();
   }
 
   cooling() {
@@ -447,7 +449,7 @@ export class Archive {
   loadStored() {
     try {
       const d = JSON.parse(readFileSync(this.storedFile, "utf8"));
-      for (const [id, msgId, size] of d.songs || []) this.stored.set(id, { msgId, size });
+      for (const [id, msgId, size, chan] of d.songs || []) this.stored.set(id, chan ? { msgId, size, chan } : { msgId, size });
       this.storedAt = Number(d.at) || 0;
     } catch {
       // first start: filled by the first sync
@@ -463,7 +465,7 @@ export class Archive {
       for (let page = 0; page < 100; page++) {
         const songs = await this.home.storedSince(this.storedAt);
         for (const s of songs) {
-          this.stored.set(s.id, { msgId: s.msgId, size: s.size });
+          this.stored.set(s.id, s.chan ? { msgId: s.msgId, size: s.size, chan: s.chan } : { msgId: s.msgId, size: s.size });
           if (s.at > this.storedAt) this.storedAt = s.at;
         }
         added += songs.length;
@@ -471,7 +473,7 @@ export class Archive {
       }
       if (added) {
         const tmp = `${this.storedFile}.tmp`;
-        writeFileSync(tmp, JSON.stringify({ at: this.storedAt, songs: [...this.stored].map(([id, s]) => [id, s.msgId, s.size]) }));
+        writeFileSync(tmp, JSON.stringify({ at: this.storedAt, songs: [...this.stored].map(([id, s]) => (s.chan ? [id, s.msgId, s.size, s.chan] : [id, s.msgId, s.size])) }));
         renameSync(tmp, this.storedFile);
         this.log.log(`[archive] stored index: ${this.stored.size} songs (+${added})`);
       }
@@ -615,7 +617,7 @@ export class Archive {
     let source = "telegram";
     try {
       if (!this.tg.ready) await this.tg.connect();
-      f = await this.tg.open(song.msgId);
+      f = await this.tg.open(song.msgId, song.chan);
     } catch (e) {
       this.log.error("[archive] telegram open:", e.message);
       const bale = this.#baleRef(id);
@@ -942,7 +944,7 @@ export class Archive {
       const tmp = this.cache.tmpPath(id);
       try {
         if (!this.tg.ready) await this.tg.connect();
-        const f = await this.tg.open(c.song.msgId);
+        const f = await this.tg.open(c.song.msgId, c.song.chan);
         const out = createWriteStream(tmp);
         for await (const chunk of f.read(0, f.size)) {
           if (!out.write(chunk)) await once(out, "drain");
@@ -976,7 +978,11 @@ export class Archive {
       this.tg.connect().catch(() => undefined);
       return;
     }
-    if (this.uploading) return;
+    // One upload at a time per store target: each has its own pacing, so a
+    // pool of N targets uploads N songs side by side.
+    this.uploadingIds ??= new Set();
+    const slots = Math.max(1, Number(this.tg.size) || 1) - this.uploadingIds.size;
+    if (slots <= 0) return;
     let files = [];
     try {
       files = readdirSync(this.queueDir).filter((f) => f.endsWith(".json"));
@@ -984,7 +990,9 @@ export class Archive {
       return;
     }
     const now = Date.now();
+    let started = 0;
     for (const f of files) {
+      if (started >= slots) break;
       const p = join(this.queueDir, f);
       let job;
       try {
@@ -993,28 +1001,37 @@ export class Archive {
         rmSync(p, { force: true });
         continue;
       }
-      if (job.nextAt > now) continue;
+      if (job.nextAt > now || this.uploadingIds.has(job.id)) continue;
+      this.uploadingIds.add(job.id);
       this.uploading = true;
-      try {
-        await this.upload(job);
-        rmSync(p, { force: true });
-        this.counters.uploads++;
-        this.log.log(`[archive] stored ${job.id}`); // yt-guard counts these
-      } catch (e) {
-        this.counters.uploadErrors++;
-        job.tries++;
-        job.nextAt = now + Math.min(6 * 3600_000, 60_000 * 2 ** job.tries);
-        this.log.error(`[archive] upload ${job.id} failed (${job.tries}):`, e.message);
-        if (job.tries >= 8 || e.message === "evicted") {
+      started++;
+      const run = (async () => {
+        try {
+          await this.upload(job);
           rmSync(p, { force: true });
-          await Promise.resolve(this.home.failed(job.id, this.serverId, `upload: ${e.message}`)).catch(() => undefined);
-        } else {
-          writeFileSync(p, JSON.stringify(job));
+          this.counters.uploads++;
+          this.log.log(`[archive] stored ${job.id}`); // yt-guard counts these
+        } catch (e) {
+          this.counters.uploadErrors++;
+          job.tries++;
+          job.nextAt = now + Math.min(6 * 3600_000, 60_000 * 2 ** job.tries);
+          this.log.error(`[archive] upload ${job.id} failed (${job.tries}):`, e.message);
+          if (job.tries >= 8 || e.message === "evicted") {
+            rmSync(p, { force: true });
+            await Promise.resolve(this.home.failed(job.id, this.serverId, `upload: ${e.message}`)).catch(() => undefined);
+          } else {
+            writeFileSync(p, JSON.stringify(job));
+          }
+        } finally {
+          this.uploadingIds.delete(job.id);
+          this.uploading = this.uploadingIds.size > 0;
         }
-      } finally {
-        this.uploading = false;
+      })();
+      // Single store: wait for it, one per tick as before (the store spaces uploads out anyway).
+      if ((Number(this.tg.size) || 1) <= 1) {
+        await run;
+        return;
       }
-      return; // one per tick; the store spaces uploads out anyway
     }
   }
 
@@ -1032,8 +1049,8 @@ export class Archive {
         thumbPath: thumb,
         caption: songCaption(id, info),
       });
-      await this.home.stored(id, { ...info, msgId: r.msgId, size: r.size, mime: r.mime, server: this.serverId });
-      this.stored.set(id, { msgId: r.msgId, size: r.size });
+      await this.home.stored(id, { ...info, msgId: r.msgId, size: r.size, mime: r.mime, ...(r.chan ? { chan: r.chan } : {}), server: this.serverId });
+      this.stored.set(id, r.chan ? { msgId: r.msgId, size: r.size, chan: r.chan } : { msgId: r.msgId, size: r.size });
       // Best-effort secondary mirror (never fails the Telegram archive).
       void this.mirrorToBale(id, path, info, r.size).catch((e) => this.log.error("[archive] bale mirror:", e.message));
     } finally {
@@ -1102,7 +1119,10 @@ export class Archive {
     // Background downloads are spread over the hour and leave a quarter of
     // the budget for songs about to play; those may start right away.
     const sinceLast = Date.now() - (this.jobTimes.at(-1) || 0);
-    const tooSoon = sinceLast < 1800_000 / this.jobsPerHour;
+    // Minus a tick: starts only happen on ticks, so a gap of exactly the
+    // spacing would round up to two ticks (20 s ticks capped every server at
+    // 180 starts an hour, whatever ARCHIVE_JOBS_PER_HOUR said).
+    const tooSoon = sinceLast < Math.max(0, 1800_000 / this.jobsPerHour - JOB_TICK_MS);
     const reserved = this.jobTimes.length >= Math.floor(this.jobsPerHour * 0.75);
     let ids = [];
     try {
@@ -1221,6 +1241,7 @@ export class Archive {
       cooling: this.cooling() ? new Date(this.coolUntil).toISOString() : null,
       cache: this.cache.stats(),
       uploadQueue: queued,
+      ...(this.tg.stats ? { targets: this.tg.stats() } : {}),
       downloading: this.inflight.size,
       counters: this.counters,
     };

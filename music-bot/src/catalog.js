@@ -245,6 +245,9 @@ const MIGRATIONS = [
   // every album and single, redone monthly for new releases.
   `CREATE TABLE IF NOT EXISTS persian_deep (artist_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
     songs INTEGER, albums INTEGER, ok INTEGER, error TEXT);`,
+  // v30: which Telegram store target (channel id as text) holds the song's
+  // message. NULL = the primary channel (every song stored before targets).
+  `ALTER TABLE songs ADD COLUMN tg_chan TEXT;`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
@@ -491,7 +494,7 @@ export class Catalog {
       artists: parse(row.artists_json, []), album: row.album, year: row.year,
       durationS: row.duration_s, isrc: row.isrc, ytChannelId: row.yt_channel_id,
       ytChannel: row.yt_channel, thumbUrl: row.thumb_url, tags: parse(row.tags_json, []),
-      categories: parse(row.categories_json, []), msgId: row.tg_msg_id, size: row.tg_size,
+      categories: parse(row.categories_json, []), msgId: row.tg_msg_id, chan: row.tg_chan ?? null, size: row.tg_size,
       mime: row.mime, codec: row.codec, bitrateKbps: row.bitrate_kbps,
       sourceKind: row.source_kind,
       quality: {
@@ -668,6 +671,7 @@ export class Catalog {
         isrc=COALESCE(?,isrc), yt_channel_id=COALESCE(?,yt_channel_id), yt_channel=COALESCE(?,yt_channel),
         thumb_url=COALESCE(?,thumb_url), tags_json=COALESCE(?,tags_json),
         categories_json=COALESCE(?,categories_json), tg_msg_id=COALESCE(?,tg_msg_id),
+        tg_chan=CASE WHEN ? IS NULL THEN tg_chan ELSE NULLIF(?, '') END,
         tg_size=COALESCE(?,tg_size), mime=COALESCE(?,mime), codec=COALESCE(?,codec),
         bitrate_kbps=COALESCE(?,bitrate_kbps), source_server=COALESCE(?,source_server),
         meta_json=COALESCE(?,meta_json), source_kind=COALESCE(?,source_kind),
@@ -677,7 +681,7 @@ export class Catalog {
         now, info.title ?? null, info.artist ?? null, json(info.artists), info.album ?? null,
         info.year ?? null, info.durationS ?? null, info.isrc ?? null, info.ytChannelId ?? null,
         info.ytChannel ?? null, info.thumbUrl ?? null, json(info.tags), json(info.categories),
-        info.msgId ?? null, info.size ?? null, info.mime ?? null, q.codecRaw ?? info.codec ?? null,
+        info.msgId ?? null, info.msgId == null ? null : String(info.chan ?? ""), info.msgId == null ? null : String(info.chan ?? ""), info.size ?? null, info.mime ?? null, q.codecRaw ?? info.codec ?? null,
         q.bitrateKbps ?? info.bitrateKbps ?? null, info.server ?? null, json(info.meta),
         info.sourceKind ?? null, q.label ?? null, q.sampleRate ?? null, q.channels ?? null,
         q.formatId ?? null, q.container ?? null, videoId);
@@ -909,17 +913,17 @@ export class Catalog {
    * hang for 30 s).
    */
   storedSince(since = 0, limit = 5000) {
-    return this.#sql(`SELECT video_id, tg_msg_id, tg_size, stored_at FROM songs INDEXED BY songs_stored_at
+    return this.#sql(`SELECT video_id, tg_msg_id, tg_chan, tg_size, stored_at FROM songs INDEXED BY songs_stored_at
       WHERE stored_at > ? AND status='stored' AND tg_msg_id IS NOT NULL ORDER BY stored_at LIMIT ?`)
       .all(since, limit)
-      .map((r) => ({ id: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, at: r.stored_at }));
+      .map((r) => ({ id: r.video_id, msgId: r.tg_msg_id, ...(r.tg_chan ? { chan: r.tg_chan } : {}), size: r.tg_size, at: r.stored_at }));
   }
 
   // Stored songs not yet copied to the backup channel, oldest first.
   needsBackup(limit = 5) {
-    return this.#sql(`SELECT video_id, tg_msg_id FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL
+    return this.#sql(`SELECT video_id, tg_msg_id, tg_chan FROM songs WHERE status='stored' AND tg_msg_id IS NOT NULL
       AND backup_msg_id IS NULL ORDER BY stored_at, rowid LIMIT ?`).all(limit)
-      .map((r) => ({ videoId: r.video_id, msgId: r.tg_msg_id }));
+      .map((r) => ({ videoId: r.video_id, msgId: r.tg_msg_id, ...(r.tg_chan ? { chan: r.tg_chan } : {}) }));
   }
 
   markBackup(videoId, backupMsgId, now = Date.now()) {
@@ -1009,7 +1013,7 @@ export class Catalog {
     // home ~30 s). Only look at the last week until #backupFrom is warm.
     let from = this.#backupFrom.get(ch);
     if (from == null) from = now - 7 * 864e5;
-    const songs = this.#sql(`SELECT 'song' kind, video_id, tg_msg_id, stored_at FROM songs s INDEXED BY songs_stored_at
+    const songs = this.#sql(`SELECT 'song' kind, video_id, tg_msg_id, tg_chan, stored_at FROM songs s INDEXED BY songs_stored_at
       WHERE stored_at >= ? AND status='stored' AND tg_msg_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='song' AND b.video_id=s.video_id AND b.channel=?)
       ORDER BY stored_at, rowid LIMIT ?`).all(from, ch, limit);
@@ -1018,7 +1022,7 @@ export class Catalog {
     const vids = this.#sql(`SELECT 'video' kind, video_id, tg_msg_id FROM videos v WHERE status='stored' AND tg_msg_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='video' AND b.video_id=v.video_id AND b.channel=?)
       ORDER BY stored_at, rowid LIMIT ?`).all(ch, limit);
-    return [...songs, ...vids].slice(0, limit).map((r) => ({ kind: r.kind, videoId: r.video_id, msgId: r.tg_msg_id }));
+    return [...songs, ...vids].slice(0, limit).map((r) => ({ kind: r.kind, videoId: r.video_id, msgId: r.tg_msg_id, ...(r.tg_chan ? { chan: r.tg_chan } : {}) }));
   }
 
   markBackupIn(kind, videoId, channel, msgId, now = Date.now(), { fileId = null, size = null } = {}) {

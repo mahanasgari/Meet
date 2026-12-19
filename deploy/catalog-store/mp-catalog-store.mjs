@@ -137,7 +137,7 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
     });
     req.on("error", () => {});
   });
-  server.requestTimeout = 5 * 60_000;
+  server.requestTimeout = 5 * 60_000; // receiving the body; applying it may take longer
   return { server, db, feed, applyBatch, close: () => (feed.close(), db.close(), server.close()) };
 }
 

@@ -83,7 +83,7 @@ class Relay {
  * opts: url, key, fetchImpl, intervalMs, relayFile, allowGap, log, now,
  *       timeoutMs, maxBatchBytes.
  */
-export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs = 60_000, relayFile = null, allowGap = false, log = console, now = Date.now, timeoutMs = 120_000, maxBatchBytes = MAX_BATCH, summaryMs = 10 * 60_000, maxBatchesPerTick = 60 }) {
+export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs = 60_000, relayFile = null, allowGap = false, log = console, now = Date.now, timeoutMs = 600_000, maxBatchBytes = MAX_BATCH, summaryMs = 10 * 60_000, maxBatchesPerTick = 60 }) {
   const base = String(url || "").replace(/\/+$/, "");
   const relayDb = relayFile ? new Relay(relayFile) : null;
   const st = {
@@ -258,7 +258,11 @@ export function start(opts = {}) {
     return null;
   }
   current?.stop();
-  current = createStorePush({ allowGap: env.STORE_PUSH_ALLOW_GAP === "1", relayFile: env.STORE_PUSH_RELAY_FILE || null, ...opts, url, key });
+  // Iran storage's disk applies ~2-4 changes a second (13 GB catalog, ~45
+  // indexes): a 1 MB batch can take minutes. The store commits it even when
+  // we stop waiting, but every timeout counts as a failure and backs off.
+  const timeoutMs = Number(env.STORE_PUSH_TIMEOUT_S) > 0 ? Number(env.STORE_PUSH_TIMEOUT_S) * 1000 : undefined;
+  current = createStorePush({ allowGap: env.STORE_PUSH_ALLOW_GAP === "1", relayFile: env.STORE_PUSH_RELAY_FILE || null, ...(timeoutMs ? { timeoutMs } : {}), ...opts, url, key });
   return current;
 }
 

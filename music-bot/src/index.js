@@ -1980,6 +1980,19 @@ if (catalog && archive?.bale) {
   // spaces uploads (BALE_UPLOAD_INTERVAL_MS) and waits out Bale's 429s.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
   const maxBytes = () => archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES;
+  // One read-only query on a worker thread (own connection), so a long walk
+  // never freezes the server. Fails soft: no rows, walk retried next minute.
+  const workerQuery = (file, sql, args) => new Promise((resolve) => {
+    const w = new Worker(new URL("./heavy_query_worker.js", import.meta.url), {
+      workerData: { file, sql, args },
+      resourceLimits: { maxOldGenerationSizeMb: 64 },
+    });
+    w.once("message", (m) => {
+      if (m.ok && m.ms > 30000) console.log(`[bale] backlog walk ${m.ms} ms (worker thread)`);
+      resolve(m.ok ? m.rows : (console.error("[bale] backlog walk:", m.error), []));
+    });
+    w.once("error", (e) => (console.error("[bale] backlog walk:", e.message), resolve([])));
+  });
   let cursor = null; // backlog walk; back to the start once it reaches the end
   let baleRunning = false;
   const baleLoop = async () => {
@@ -1996,7 +2009,8 @@ if (catalog && archive?.bale) {
         const resting = (x) => (baleRest.get(x.videoId) || 0) > now;
         const fresh = catalog.needsBaleBackup(ch, 4, maxBytes()).filter((x) => !resting(x)).slice(0, 2);
         const seen = new Set(fresh.map((x) => x.videoId));
-        const walk = catalog.baleBacklog(ch, 8, maxBytes(), cursor);
+        // On a worker thread: the walk can read the whole stored index (12-15 s).
+        const walk = await catalog.baleBacklogAsync(ch, 8, maxBytes(), cursor, workerQuery);
         // The walk moves on past resting songs too (from the unfiltered rows).
         if (walk.length) cursor = walk[walk.length - 1].cursor;
         else cursor = null; // walked to the end: next pass rechecks what failed

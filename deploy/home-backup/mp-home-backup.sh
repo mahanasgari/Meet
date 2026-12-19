@@ -182,7 +182,9 @@ export -f tg_part say free_bytes
 export W C CHANNEL STAMP CATNAME info FIFO_DIR V PART_MB LOG
 
 files=(catalog.db); [ -f "$V/catalog/catalog.db-wal" ] && files+=(catalog.db-wal)
-if [ "$TG_CAT" = 1 ]; then SINK=(split -b "${PART_MB}M" -d -a 2 --filter='bash -c tg_part' - "$CATNAME.part")
+# split runs --filter with $SHELL; from cron that is /bin/sh (dash), which
+# drops bash's exported functions ("tg_part: command not found").
+if [ "$TG_CAT" = 1 ]; then SINK=(env SHELL=/bin/bash split -b "${PART_MB}M" -d -a 2 --filter='bash -c tg_part' - "$CATNAME.part")
 else SINK=(cat); fi
 # tar exit 1 = "file changed as we read it" (the WAL grows): expected.
 trap - ERR; set +e

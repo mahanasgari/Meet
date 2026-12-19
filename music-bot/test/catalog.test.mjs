@@ -840,3 +840,25 @@ test("slow-query rewrites: archivedIds, missingMeta, track count, nextVideoMatch
   assert.equal(c.ensureIndex("artists_failed"), true);
   c.close();
 });
+
+test("baleBacklogAsync: same walk on a worker thread's own connection", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const file = tmp();
+  const c = new Catalog(file);
+  const T = Date.UTC(2026, 0, 1);
+  c.stored("dddddddddd1", { title: "1", msgId: 1, size: 1_000_000 }, T);
+  c.stored("dddddddddd2", { title: "2", msgId: 2, size: 1_000_000 }, T + 1000);
+  c.markBackupIn("song", "dddddddddd1", "bale:9", 9, T + 5000, { fileId: "f", size: 1 });
+  let used = 0;
+  const runQuery = (f, sql, args) => new Promise((resolve, reject) => {
+    used++;
+    const w = new Worker(new URL("../src/heavy_query_worker.js", import.meta.url), { workerData: { file: f, sql, args } });
+    w.once("message", (m) => (m.ok ? resolve(m.rows) : reject(new Error(m.error))));
+    w.once("error", reject);
+  });
+  const rows = await c.baleBacklogAsync("bale:9", 5, 20 << 20, null, runQuery);
+  assert.equal(used, 1);
+  assert.deepEqual(rows.map((x) => x.videoId), ["dddddddddd2"]);
+  assert.deepEqual(rows, c.baleBacklog("bale:9", 5, 20 << 20, null), "same rows and cursors as the in-thread walk");
+  c.close();
+});

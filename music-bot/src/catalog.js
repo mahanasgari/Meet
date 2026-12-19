@@ -414,6 +414,7 @@ export class Catalog {
 
   /** ftsTokenizer: override (tests) e.g. "unicode61 remove_diacritics 2" to force the fallback. */
   constructor(file, { ftsTokenizer, readOnly = false } = {}) {
+    this.file = file;
     if (readOnly) {
       // A second, read-only connection (stats worker): no migrations, no writes.
       this.db = new DatabaseSync(file, { readOnly: true });
@@ -1061,30 +1062,50 @@ export class Catalog {
   #baleDoneFrom = new Map(); // channel|maxBytes -> {from: stored_at to restart empty walks from, until}
 
   baleBacklog(channel, limit = 10, maxBytes = 20 * 1024 * 1024, cursor = null) {
+    const q = this.#baleQuery(channel, limit, maxBytes, cursor);
+    return this.#baleDone(q, this.#sql(q.sql).all(...q.args));
+  }
+
+  /**
+   * [baleBacklog] with its walk on a worker thread (own read-only
+   * connection): the walk reads up to the whole stored index with a backups
+   * lookup per song, 12-15 s on home's disk, and ran every minute on the
+   * main thread ("home stalled" all day, 2026-12-19). [runQuery] is
+   * (file, sql, args) => Promise<rows>; without it (tests) it runs here.
+   */
+  async baleBacklogAsync(channel, limit = 10, maxBytes = 20 * 1024 * 1024, cursor = null, runQuery = null) {
+    const q = this.#baleQuery(channel, limit, maxBytes, cursor);
+    const rows = runQuery && this.file ? await runQuery(this.file, q.sql, q.args) : this.#sql(q.sql).all(...q.args);
+    return this.#baleDone(q, rows);
+  }
+
+  #baleQuery(channel, limit, maxBytes, cursor) {
     // A walk from the start that found nothing means every fitting song is
-    // already copied; reading all ~840k stored songs again (a backups lookup
-    // for each) took 10-30 s of frozen server, every pass. Later walks from
-    // the start begin where that empty one began (minus a margin): songs
-    // stored since have newer stored_at. In memory: after a restart the first
-    // walk reads everything once.
+    // already copied; reading all stored songs again (a backups lookup
+    // for each) took 10-30 s, every pass. Later walks from the start begin
+    // where that empty one began (minus a margin): songs stored since have
+    // newer stored_at. In memory: after a restart the first walk reads
+    // everything once. A full walk is still repeated hourly.
     const key = `${channel}|${maxBytes}`;
     const mark = cursor ? null : this.#baleDoneFrom.get(key);
-    // A full walk is still repeated hourly (late-arriving or re-queued songs).
     const useMark = mark && Date.now() < mark.until;
     const at = cursor?.at ?? (useMark ? mark.from : -1);
     const rowid = cursor?.rowid ?? -1;
-    const startedAt = Date.now();
     // Row value: walks the index from the cursor (an OR form scanned all of it, ~1.5 s).
-    const rows = this.#sql(`SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
+    const sql = `SELECT rowid, video_id, tg_msg_id, tg_size, stored_at FROM songs s INDEXED BY songs_stored_at
       WHERE (stored_at, rowid) > (?, ?) AND status='stored' AND tg_msg_id IS NOT NULL
       AND tg_size > 0 AND tg_size <= ?
       AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.kind='song' AND b.video_id=s.video_id AND b.channel=?)
-      ORDER BY stored_at, rowid LIMIT ?`).all(at, rowid, maxBytes, String(channel), limit)
-      .map((r) => ({ kind: "song", videoId: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, cursor: { at: r.stored_at, rowid: r.rowid } }));
-    if (!cursor) {
-      if (rows.length) this.#baleDoneFrom.delete(key);
+      ORDER BY stored_at, rowid LIMIT ?`;
+    return { key, fromStart: !cursor, startedAt: Date.now(), sql, args: [at, rowid, maxBytes, String(channel), limit] };
+  }
+
+  #baleDone(q, raw) {
+    const rows = raw.map((r) => ({ kind: "song", videoId: r.video_id, msgId: r.tg_msg_id, size: r.tg_size, cursor: { at: r.stored_at, rowid: r.rowid } }));
+    if (q.fromStart) {
+      if (rows.length) this.#baleDoneFrom.delete(q.key);
       else if (this.#baleDoneFrom.size < 50) {
-        this.#baleDoneFrom.set(key, { from: Math.max(0, startedAt - BALE_DONE_MARGIN_MS), until: startedAt + 3600_000 });
+        this.#baleDoneFrom.set(q.key, { from: Math.max(0, q.startedAt - BALE_DONE_MARGIN_MS), until: q.startedAt + 3600_000 });
       }
     }
     return rows;

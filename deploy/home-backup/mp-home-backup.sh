@@ -35,6 +35,16 @@ CHANNEL=${MP_BACKUP_TG_CHANNEL:--1004441859458}
 PART_MB=1900
 NEED_PART=$(( 2200 * 1024 * 1024 ))   # one Telegram part + room
 MIN_FREE=$(( 300 * 1024 * 1024 ))     # the small data file and the WAL alone
+# The catalog hold keeps every write the music bot makes in catalog.db-wal
+# until the stream ends (~2 h; the bot writes ~2.5 GB/h). On 2026-12-20 that
+# filled the disk and stopped the music bot for 38 h. So: no catalog copy
+# below CAT_MIN_FREE, and mp-hold.mjs lets go (copy cancelled) below
+# HOLD_LOW_MB. The bot matters more than one night's copy: bl-store keeps
+# its own live catalog (store push) and 14 nights of copies.
+CAT_MIN_FREE=$(( 3 * 1024 * 1024 * 1024 ))
+HOLD_LOW_MB=1536
+CAT_CANCEL=""
+sent_bytes=0
 C=music-bot
 V=/var/lib/docker/volumes/music_shares/_data
 W=$V/dbbak                       # = /shares/dbbak inside the container
@@ -81,9 +91,9 @@ docker inspect -f '{{.State.Running}}' "$C" | grep -q true || fail "music-bot is
 free=$(free_bytes)
 [ "$free" -gt "$MIN_FREE" ] || fail "not enough disk: $((free >> 20)) MB free, need $((MIN_FREE >> 20)) MB"
 TG_CAT=1
-if [ "$free" -le "$NEED_PART" ] || [ "${MP_BACKUP_NO_TG:-0}" = 1 ]; then
+if [ "$free" -le $(( NEED_PART + CAT_MIN_FREE )) ] || [ "${MP_BACKUP_NO_TG:-0}" = 1 ]; then
   TG_CAT=0
-  TG_NOTE="catalog not sent to Telegram: only $((free >> 20)) MB free, a part needs $((NEED_PART >> 20)) MB (bl-store copy ok)"
+  TG_NOTE="catalog not sent to Telegram: only $((free >> 20)) MB free, a part needs $((NEED_PART >> 20)) MB plus $((CAT_MIN_FREE >> 20)) MB for the WAL (bl-store copy ok)"
   [ "${MP_BACKUP_NO_TG:-0}" = 1 ] && TG_NOTE="catalog not sent to Telegram (MP_BACKUP_NO_TG=1)"
   TG_STATE=skipped
 fi
@@ -115,19 +125,37 @@ chown 1000:1000 "$DATA"
 #    WAL can't restart under a reader). The two files read together replay to
 #    that snapshot or later. A frame cut off at the end is ignored by SQLite.
 #    The hold lasts as long as the stream (ssh to Iran + Telegram parts).
+docker cp /usr/local/lib/tg-upload.mjs "$C:/app/tg-upload.mjs"
+[ "$free" -gt "$CAT_MIN_FREE" ] || CAT_CANCEL="catalog copy skipped: only $((free >> 20)) MB free, needs $((CAT_MIN_FREE >> 20)) MB for the WAL during the copy (bl-store has the live catalog)"
+if [ -z "$CAT_CANCEL" ]; then
+rm -f "$W/hold-released"
 cat > "$W/mp-hold.mjs" <<'JS'
 import { DatabaseSync } from "node:sqlite";
+import { statfsSync, writeFileSync } from "node:fs";
 const d = new DatabaseSync("/shares/catalog/catalog.db");
 d.exec("BEGIN");
+// Let go before the growing WAL fills the disk (or after 4 h): the copy is
+// cancelled, the music bot keeps running.
+const LOW = HOLD_LOW_MB * 1048576, started = Date.now();
+setInterval(() => {
+  let free = Infinity;
+  try { const s = statfsSync("/shares"); free = s.bavail * s.bsize; } catch {}
+  const why = free < LOW ? `disk down to ${Math.round(free / 1048576)} MB free`
+    : Date.now() - started > 4 * 3600e3 ? "hold over 4 h" : "";
+  if (!why) return;
+  try { writeFileSync("/shares/dbbak/hold-released", why); } catch {}
+  try { d.exec("COMMIT"); d.close(); } catch {}
+  process.exit(0);
+}, 10000);
 const songs = d.prepare("SELECT COUNT(*) n FROM songs").get().n;
 const stored = d.prepare("SELECT COUNT(*) n FROM songs WHERE status='stored'").get().n;
 console.log(`held songs ${songs} stored ${stored}`);
 process.stdin.resume();
 process.stdin.on("end", () => { d.exec("COMMIT"); d.close(); process.exit(0); });
 JS
+sed -i "s/HOLD_LOW_MB/$HOLD_LOW_MB/" "$W/mp-hold.mjs"
 docker cp "$W/mp-hold.mjs" "$C:/app/mp-hold.mjs"
 rm -f "$W/mp-hold.mjs"
-docker cp /usr/local/lib/tg-upload.mjs "$C:/app/tg-upload.mjs"
 
 TG_ERR=""
 tg_send() { # <file> <caption>
@@ -186,6 +214,11 @@ files=(catalog.db); [ -f "$V/catalog/catalog.db-wal" ] && files+=(catalog.db-wal
 # drops bash's exported functions ("tg_part: command not found").
 if [ "$TG_CAT" = 1 ]; then SINK=(env SHELL=/bin/bash split -b "${PART_MB}M" -d -a 2 --filter='bash -c tg_part' - "$CATNAME.part")
 else SINK=(cat); fi
+# The hold let go (low disk): stop reading, the copy would not be consistent.
+( while sleep 5; do
+    [ -e "$W/hold-released" ] && { pkill -f "tar -C $V/catalog" || true; break; }
+  done ) &
+WATCH_PID=$!
 # tar exit 1 = "file changed as we read it" (the WAL grows): expected.
 trap - ERR; set +e
 { tar -C "$V/catalog" --warning=no-file-changed -cf - "${files[@]}"; rc=$?; [ $rc -le 1 ] || exit $rc; } \
@@ -196,10 +229,15 @@ pipe_rc=("${PIPESTATUS[@]}")
 set -e; trap 'fail "step failed (line $LINENO): $BASH_COMMAND"' ERR
 hold_in=${HOLD[1]}; exec {hold_in}>&-
 wait "$HOLD_PID" 2>/dev/null || true
+kill "$WATCH_PID" 2>/dev/null || true
 docker exec -u 0 "$C" rm -f /app/mp-hold.mjs 2>/dev/null || true
 wait "$SUM_PID" || true
 ssh_rc=0; wait "$SSH_PID" || ssh_rc=$?
 say "stream done: tar/zstd/tee/sink exit ${pipe_rc[*]}, ssh exit $ssh_rc"
+if [ -e "$W/hold-released" ]; then
+  CAT_CANCEL="catalog copy cancelled: $(cat "$W/hold-released") during the copy; music bot kept running (bl-store has the live catalog)"
+  TG_STATE=skipped; sent_bytes=0
+else
 for r in "${pipe_rc[@]}"; do [ "$r" = 0 ] || fail "catalog stream failed (exit codes ${pipe_rc[*]}, ssh $ssh_rc): $(tail -c 200 "$FIFO_DIR/put.out")"; done
 [ "$ssh_rc" = 0 ] || fail "ssh to bl-store (put): $(tail -c 200 "$FIFO_DIR/put.out")"
 
@@ -219,6 +257,9 @@ if [ -s "$FIFO_DIR/tg.skipped" ]; then
   TG_NOTE="catalog Telegram parts skipped ($(tr '\n' ' ' < "$FIFO_DIR/tg.skipped")); bl-store copy ok"
 fi
 [ -s "$FIFO_DIR/tg.errors" ] && TG_ERR="${TG_ERR}$(tr '\n' ' ' < "$FIFO_DIR/tg.errors")"
+fi   # not cancelled during the copy
+fi   # catalog copy attempted
+[ -z "$CAT_CANCEL" ] || { TG_STATE=skipped; say "$CAT_CANCEL"; }
 
 # 3. The small data file: Telegram, then bl-store (whole file, legacy command).
 BYTES=$(( sent_bytes + $(stat -c %s "$DATA") ))
@@ -231,6 +272,7 @@ say "bl-store: $out"
 echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$DATA"): $out"
 rm -f "$DATA"
 
+[ -z "$CAT_CANCEL" ] || fail "$CAT_CANCEL (data file backed up)"
 [ -z "$TG_ERR" ] || fail "Telegram upload (bl-store copy is fine): $TG_ERR"
 status true "$TG_NOTE"
 say "DONE${TG_NOTE:+ ($TG_NOTE)}"

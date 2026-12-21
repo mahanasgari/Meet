@@ -137,7 +137,9 @@ export function storePushAlerts(prevBad, sp, label, now = Date.now()) {
   if (!sp?.enabled) return { bad: false, alerts: [] };
   const err = sp.lastError || "";
   const refused = (sp.fails || 0) >= 2 && /schema|gap|too_far_behind/.test(err);
-  const stuck = (sp.fails || 0) >= 5 && (!sp.lastOkAt || now - sp.lastOkAt > 2 * 3600e3);
+  // Moving forward counts as fine even when rounds end in errors.
+  const lastGood = Math.max(sp.lastOkAt || 0, sp.lastProgressAt || 0);
+  const stuck = (sp.fails || 0) >= 5 && (!lastGood || now - lastGood > 2 * 3600e3);
   const behind = (sp.lagSeconds || 0) > 12 * 3600;
   const bad = refused || stuck || behind;
   const alerts = [];
@@ -145,7 +147,7 @@ export function storePushAlerts(prevBad, sp, label, now = Date.now()) {
     const why = refused
       ? `the store refuses the changes (${err.slice(0, 160)})`
       : stuck
-        ? `no good round for ${sp.lastOkAt ? `${Math.round((now - sp.lastOkAt) / 3600e3)} h` : "a while"} (${err.slice(0, 120) || "no answer"})`
+        ? `no progress for ${lastGood ? `${Math.round((now - lastGood) / 3600e3)} h` : "a while"} (${err.slice(0, 120) || "no answer"})`
         : `${Math.round(sp.lagSeconds / 3600)} h behind`;
     alerts.push({ level: "warn", text: `Iran storage catalog copy is not keeping up with ${label}: ${why}` });
   } else if (!bad && prevBad && !sp.fails) {

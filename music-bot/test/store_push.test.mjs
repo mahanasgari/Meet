@@ -216,3 +216,22 @@ test("a change for a table the store lacks is refused", async () => {
     store.close();
   }
 });
+
+test("progress is recorded when the store's position moves, even if the round then fails", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    song(c, feed, "song0000001");
+    let calls = 0;
+    // First POST goes through, then the link dies.
+    const flaky = (u, o) => (o?.method === "POST" && calls++ > 0 ? Promise.reject(new Error("fetch failed")) : fetch(u, o));
+    const p = push(feed, url, { fetchImpl: flaky, maxBatchBytes: 64 });
+    for (let i = 2; i < 6; i++) song(c, feed, `song000000${i}`);
+    await p.tick();
+    assert.match(p.status().lastError, /fetch failed/);
+    assert.equal(p.status().lastOkAt, null);
+    assert.equal(p.status().lastProgressAt, NOW + 5000);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});

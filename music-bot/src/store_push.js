@@ -95,6 +95,9 @@ export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs 
     lastError: null,
     lastErrorAt: null,
     lastOkAt: null,
+    // When the store's position last moved forward. During a long catch-up
+    // a whole round rarely ends clean (the store's slow disk), but this moves.
+    lastProgressAt: null,
     fails: 0,
     nextTryAt: 0,
     batchBytes: Math.min(maxBatchBytes, 4 * 1024 * 1024),
@@ -109,7 +112,10 @@ export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs 
   const headers = { "x-store-key": key };
 
   async function getPosition(origin) {
-    const r = await fetchImpl(`${base}/position?origin=${encodeURIComponent(origin)}`, { headers, signal: AbortSignal.timeout(20_000) });
+    // As long as a batch: the store answers only after the batch it is
+    // applying (one blocking transaction, minutes on bl-store's disk); 20 s
+    // failed every round while it caught up (2026-12-21).
+    const r = await fetchImpl(`${base}/position?origin=${encodeURIComponent(origin)}`, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) throw new Error(`position HTTP ${r.status}`);
     const j = await r.json();
     if (!Number.isFinite(j.position)) throw new Error("bad position answer");
@@ -179,7 +185,10 @@ export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs 
           if (first > 0 && since + 1 < first && !allowGap) throw new Error(`too_far_behind: store at ${since}, outbox starts at ${first}`);
           return feed.read(since, { maxBytes });
         },
-        (p) => (st.position = p),
+        (p) => {
+          if (st.position == null || p > st.position) st.lastProgressAt = now();
+          st.position = p;
+        },
       );
       st.lastSeq = feed.lastSeq();
       st.pendingRows = Math.max(0, st.lastSeq - pos);

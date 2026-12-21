@@ -375,7 +375,9 @@ test("storePushAlerts: link trouble waits 2 h, being far behind warns, disabled 
   const flaky = { enabled: true, fails: 6, lastError: "fetch failed", lastOkAt: T - 30 * 60e3, lagSeconds: 900 };
   assert.equal(storePushAlerts(false, flaky, "Germany", T).bad, false);
   const r = storePushAlerts(false, { ...flaky, lastOkAt: T - 3 * 3600e3 }, "Germany", T);
-  assert.match(r.alerts[0].text, /no good round for 3 h \(fetch failed\)/);
+  assert.match(r.alerts[0].text, /no progress for 3 h \(fetch failed\)/);
+  // Errors every round but the store's position still moves: fine.
+  assert.equal(storePushAlerts(false, { ...flaky, lastOkAt: null, lastProgressAt: T - 10 * 60e3 }, "Germany", T).bad, false);
   const behind = storePushAlerts(false, { enabled: true, fails: 0, lastOkAt: T, lagSeconds: 13 * 3600 }, "Germany", T);
   assert.match(behind.alerts[0].text, /13 h behind/);
   assert.deepEqual(storePushAlerts(true, { enabled: false }, "Germany", T), { bad: false, alerts: [] });

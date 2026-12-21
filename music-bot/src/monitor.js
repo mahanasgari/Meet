@@ -126,6 +126,34 @@ export function resourceAlerts(prev, server, label) {
   return { state, alerts };
 }
 
+/**
+ * Iran storage copy alerts (pure). [sp]: Germany's /admin/stats storePush.
+ * Refused batches (schema / gap / too far behind) can't fix themselves and
+ * warn after 2 rounds; link trouble warns after 2 h without a good round or
+ * 12 h behind. The store used to drop a schema mismatch silently: 2 days of
+ * songs went missing unseen (2026-12-19). Returns { bad, alerts }.
+ */
+export function storePushAlerts(prevBad, sp, label, now = Date.now()) {
+  if (!sp?.enabled) return { bad: false, alerts: [] };
+  const err = sp.lastError || "";
+  const refused = (sp.fails || 0) >= 2 && /schema|gap|too_far_behind/.test(err);
+  const stuck = (sp.fails || 0) >= 5 && (!sp.lastOkAt || now - sp.lastOkAt > 2 * 3600e3);
+  const behind = (sp.lagSeconds || 0) > 12 * 3600;
+  const bad = refused || stuck || behind;
+  const alerts = [];
+  if (bad && !prevBad) {
+    const why = refused
+      ? `the store refuses the changes (${err.slice(0, 160)})`
+      : stuck
+        ? `no good round for ${sp.lastOkAt ? `${Math.round((now - sp.lastOkAt) / 3600e3)} h` : "a while"} (${err.slice(0, 120) || "no answer"})`
+        : `${Math.round(sp.lagSeconds / 3600)} h behind`;
+    alerts.push({ level: "warn", text: `Iran storage catalog copy is not keeping up with ${label}: ${why}` });
+  } else if (!bad && prevBad && !sp.fails) {
+    alerts.push({ level: "up", text: `Iran storage catalog copy is up to date with ${label} again` });
+  }
+  return { bad: bad || (!!prevBad && !!sp.fails), alerts };
+}
+
 const PROBE_NAMES = { search: "Search", artist: "Artist pages", next: "Suggestions", audio: "Audio" };
 
 /**
@@ -347,6 +375,13 @@ export class Monitor {
       const res = resourceAlerts(prev.resource, cur.raw?.server, t.label);
       cur.resource = res.state;
       for (const a of res.alerts) await this.alert(a.level, t.id, a.text);
+      if (t.role === "home") {
+        const sp = storePushAlerts(prev.storeBad, cur.raw?.storePush, t.label, this.clock());
+        cur.storeBad = sp.bad;
+        for (const a of sp.alerts) await this.alert(a.level, t.id, a.text);
+      }
+    } else {
+      cur.storeBad = prev.storeBad;
     }
     this.state.set(t.id, cur);
     // A skipped (stalled) check is left out of the history: no false red bar.

@@ -9,6 +9,12 @@
 //                                position are skipped, so a replay is harmless.
 //                                A first row that isn't position+1 = 409 (a gap:
 //                                changes would be lost) unless ?allow_gap=1.
+//                                A change for a table missing here, or with a
+//                                different column count = 409 "schema: ..."
+//                                (SQLite skips such a changeset without a word
+//                                and the position would move on: 2026-12-19 the
+//                                new songs.tg_chan dropped every song change
+//                                for 2 days). Add the column here or reseed.
 //   GET  /rowids                 -> MAX(rowid) per table (compare with Germany)
 //   GET  /health                 -> {ok, positions, dbBytes}
 //
@@ -30,11 +36,33 @@ async function load(name) {
     return await import(new URL(`../../music-bot/src/${name}`, import.meta.url).href);
   }
 }
-const { ChangeFeed, decodeRows, syncPosition, syncPositions } = await load("catalog_sync.js");
+const { ChangeFeed, decodeRows, syncPosition, syncPositions, syncTables } = await load("catalog_sync.js");
 const { catalogRowIds } = await load("catalog_counts.js");
 
 const MAX_BODY = 32 * 1024 * 1024; // compressed
 const MAX_RAW = 128 * 1024 * 1024; // after gunzip
+
+/**
+ * The table header at the start of a SQLite session changeset/patchset:
+ * 'T' (or 'P'), varint column count, one PK flag byte per column, table
+ * name + NUL. Returns { columns, table } or null (empty / unknown format).
+ */
+export function changesetHeader(data) {
+  const b = data;
+  if (!b || b.length < 3 || (b[0] !== 0x54 && b[0] !== 0x50)) return null;
+  let columns = 0;
+  let i = 1;
+  for (;;) {
+    if (i >= b.length || i > 9) return null;
+    const v = b[i++];
+    columns = columns * 128 + (v & 0x7f);
+    if (!(v & 0x80)) break;
+  }
+  const start = i + columns;
+  const end = b.indexOf(0, start);
+  if (end < 0) return null;
+  return { columns, table: Buffer.from(b.subarray(start, end)).toString("utf8") };
+}
 
 /** Opens the catalog copy and returns the HTTP handler pieces. */
 export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console }) {
@@ -50,6 +78,27 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
   };
   const okOrigin = (o) => /^[a-z0-9-]{1,40}$/.test(o || "") && o !== "store";
 
+  // Column counts here, per synced table (the schema only changes with a
+  // reseed or a manual ALTER + restart).
+  const columns = new Map(syncTables(db).map((t) => [t, db.prepare("SELECT COUNT(*) n FROM pragma_table_info(?)").get(t).n]));
+
+  /** Refuses the whole batch when a change wouldn't fit this copy's schema. */
+  function checkSchema(rows, pos) {
+    for (const r of rows) {
+      const fail = (why) => {
+        const e = new Error(`schema: ${why} (seq ${r.seq})`);
+        e.status = 409;
+        e.position = pos;
+        return e;
+      };
+      if (!columns.has(r.tbl)) throw fail(`table ${r.tbl} missing here`);
+      const h = changesetHeader(r.data);
+      if (!h) continue; // empty changeset: nothing to apply
+      if (h.table !== r.tbl) throw fail(`change for ${h.table} filed under ${r.tbl}`);
+      if (h.columns !== columns.get(r.tbl)) throw fail(`${r.tbl} has ${columns.get(r.tbl)} columns here, the change ${h.columns}`);
+    }
+  }
+
   /** Applies [rows] of [origin] atomically with the position. Returns { position, applied }. */
   function applyBatch(origin, rows, allowGap = false) {
     const pos = syncPosition(db, origin);
@@ -62,6 +111,7 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
       e.position = pos;
       throw e;
     }
+    checkSchema(todo, pos);
     db.exec("BEGIN IMMEDIATE");
     try {
       const np = feed.apply(origin, todo); // rows + position, same transaction

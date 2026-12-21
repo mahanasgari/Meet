@@ -7,16 +7,19 @@ import { Catalog } from "../src/catalog.js";
 import { ChangeFeed, syncPosition } from "../src/catalog_sync.js";
 import { catalogRowIds } from "../src/catalog_counts.js";
 import { createStorePush, retryMs } from "../src/store_push.js";
-import { createStore } from "../../deploy/catalog-store/mp-catalog-store.mjs";
+import { changesetHeader, createStore } from "../../deploy/catalog-store/mp-catalog-store.mjs";
 
 const NOW = Date.UTC(2026, 11, 17, 12);
 const KEY = "test-key";
 const quiet = { log() {}, error() {} };
 const dir = () => mkdtempSync(join(tmpdir(), "spush-"));
 
-async function setup() {
+async function setup(changeHome = null) {
   const d = dir();
   const c = new Catalog(join(d, "home.db"));
+  // Germany's schema moved on after the store was seeded (before the feed
+  // starts, as a deploy's migration would be).
+  changeHome?.(c.db);
   const feed = new ChangeFeed({ db: c.db, outFile: join(d, "home-out.db"), origin: "home" });
   // The store's copy starts as its own Catalog (same schema), as a seed would give.
   new Catalog(join(d, "full.db")).db.close();
@@ -167,6 +170,48 @@ test("store too far behind the outbox is reported, not skipped", async () => {
     assert.match(p.status().lastError, /too_far_behind/);
     assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
     p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("changeset header: column count and table of a real changeset", async () => {
+  const { c, feed, store } = await setup();
+  try {
+    song(c, feed, "song0000001");
+    const row = feed.read(0, { maxBytes: 1e9 }).find((r) => r.tbl === "songs");
+    const cols = c.db.prepare("SELECT COUNT(*) n FROM pragma_table_info('songs')").get().n;
+    assert.deepEqual(changesetHeader(row.data), { columns: cols, table: "songs" });
+    assert.equal(changesetHeader(new Uint8Array(0)), null);
+  } finally {
+    store.close();
+  }
+});
+
+test("a change with a different column count is refused, not silently dropped", async () => {
+  const { c, feed, store, url } = await setup((db) => db.exec("ALTER TABLE songs ADD COLUMN tg_chan_test TEXT"));
+  try {
+    song(c, feed, "song0000001");
+    const p = push(feed, url);
+    await p.tick();
+    assert.match(p.status().lastError, /apply HTTP 409 .*schema: songs has \d+ columns here, the change \d+/);
+    assert.equal(syncPosition(store.db, "home"), 0); // position did not move on
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 0);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("a change for a table the store lacks is refused", async () => {
+  const { c, feed, store } = await setup((db) => db.exec("CREATE TABLE new_things (id TEXT PRIMARY KEY, v TEXT)"));
+  try {
+    c.db.prepare("INSERT INTO new_things VALUES ('a', 'b')").run();
+    feed.flush(NOW);
+    const rows = feed.read(0, { maxBytes: 1e9 });
+    assert.ok(rows.some((r) => r.tbl === "new_things"));
+    assert.throws(() => store.applyBatch("home", rows), /schema: table new_things missing here/);
+    assert.equal(syncPosition(store.db, "home"), 0);
   } finally {
     store.close();
   }

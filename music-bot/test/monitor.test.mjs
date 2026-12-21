@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Monitor, cycleVerdict, nextAlerts, parseServices, probeAlerts, resourceAlerts, slug } from "../src/monitor.js";
+import { Monitor, cycleVerdict, nextAlerts, parseServices, probeAlerts, resourceAlerts, slug, storePushAlerts } from "../src/monitor.js";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "mon-"));
 const DAY = 864e5;
@@ -352,4 +352,32 @@ test("monitor: a target failing while home is healthy goes down after 3 checks, 
   srv.close();
   assert.equal(m.state.get("us").down, true);
   assert.ok(sent.some((t) => /US is down/.test(t)), "real outage still alerts");
+});
+
+test("storePushAlerts: a refused change warns after 2 rounds, once, then all clear", () => {
+  const T = Date.UTC(2026, 11, 21, 22);
+  const refused = { enabled: true, fails: 2, lastError: 'apply HTTP 409 {"error":"schema: songs has 31 columns here, the change 32 (seq 9)"}', lastOkAt: T - 60e3, lagSeconds: 30 };
+  let r = storePushAlerts(false, { ...refused, fails: 1 }, "Germany", T);
+  assert.deepEqual(r, { bad: false, alerts: [] });
+  r = storePushAlerts(false, refused, "Germany", T);
+  assert.equal(r.bad, true);
+  assert.equal(r.alerts.length, 1);
+  assert.match(r.alerts[0].text, /Iran storage catalog copy is not keeping up with Germany: the store refuses the changes .*schema: songs/);
+  r = storePushAlerts(true, { ...refused, fails: 7 }, "Germany", T);
+  assert.deepEqual(r.alerts, []); // no repeat
+  r = storePushAlerts(true, { enabled: true, fails: 0, lastError: null, lastOkAt: T, lagSeconds: 0 }, "Germany", T);
+  assert.equal(r.bad, false);
+  assert.equal(r.alerts[0].level, "up");
+});
+
+test("storePushAlerts: link trouble waits 2 h, being far behind warns, disabled is silent", () => {
+  const T = Date.UTC(2026, 11, 21, 22);
+  const flaky = { enabled: true, fails: 6, lastError: "fetch failed", lastOkAt: T - 30 * 60e3, lagSeconds: 900 };
+  assert.equal(storePushAlerts(false, flaky, "Germany", T).bad, false);
+  const r = storePushAlerts(false, { ...flaky, lastOkAt: T - 3 * 3600e3 }, "Germany", T);
+  assert.match(r.alerts[0].text, /no good round for 3 h \(fetch failed\)/);
+  const behind = storePushAlerts(false, { enabled: true, fails: 0, lastOkAt: T, lagSeconds: 13 * 3600 }, "Germany", T);
+  assert.match(behind.alerts[0].text, /13 h behind/);
+  assert.deepEqual(storePushAlerts(true, { enabled: false }, "Germany", T), { bad: false, alerts: [] });
+  assert.deepEqual(storePushAlerts(false, undefined, "Germany", T), { bad: false, alerts: [] });
 });

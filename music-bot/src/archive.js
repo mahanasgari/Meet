@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
+import { wantedArchivedIds } from "./catalog_reads.js";
 import { DiskCache, parseRange, serveFile } from "./disk_cache.js";
 
 const ARCHIVE_FORMAT = "bestaudio[ext=m4a]/bestaudio";
@@ -910,7 +911,7 @@ export class Archive {
    * rest go to the catalog.
    */
   async archived(ids) {
-    const want = [...new Set(ids)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 200);
+    const want = wantedArchivedIds(ids);
     const ask = want.filter((id) => !this.knownArchived.has(id));
     if (ask.length) {
       for (const id of await this.home.archivedIds(ask)) {

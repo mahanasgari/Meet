@@ -1,0 +1,68 @@
+// The answers of catalog read routes, shared by the main server (index.js)
+// and the Iran catalog server (iran_catalog.js): one implementation, so the
+// app gets the same JSON from both.
+import { discoverTrending } from "./discover.js";
+import { labelName } from "./mood_model.js";
+import { isMood, moodShelf } from "./mood_songs.js";
+import { songMeta } from "./song_meta.js";
+
+/** POST /archived: the ids worth asking the catalog about. */
+export function wantedArchivedIds(ids) {
+  return [...new Set(ids)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 200);
+}
+
+/** GET /song/meta: null when the song is unknown. */
+export function songMetaWithIsrc(song, catalog, id) {
+  const meta = songMeta(song);
+  // The recording's ISRC (lyrics by recording: lrc.red), from Deezer's
+  // song info when the song row has none.
+  if (meta && !meta.isrc) meta.isrc = catalog?.songInfo?.(id)?.isrc || null;
+  return meta;
+}
+
+/** GET /lyrics/song: the listener's own timing fix first, else the shared lyrics; null when neither. */
+export function lyricsSongBody(mine, entry) {
+  if (!mine?.lyrics && !entry?.lyrics) return null;
+  return mine?.lyrics
+    ? { ...mine.lyrics, picked: true, mine: true, timingStatus: mine.status }
+    : { ...entry.lyrics, picked: entry.picked, ...(entry.timingAt ? { timingAt: entry.timingAt } : {}) };
+}
+
+/** GET /song/info. [uid]: asked only when the song has a felt mood (whose vote counts). */
+export function songInfoAnswer(catalog, id, uid) {
+  const info = catalog.songInfo(id) || {};
+  if (!info.genre) {
+    // Deezer has no genre for many independent (Persian) releases.
+    const g = catalog.genreGuess(id);
+    if (g) Object.assign(info, { genre: g.genre, genreSource: g.source });
+  }
+  const lastfm = catalog.lastfmInfo(id);
+  const analysis = catalog.analysisInfo(id);
+  if (analysis) {
+    const f = catalog.mood.feltFor(id, { uid: uid() });
+    if (f) analysis.felt = { ...f, label: labelName(f.label) };
+  }
+  return { ...info, ...(lastfm ? { lastfm } : {}), ...catalog.mbInfo(id), ...(analysis ? { analysis } : {}) };
+}
+
+/** GET /mood/songs: [status, body]. */
+export function moodSongsAnswer(catalog, url) {
+  const mood = String(url.searchParams.get("mood") || "");
+  if (!isMood(mood)) return [400, { error: "invalid_mood" }];
+  const seed = url.searchParams.get("seed");
+  return [200, moodShelf(catalog, mood, Number(url.searchParams.get("limit")) || 40, seed == null || seed === "" ? undefined : Number(seed))];
+}
+
+/** limit and lang of GET /discover/new and /discover/trending. */
+export function discoverParams(url) {
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 80);
+  const langRaw = String(url.searchParams.get("lang") || "").toLowerCase();
+  const lang = ["fa", "en", "tr", "ar"].includes(langRaw) ? langRaw : null;
+  return { limit, lang };
+}
+
+/** GET /discover/trending. */
+export function trendingAnswer(catalog, { limit, lang }) {
+  const { items, mode, windowMs } = discoverTrending(catalog, { limit, lang });
+  return { items, source: "miniplayer_plays", mode, windowDays: Math.round((windowMs || 0) / 864e5), lang };
+}

@@ -1,0 +1,183 @@
+// Catalog reads answered in Iran from the store's full copy of home's catalog
+// (read only), with the same JSON home gives. Whatever isn't answered here
+// (handle() -> false) goes to home: other routes, writes, and reads this copy
+// can't answer exactly (/song/related and /recommend need the recommender,
+// /discover/new home's 30-minute lists).
+import { extractBearerOrHeader, corsAndPackedHeaders } from "./http_common.js";
+import { verifyUserToken } from "./invites.js";
+import { smartSearch } from "./smart_search.js";
+import {
+  discoverParams,
+  lyricsSongBody,
+  moodSongsAnswer,
+  songInfoAnswer,
+  songMetaWithIsrc,
+  trendingAnswer,
+  wantedArchivedIds,
+} from "./catalog_reads.js";
+
+const ANSWERED_BY = "iran-catalog";
+const YT_ID = /^[A-Za-z0-9_-]{11}$/;
+const SONGS_COUNT_TTL_MS = 10 * 60_000;
+/** Given by a route that leaves the request to home. */
+const NOT_HERE = Symbol("not_here");
+
+/** The path without the "/extractor" prefix nginx may pass on. */
+export const routePath = (pathname) => pathname.replace(/^\/extractor(?=\/|$)/, "") || "/";
+
+function readJson(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error("body_too_large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
+      } catch {
+        reject(new Error("invalid_json"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function send(res, status, body, headers = null) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    ...(headers ?? { "Content-Length": Buffer.byteLength(payload) }),
+    "X-MP-Answered-By": ANSWERED_BY,
+  });
+  res.end(payload);
+}
+
+/**
+ * The search index isn't synced to copies (catalog_sync.js): search here only
+ * while it holds the newest track, else home answers.
+ */
+function searchIndexCurrent(catalog) {
+  if (!catalog.ftsMode) return false;
+  const last = catalog.db.prepare("SELECT rowid r FROM tracks WHERE title IS NOT NULL AND title != '' ORDER BY rowid DESC LIMIT 1").get();
+  return !last || Boolean(catalog.db.prepare("SELECT 1 FROM search_fts WHERE rowid=?").get(last.r));
+}
+
+const songId = (url) => String(url.searchParams.get("id") || "").replace(/^yt_/, "");
+
+export function createIranCatalog({ catalog, token, blocked = () => false, log = console, now = Date.now }) {
+  if (!token) throw new Error("MUSIC_API_TOKEN missing");
+
+  /** index.js requireApiToken without the rate limit and usage count (home's). */
+  function authorize(req, res) {
+    const got = extractBearerOrHeader(req);
+    if (got === token) {
+      const who = String(req.headers["x-mp-user"] || "");
+      if (/^[a-f0-9]{12}$/.test(who)) req.mpUser = who;
+      return true;
+    }
+    const uid = verifyUserToken(token, got);
+    if (uid) {
+      if (blocked(uid)) {
+        send(res, 403, { error: "blocked" });
+        return false;
+      }
+      req.mpUser = uid;
+      return true;
+    }
+    send(res, 401, { error: "unauthorized" });
+    return false;
+  }
+
+  const routes = {
+    "POST /archived": async (req, res) => {
+      const body = await readJson(req, 20_000).catch(() => ({}));
+      const ids = (Array.isArray(body.ids) ? body.ids : []).map((id) => String(id).replace(/^yt_/, ""));
+      const want = wantedArchivedIds(ids);
+      const stored = new Set(catalog.archivedIds(want));
+      send(res, 200, { ids: want.filter((id) => stored.has(id)) });
+    },
+    "GET /song/meta": (req, res, url) => {
+      const id = songId(url);
+      const meta = YT_ID.test(id) ? songMetaWithIsrc(catalog.lookup(id), catalog, id) : null;
+      send(res, meta ? 200 : 404, meta || { error: "not_found" });
+    },
+    "GET /lyrics/song": (req, res, url) => {
+      const id = songId(url);
+      if (!YT_ID.test(id)) return send(res, 400, { error: "invalid_params" });
+      const mine = req.mpUser ? catalog.timing.mine(id, req.mpUser) : null;
+      const found = lyricsSongBody(mine, mine ? null : catalog.lyricsGet(id));
+      if (!found) return send(res, 404, { error: "no_lyrics" });
+      send(res, 200, found, { "Cache-Control": "no-store" });
+    },
+    "GET /song/info": (req, res, url) => {
+      const id = songId(url);
+      if (!YT_ID.test(id)) return send(res, 400, { error: "invalid_id" });
+      // Home counts the owner's secret as its heaviest listener (the
+      // recommender knows who): only matters once the song has votes.
+      if (!req.mpUser && Object.keys(catalog.moodVotes(id).counts).length) return NOT_HERE;
+      send(res, 200, songInfoAnswer(catalog, id, () => req.mpUser || null));
+    },
+    "GET /artists/search": (req, res, url) => {
+      send(res, 200, catalog.artistsByAlias(String(url.searchParams.get("q") || "").slice(0, 100)));
+    },
+    "GET /search/smart": (req, res, url) => {
+      if (!searchIndexCurrent(catalog)) return NOT_HERE;
+      send(res, 200, smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30));
+    },
+    "GET /mood/songs": (req, res, url) => {
+      send(res, ...moodSongsAnswer(catalog, url));
+    },
+    "GET /discover/trending": (req, res, url) => {
+      send(res, 200, trendingAnswer(catalog, discoverParams(url)));
+    },
+  };
+  const paths = new Set(Object.keys(routes).map((k) => k.split(" ")[1]));
+
+  let songs = null; // { at, n }
+  function songCount() {
+    if (!songs || now() - songs.at > SONGS_COUNT_TTL_MS) {
+      // MAX(rowid), not COUNT(*): a count of 12M rows took 79 s on the store's disk and blocks every request (sync SQLite).
+      songs = { at: now(), n: catalog.db.prepare("SELECT MAX(rowid) n FROM songs").get().n ?? 0 };
+    }
+    return songs.n;
+  }
+
+  /** True when answered; false = home's to answer. res.mpError: why a read failed here. */
+  async function handle(req, res, url) {
+    const path = routePath(url.pathname);
+    try {
+      if (req.method === "GET" && path === "/health") {
+        send(res, 200, { ok: true, songs: songCount() });
+        return true;
+      }
+      if (!paths.has(path)) return false;
+      if (corsAndPackedHeaders(req, asAnswer(res), url)) return true;
+      const route = routes[`${req.method} ${path}`];
+      if (!route) return false;
+      if (!authorize(req, res)) return true;
+      return (await route(req, res, url)) !== NOT_HERE;
+    } catch (e) {
+      res.mpError = String(e?.message || e).slice(0, 200);
+      log.error?.(`[iran-catalog] ${req.method} ${path}: ${res.mpError}`);
+      return res.headersSent;
+    }
+  }
+
+  return { handle, paths };
+}
+
+/** [res] with X-MP-Answered-By added to the preflight answer. */
+function asAnswer(res) {
+  return {
+    setHeader: (k, v) => res.setHeader(k, v),
+    writeHead: (status, headers) => res.writeHead(status, { ...headers, "X-MP-Answered-By": ANSWERED_BY }),
+    end: (body) => res.end(body),
+  };
+}

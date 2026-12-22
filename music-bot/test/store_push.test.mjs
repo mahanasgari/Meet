@@ -314,3 +314,32 @@ test("one stuck relayed origin is reported apart; the others still go through", 
     store.close();
   }
 });
+
+test("the store keeps its own search index like home's, also for renamed and removed tracks", async () => {
+  const { c, feed, store, url } = await setup();
+  try {
+    const art = (title, artist) => ({ videoId: "trk00000001", title, artists: [{ id: "UCa", name: artist }] });
+    c.saveArtistPage("UCa", { name: "Ali", songs: [art("Shab-e Yalda", "Ali Zand")] });
+    c.saveArtistPage("UCb", { name: "B", songs: [{ videoId: "trk00000002", title: "Other", artists: [{ id: "UCb", name: "B" }] }] });
+    feed.flush(NOW);
+    const p = push(feed, url);
+    await p.tick();
+    assert.equal(p.status().lastError, null);
+    const row = (db, id) => db.prepare("SELECT title, artists FROM search_fts WHERE video_id=?").get(id);
+    assert.deepEqual({ ...row(store.db, "trk00000001") }, { ...row(c.db, "trk00000001") });
+    assert.ok(row(store.db, "trk00000001").title);
+    // A rename at home reaches the store's index.
+    c.saveArtistPage("UCa", { name: "Ali", songs: [art("Yalda Night", "Ali Zand")] });
+    feed.flush(NOW + 1000);
+    await p.tick();
+    assert.deepEqual({ ...row(store.db, "trk00000001") }, { ...row(c.db, "trk00000001") });
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM search_fts WHERE video_id='trk00000001'").get().n, 1);
+    // The one-time pass leaves a current index as it is.
+    while (store.search.step()) {}
+    assert.deepEqual({ ...row(store.db, "trk00000001") }, { ...row(c.db, "trk00000001") });
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM search_fts").get().n, 2);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});

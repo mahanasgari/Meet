@@ -1,0 +1,24 @@
+[Unit]
+Description=MiniPlayer Iran catalog: catalog reads from the store's copy (read only)
+After=network.target mp-catalog-store.service
+
+[Service]
+Type=simple
+# MUSIC_API_TOKEN=... (chmod 600, never in git; copied from Germany server-to-server)
+EnvironmentFile=/etc/mp-iran-catalog.env
+Environment=CATALOG_DB=/srv/mp-catalog/catalog-full.db PORT=8096 HOST=127.0.0.1 HOME_URL=https://2.31.7.202/extractor HOME_HOST_HEADER=miniplayer.ir
+ExecStart=/opt/mp-catalog/node /opt/mp-iran-catalog/iran_catalog_main.mjs
+WorkingDirectory=/opt/mp-iran-catalog
+Restart=always
+RestartSec=5
+# Root like the store: the reader needs the copy's -shm (WAL index).
+User=root
+MemoryHigh=350M
+MemoryMax=450M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/mp-catalog
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

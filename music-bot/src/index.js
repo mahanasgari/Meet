@@ -15,8 +15,10 @@ import { randomBytes } from "node:crypto";
 import { createGzip, gzipSync, gunzipSync } from "node:zlib";
 import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
-import { discoverNew, discoverTrending } from "./discover.js";
+import { discoverNew } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
+import { corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
+import { discoverParams, lyricsSongBody, moodSongsAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
 import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
 import { clipParams, makeClip } from "./clip.js";
@@ -53,7 +55,6 @@ import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
 import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
 import { smartSearch, toSearchResults, searchWithFallback } from "./smart_search.js";
 import { songRelated } from "./song_related.js";
-import { moodShelf, isMood } from "./mood_songs.js";
 import { browseGroups, tileSongs } from "./song_browse.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
@@ -81,7 +82,6 @@ import {
   IMPORT_LIMIT,
 } from "./import_match.js";
 import { DeezerClient, ItunesClient, SongInfoEnricher } from "./song_info.js";
-import { songMeta } from "./song_meta.js";
 import { downloadVideo, needsVideo, pickOfficialVideo, serveFileRange, serveVideoFromTelegram, videoCandidates, videoCaption, videoKind } from "./video.js";
 import { DiskCache } from "./disk_cache.js";
 import { TgStore } from "./tg_store.js";
@@ -220,15 +220,6 @@ function userCookieArgs(header) {
     args: ["--cookies", file],
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
-}
-
-function extractBearerOrHeader(req) {
-  const auth = req.headers.authorization || "";
-  if (auth.toLowerCase().startsWith("bearer ")) {
-    return auth.slice(7).trim();
-  }
-  const header = req.headers["x-music-token"];
-  return typeof header === "string" ? header.trim() : "";
 }
 
 // --- MiniPlayer invites: personal tokens signed with MUSIC_API_TOKEN.
@@ -4307,40 +4298,6 @@ function trackRequest(req, res, url) {
   });
 }
 
-/**
- * Browsers (the web app) may call every server from another origin. An
- * <audio> tag can't send headers, so the web app packs them into `_h`
- * (base64url JSON) and they're unpacked here. True when the request was a
- * preflight and is answered.
- */
-function corsAndPackedHeaders(req, res, url) {
-  const packed = url.searchParams.get("_h");
-  if (packed) {
-    try {
-      const h = JSON.parse(Buffer.from(packed, "base64url").toString("utf8"));
-      for (const [k, v] of Object.entries(h)) {
-        const key = k.toLowerCase();
-        if (typeof v === "string" && !(key in req.headers) && /^(authorization|x-music-token|x-mp-[a-z-]+)$/.test(key)) {
-          req.headers[key] = v;
-        }
-      }
-    } catch {
-      // ignore a broken _h
-    }
-  }
-  if (!req.headers.origin) return false;
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Expose-Headers", "X-MP-Source, Content-Range, Content-Length, Accept-Ranges");
-  if (req.method !== "OPTIONS") return false;
-  res.writeHead(204, {
-    "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": req.headers["access-control-request-headers"] || "*",
-    "Access-Control-Max-Age": "86400",
-  });
-  res.end();
-  return true;
-}
-
 const WEB_TYPES = {
   html: "text/html; charset=utf-8",
   js: "text/javascript; charset=utf-8",
@@ -5476,14 +5433,13 @@ const server = http.createServer(async (req, res) => {
           // A listener's own timing fix (not accepted yet) comes first, for them.
           const mine = req.mpUser ? await archive.home.timingMine(id, req.mpUser).catch(() => null) : null;
           const entry = mine ? null : await archive.home.lyricsGet(id);
-          if (!mine?.lyrics && !entry?.lyrics) {
+          const found = lyricsSongBody(mine, entry);
+          if (!found) {
             sendJson(res, 404, { error: "no_lyrics" });
             return;
           }
           res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify(mine?.lyrics
-            ? { ...mine.lyrics, picked: true, mine: true, timingStatus: mine.status }
-            : { ...entry.lyrics, picked: entry.picked, ...(entry.timingAt ? { timingAt: entry.timingAt } : {}) }));
+          res.end(JSON.stringify(found));
           return;
         }
         if (req.method === "PUT" && url.pathname === "/lyrics/song") {
@@ -5913,9 +5869,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "no_catalog" });
         return;
       }
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 80);
-      const langRaw = String(url.searchParams.get("lang") || "").toLowerCase();
-      const lang = ["fa", "en", "tr", "ar"].includes(langRaw) ? langRaw : null;
+      const { limit, lang } = discoverParams(url);
       try {
         if (url.pathname === "/discover/new") {
           const fa = lang === "fa" ? await faNewList() : null;
@@ -5927,14 +5881,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, { items, source: "catalog", lang });
           return;
         }
-        const { items, mode, windowMs } = discoverTrending(catalog, { limit, lang });
-        sendJson(res, 200, {
-          items,
-          source: "miniplayer_plays",
-          mode,
-          windowDays: Math.round((windowMs || 0) / 864e5),
-          lang,
-        });
+        sendJson(res, 200, trendingAnswer(catalog, { limit, lang }));
       } catch (e) {
         console.error("[discover]", e.message);
         sendJson(res, 500, { error: "discover_failed" });
@@ -6088,19 +6035,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "invalid_id" });
         return;
       }
-      const info = catalog.songInfo(id) || {};
-      if (!info.genre) {
-        // Deezer has no genre for many independent (Persian) releases.
-        const g = catalog.genreGuess(id);
-        if (g) Object.assign(info, { genre: g.genre, genreSource: g.source });
-      }
-      const lastfm = catalog.lastfmInfo(id);
-      const analysis = catalog.analysisInfo(id);
-      if (analysis) {
-        const f = catalog.mood.feltFor(id, { uid: req.mpUser || (isMasterToken(req) ? ownerUid() : null) });
-        if (f) analysis.felt = { ...f, label: labelName(f.label) };
-      }
-      sendJson(res, 200, { ...info, ...(lastfm ? { lastfm } : {}), ...catalog.mbInfo(id), ...(analysis ? { analysis } : {}) });
+      sendJson(res, 200, songInfoAnswer(catalog, id, () => req.mpUser || (isMasterToken(req) ? ownerUid() : null)));
       return;
     }
 
@@ -6145,13 +6080,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "not_here" });
         return;
       }
-      const mood = String(url.searchParams.get("mood") || "");
-      if (!isMood(mood)) {
-        sendJson(res, 400, { error: "invalid_mood" });
-        return;
-      }
-      const seed = url.searchParams.get("seed");
-      sendJson(res, 200, moodShelf(catalog, mood, Number(url.searchParams.get("limit")) || 40, seed == null || seed === "" ? undefined : Number(seed)));
+      sendJson(res, ...moodSongsAnswer(catalog, url));
       return;
     }
 
@@ -7034,10 +6963,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "not_found" });
         return;
       }
-      const meta = songMeta(await archive.home.lookup(id).catch(() => null));
-      // The recording's ISRC (lyrics by recording: lrc.red), from Deezer's
-      // song info when the song row has none.
-      if (meta && !meta.isrc) meta.isrc = catalog?.songInfo?.(id)?.isrc || null;
+      const meta = songMetaWithIsrc(await archive.home.lookup(id).catch(() => null), catalog, id);
       sendJson(res, meta ? 200 : 404, meta || { error: "not_found" });
       return;
     }

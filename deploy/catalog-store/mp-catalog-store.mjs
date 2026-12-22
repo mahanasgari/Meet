@@ -24,7 +24,7 @@
 // Runs with Node >= 24 (node:sqlite with sessions) next to catalog_sync.js and
 // catalog_counts.js (copied beside this file by INSTALL.md, or found in the repo).
 import { createServer } from "node:http";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
@@ -38,6 +38,82 @@ async function load(name) {
 }
 const { ChangeFeed, decodeRows, syncPosition, syncPositions, syncTables } = await load("catalog_sync.js");
 const { catalogRowIds } = await load("catalog_counts.js");
+const { normSearch } = await load("search_text.js");
+
+/**
+ * The search index (search_fts) is local to each copy and never synced: the
+ * store keeps its own, as Catalog#ftsPut does at home (same normalising).
+ * TEMP triggers live only in this connection (the file's schema stays home's)
+ * and also fire for rows a changeset applies. A first start with them goes
+ * once over tracks changed since [sinceMs] (the seed) or never indexed, in
+ * slices: [step]() does one, false when done.
+ */
+export function keepSearchIndex(db, { sinceMs, now = Date.now, log = console } = {}) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='search_fts'").get()) return { step: () => false };
+  const artistsText = (j) => {
+    try {
+      const a = JSON.parse(j);
+      return Array.isArray(a) ? a.map((x) => x?.name).filter(Boolean).join(" ") : "";
+    } catch {
+      return "";
+    }
+  };
+  db.function("mp_norm", { deterministic: true }, (t) => normSearch(String(t ?? "")));
+  db.function("mp_artists", { deterministic: true }, (j) => normSearch(artistsText(j)));
+  const put = `DELETE FROM search_fts WHERE rowid=NEW.rowid;
+    INSERT INTO search_fts(rowid,video_id,title,artists) SELECT NEW.rowid, NEW.video_id, mp_norm(NEW.title), mp_artists(NEW.artists_json)
+      WHERE COALESCE(NEW.title,'') != '';`;
+  db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS mp_fts_ins AFTER INSERT ON main.tracks BEGIN ${put} END;
+    CREATE TEMP TRIGGER IF NOT EXISTS mp_fts_upd AFTER UPDATE OF title, artists_json ON main.tracks
+      WHEN OLD.title IS NOT NEW.title OR OLD.artists_json IS NOT NEW.artists_json BEGIN ${put} END;
+    CREATE TEMP TRIGGER IF NOT EXISTS mp_fts_del AFTER DELETE ON main.tracks BEGIN DELETE FROM search_fts WHERE rowid=OLD.rowid; END;`);
+  const getMeta = (k) => db.prepare("SELECT value FROM meta WHERE key=?").get(k)?.value;
+  const setMeta = (k, v) => db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)").run(k, String(v));
+  if (getMeta("store_fts_since") == null) {
+    setMeta("store_fts_since", sinceMs ?? now() - 4 * 864e5);
+    setMeta("store_fts_recheck", 0);
+  }
+  const since = Number(getMeta("store_fts_since"));
+  const homeCursor = Number(getMeta("search_fts_cursor")) || 0; // home's own fill had got this far at the seed
+  const slice = db.prepare("SELECT rowid r, video_id, title, artists_json, last_seen FROM tracks WHERE rowid > ? ORDER BY rowid LIMIT ?");
+  const del = db.prepare("DELETE FROM search_fts WHERE rowid=?");
+  const has = db.prepare("SELECT 1 FROM search_fts WHERE rowid=?");
+  const ins = db.prepare("INSERT INTO search_fts(rowid,video_id,title,artists) VALUES(?,?,?,?)");
+  let done = getMeta("store_fts_recheck") === "done";
+  let total = 0;
+  function step(limit = 2000) {
+    if (done) return false;
+    const cur = Number(getMeta("store_fts_recheck")) || 0;
+    const rows = slice.all(cur, limit);
+    if (!rows.length) {
+      setMeta("store_fts_recheck", "done");
+      done = true;
+      log.log?.(`[catalog-store] search index caught up (${total} tracks indexed)`);
+      return false;
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const r of rows) {
+        // last_seen moves with every upsert: changed since the seed, or never indexed at home.
+        // Unchanged since the seed and already indexed (home indexes a new
+        // track when it's written; its cursor only covers older ones): as is.
+        if ((r.last_seen ?? 0) < since && (r.r <= homeCursor || has.get(r.r))) continue;
+        del.run(r.r);
+        if (r.title) ins.run(r.r, r.video_id, normSearch(r.title), normSearch(artistsText(r.artists_json)));
+        total++;
+      }
+      setMeta("store_fts_recheck", rows.at(-1).r);
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    return true;
+  }
+  return { step };
+}
 
 const MAX_BODY = 32 * 1024 * 1024; // compressed
 const MAX_RAW = 128 * 1024 * 1024; // after gunzip
@@ -65,12 +141,13 @@ export function changesetHeader(data) {
 }
 
 /** Opens the catalog copy and returns the HTTP handler pieces. */
-export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console }) {
+export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console, ftsSinceMs } = {}) {
   if (!key) throw new Error("STORE_PUSH_KEY missing");
   const db = new DatabaseSync(dbFile);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-${cacheKiB}; PRAGMA mmap_size=0; PRAGMA journal_size_limit=134217728;`);
   // origin "store": never pushes anything (changes applied from others aren't recorded), the outbox stays empty.
   const feed = new ChangeFeed({ db, outFile, origin: "store", keepMs: 864e5 });
+  const search = keepSearchIndex(db, { sinceMs: ftsSinceMs, log });
   const keyBuf = Buffer.from(key);
   const authed = (req) => {
     const got = Buffer.from(String(req.headers["x-store-key"] || ""));
@@ -192,7 +269,7 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
     req.on("error", () => {});
   });
   server.requestTimeout = 5 * 60_000; // receiving the body; applying it may take longer
-  return { server, db, feed, applyBatch, close: () => (feed.close(), db.close(), server.close()) };
+  return { server, db, feed, applyBatch, search, close: () => (feed.close(), db.close(), server.close()) };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -200,6 +277,25 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT) || 8095;
   const s = createStore({ dbFile, key: process.env.STORE_PUSH_KEY });
   s.server.listen(port, "127.0.0.1", () => console.log(`[catalog-store] ${dbFile} on 127.0.0.1:${port}`));
+  // The one-time search index pass (~12M tracks): small slices, and only
+  // while the disk is calm. Songs stream from this disk: at full speed the
+  // pass held io pressure at ~50% (2026-12-22). node runs one thing at a
+  // time, so a slice never lands inside an apply.
+  const ioBusy = () => {
+    try {
+      return Number(/some avg10=([\d.]+)/.exec(readFileSync("/proc/pressure/io", "utf8"))?.[1]) > 20;
+    } catch {
+      return false;
+    }
+  };
+  const fts = setInterval(() => {
+    if (ioBusy()) return;
+    try {
+      if (!s.search.step(500)) clearInterval(fts);
+    } catch (e) {
+      console.error(`[catalog-store] search index pass: ${e.message}`);
+    }
+  }, 3000);
   const bye = () => {
     s.close();
     process.exit(0);

@@ -12,6 +12,10 @@ test("home-only paths", () => {
     assert.ok(!isHomeOnlyPath(p), p);
 });
 
+test("waiting sign-ups and the desktop exchange go home", () => {
+  for (const p of ["/account/google", "/account/google/poll", "/account/google/desktop"]) assert.ok(isHomeOnlyPath(p), p);
+});
+
 test("X-MP-User only forwarded for the master token", () => {
   const req = { headers: { authorization: "Bearer t", "x-mp-user": "aaaaaaaaaaaa", range: "bytes=0-1", cookie: "no" } };
   assert.equal(forwardHeaders(req, { isMaster: false, ip: "1.2.3.4" })["x-mp-user"], undefined);

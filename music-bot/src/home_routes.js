@@ -18,6 +18,8 @@ const HOME_ONLY = [
   /^\/share\/song$/,
   /^\/s\/[A-Za-z2-9]{8}(\/(audio|cover|info))?$/, // song links only
   /^\/recommend(\/|$)/,
+  // Includes /account/google/poll and /desktop (never answered by a mirror
+  // itself: they aren't in index.js's LOCAL_WHEN_HOME_DOWN).
   /^\/account\//,
   /^\/reports$/,
   // Kept on home so every server sees the same ones: shared playlist codes,

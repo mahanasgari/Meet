@@ -236,7 +236,7 @@ var state = {
   userUid: "", userData: {}, userErr: {}, userLoading: {}, up: { range: null, sessN: 30, playN: 100, q: "", openSess: {} }
 };
 var PAGES = [
-  ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["listening", "Listening"],
+  ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
   ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
@@ -271,6 +271,7 @@ function load(auto) {
     state.err = "";
     state.updated = new Date();
     render();
+    loadSignups();
   }).catch(function (e) {
     if (!state.token) return;
     state.err = "Could not load data (" + e.message + "). Showing the last data received.";
@@ -1383,6 +1384,38 @@ function pageFeedback() {
   return '<div class="toolbar"><input type="search" id="fbQ" placeholder="Search feedback" value="' + esc(state.fbQ) + '"></div><div id="fbList">' + fbList() + "</div>";
 }
 
+/* Sign-ups: who may register, and the requests waiting (mode "approval"). */
+function loadSignups() {
+  Promise.all([api("signups?status=all"), api("invites/settings")]).then(function (r) {
+    state.signups = arr(r[0] && r[0].requests);
+    state.regMode = r[1] && r[1].mode;
+    renderChrome();
+    var e = $("signupsBox"); if (e) e.innerHTML = signupsBody();
+  }).catch(function (e) { var x = $("signupsBox"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function pendingSignups() { return arr(state.signups).filter(function (s) { return s.status === "pending"; }).length; }
+function signupRow(s) {
+  var btn = function (how, cls, label) { return ' <button class="btn sm ' + cls + '" data-act="sudo" data-a="' + how + '" data-id="' + esc(s.id) + '">' + label + "</button>"; };
+  return '<div class="card" style="margin-bottom:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">' +
+    (/^https:/.test(s.picture || "") ? '<img src="' + esc(s.picture) + '" alt="" width="40" height="40" style="border-radius:50%;flex:none">' : "") +
+    '<div style="flex:1;min-width:0"><div><b>' + esc(s.name || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
+    '<div class="muted">' + esc(s.email || "–") + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
+    (s.status === "approved" ? "" : btn("approve", "primary", "Approve")) + (s.status === "pending" ? btn("reject", "", "Reject") : "") + "</div></div>";
+}
+function signupsBody() {
+  if (!state.signups) return empty("Loading…");
+  var modes = [["invite_only", "Invite only"], ["approval", "Approval (beta)"], ["open", "Open"], ["disabled", "Closed"]];
+  var list = state.signups.slice().sort(function (a, b) { return (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1); });
+  return '<div class="toolbar"><span class="muted">New sign-ups:</span>' + modes.map(function (m) {
+    return '<button class="chip ' + (state.regMode === m[0] ? "on" : "") + '" data-act="regmode" data-v="' + m[0] + '">' + m[1] + "</button>";
+  }).join("") + '<span class="muted">' + fmt(pendingSignups()) + " pending</span></div>" +
+    (list.length ? list.map(signupRow).join("") : empty("No sign-up requests"));
+}
+function pageSignups() {
+  if (!state.signups) setTimeout(loadSignups, 0);
+  return card("Sign-up requests", '<div id="signupsBox">' + signupsBody() + "</div>");
+}
+
 /* Explore moderation: public playlists, reported first. */
 function exploreRow(p) {
   var cover = arr(p.cover)[0];
@@ -1747,6 +1780,18 @@ function handleAct(a) {
       load();
     }).catch(function (e) { if (state.token) toast("Failed: " + e.message); });
   } else if (act === "copycode" || act === "copymsg") copyText(a.getAttribute("data-v"));
+  else if (act === "sudo") {
+    var su = a.getAttribute("data-a");
+    a.disabled = true;
+    api("signups/" + su, { body: { id: a.getAttribute("data-id") } })
+      .then(function () { toast(su === "approve" ? "Approved" : "Rejected"); loadSignups(); })
+      .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
+  }
+  else if (act === "regmode") {
+    api("invites/settings", { body: { mode: a.getAttribute("data-v") } })
+      .then(function () { toast("Saved"); loadSignups(); })
+      .catch(function (e) { toast("Failed: " + e.message); });
+  }
   else if (act === "exreload") { state.explore = null; loadExplore(); }
   else if (act === "ltreload") { state.lt = null; loadLyrics(); }
   else if (act === "ltstatus") { state.ltStatus = a.getAttribute("data-s"); state.lt = null; var ll = $("ltList"); if (ll) ll.innerHTML = ltList(); loadLyrics(); }
@@ -1823,7 +1868,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";
@@ -1832,7 +1877,7 @@ function route() {
   window.scrollTo(0, 0);
 }
 function renderChrome() {
-  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + "</a>"; }).join("");
+  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + (p[0] === "signups" && pendingSignups() ? " (" + pendingSignups() + ")" : "") + "</a>"; }).join("");
   $("title").textContent = (PAGES.filter(function (p) { return p[0] === state.page; })[0] || PAGES[0])[1];
   $("range").value = String(state.days);
   $("upd").textContent = state.updated ? "Updated " + pad2(state.updated.getHours()) + ":" + pad2(state.updated.getMinutes()) : "";

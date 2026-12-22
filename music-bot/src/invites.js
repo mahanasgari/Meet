@@ -8,6 +8,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { googleClientIds } from "./google_auth.js";
 
 const sign = (secret, body) =>
   createHmac("sha256", secret).update(body).digest("base64url").slice(0, 32);
@@ -29,7 +30,7 @@ export function verifyUserToken(secret, token) {
 
 // No 0/O/1/I/L: codes get read out loud and typed by hand.
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const MODES = new Set(["invite_only", "open", "disabled"]);
+const MODES = new Set(["invite_only", "open", "approval", "disabled"]);
 
 export function newCode() {
   let s = "";
@@ -130,7 +131,7 @@ export class InviteStore {
     return {
       mode: this.registrationMode(),
       defaultInviteQuota: this.defaultQuota(),
-      google: Boolean(process.env.GOOGLE_CLIENT_ID),
+      google: googleClientIds().length > 0,
     };
   }
 
@@ -151,6 +152,33 @@ export class InviteStore {
       disabled: false,
       maxRedeems: unlimited ? null : maxRedeems === undefined ? 1 : maxRedeems,
       createdBy: createdBy || null,
+    };
+    this.data.invites[code] = entry;
+    this.save();
+    return { code, ...entry };
+  }
+
+  /**
+   * An existing user who came in another way (Google sign-up approved by the
+   * admin): an entry with a code nobody can redeem, so they show in the
+   * Users list and can be blocked or removed like everyone else.
+   */
+  member({ uid, name, email = null, source = "google" }) {
+    const found = Object.entries(this.data.invites).find(([, e]) => e.uid === uid);
+    if (found) return { code: found[0], ...found[1] };
+    let code;
+    do code = newCode();
+    while (this.data.invites[code]);
+    const entry = {
+      name: String(name || email || "Friend").slice(0, 60),
+      uid,
+      created: new Date().toISOString(),
+      redeemed: 1,
+      disabled: false,
+      maxRedeems: 0, // never redeemable
+      createdBy: null,
+      source,
+      ...(email ? { email: String(email).slice(0, 200) } : {}),
     };
     this.data.invites[code] = entry;
     this.save();

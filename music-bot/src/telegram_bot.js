@@ -26,6 +26,21 @@ export function parseCommand(text) {
 
 const TEHRAN_MS = 3.5 * 3600_000;
 
+/** A sign-up request as a message. */
+export function signupText(r) {
+  const at = new Date(Date.parse(r.createdAt) + TEHRAN_MS).toISOString().slice(5, 16).replace("T", " ");
+  return `🙋 <b>Sign-up request</b>\n${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}\n${at} (Tehran)`;
+}
+
+const signupButtons = (id) => ({
+  reply_markup: {
+    inline_keyboard: [[
+      { text: "Approve", callback_data: `su:a:${id}` },
+      { text: "Reject", callback_data: `su:r:${id}` },
+    ]],
+  },
+});
+
 /** Which scheduled reports are due at `nowMs` (Tehran = UTC+3:30, no DST). */
 export function dueReports(nowMs, state = {}) {
   const t = new Date(nowMs + TEHRAN_MS);
@@ -50,7 +65,8 @@ export class TelegramBot {
    * @param {Record<string, (arg: string) => string | Promise<string>>} o.commands  reply HTML per command
    * @param {string[]} [o.chatIds]  chats linked from the environment
    */
-  constructor({ token, dir, dashboardUrl, commands, chatIds = [] }) {
+  constructor({ token, dir, dashboardUrl, commands, chatIds = [], signups = null }) {
+    this.signups = signups; // a SignupStore (home server)
     this.api = `https://api.telegram.org/bot${token}`;
     this.dir = dir;
     this.file = join(dir, "telegram.json");
@@ -158,6 +174,45 @@ export class TelegramBot {
     return results.some((r) => r.status === "fulfilled");
   }
 
+  /** A new sign-up request, to every linked chat (muting is for alerts). */
+  async notifySignup(request) {
+    const results = await Promise.allSettled(
+      this.state.chats.map((c) => this.send(c, signupText(request), signupButtons(request.id))),
+    );
+    return results.some((r) => r.status === "fulfilled");
+  }
+
+  /** Approve / Reject pressed under a sign-up request. */
+  async handleCallback(cq) {
+    const chat = cq?.message?.chat;
+    // Only the linked admin, pressing in their own private chat.
+    if (chat?.type !== "private" || !this.state.chats.includes(String(chat.id)) || String(cq.from?.id) !== String(chat.id)) return;
+    const m = /^su:([ar]):([A-Za-z0-9]{1,32})$/.exec(String(cq.data || ""));
+    if (!m || !this.signups) return;
+    const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, text });
+    const who = cq.from.first_name || cq.from.username || "admin";
+    let r;
+    try {
+      r = m[1] === "a" ? this.signups.approve(m[2], who) : this.signups.reject(m[2], who);
+    } catch (e) {
+      console.error("[telegram] sign-up decision failed:", e.message);
+      await answer("Failed, try the dashboard");
+      return;
+    }
+    if (!r) {
+      await answer("Request not found");
+      return;
+    }
+    const outcome = r.status === "approved" ? `✅ Approved by ${escHtml(r.decidedBy)}` : "⛔ Rejected";
+    await answer(r.status === "approved" ? "Approved" : "Rejected").catch(() => undefined);
+    await this.call("editMessageText", {
+      chat_id: chat.id,
+      message_id: cq.message.message_id,
+      text: `${signupText(r)}\n\n${outcome}`,
+      parse_mode: "HTML",
+    });
+  }
+
   dashButton() {
     return { reply_markup: { inline_keyboard: [[{ text: "Open dashboard", url: this.dashboardUrl }]] } };
   }
@@ -174,12 +229,13 @@ export class TelegramBot {
       try {
         const updates = await this.call(
           "getUpdates",
-          { offset: this.state.offset, timeout: 50, allowed_updates: ["message"] },
+          { offset: this.state.offset, timeout: 50, allowed_updates: ["message", "callback_query"] },
           65_000,
         );
         for (const u of updates) {
           this.state.offset = u.update_id + 1;
-          await this.handle(u.message).catch((e) => console.error("[telegram] reply failed:", e.message));
+          const work = u.callback_query ? this.handleCallback(u.callback_query) : this.handle(u.message);
+          await work.catch((e) => console.error("[telegram] reply failed:", e.message));
         }
         if (updates.length) this.save();
       } catch (e) {
@@ -236,6 +292,7 @@ export class TelegramBot {
           "/alerts — latest alerts",
           "/feedback — latest feedback",
           "/invite Name — new invite code",
+          "/signups — sign-up requests waiting",
           "/report — yesterday's digest now",
           "/week — weekly digest now",
           "/reports off · /reports on — daily and weekly digests",
@@ -244,6 +301,13 @@ export class TelegramBot {
           "/unlink — stop alerts in this chat",
         ].join("\n"),
       );
+      return;
+    }
+    if (c.cmd === "signups") {
+      const list = this.signups?.list("pending") || [];
+      if (!list.length) await this.send(chat, "No sign-up requests waiting.");
+      for (const r of list.slice(0, 10)) await this.send(chat, signupText(r), signupButtons(r.id));
+      if (list.length > 10) await this.send(chat, `${list.length - 10} more on the dashboard.`, this.dashButton());
       return;
     }
     if (c.cmd === "dashboard") {

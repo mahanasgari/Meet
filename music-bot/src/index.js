@@ -50,6 +50,8 @@ import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from 
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
+import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
+import { SignupStore, googleSignIn, pollSignup } from "./signups.js";
 import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js";
 import { isHomeOnlyPath, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
@@ -106,25 +108,6 @@ import {
   TrackSource,
   dispose,
 } from "@livekit/rtc-node";
-
-/** Verify a Google ID token via Google's tokeninfo endpoint (no extra deps). */
-async function verifyGoogleIdToken(idToken, clientId) {
-  if (!idToken || !clientId) return null;
-  try {
-    const r = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
-      { signal: AbortSignal.timeout(8_000) },
-    );
-    if (!r.ok) return null;
-    const j = await r.json();
-    if (j.aud !== clientId) return null;
-    if (!(j.email_verified === true || j.email_verified === "true")) return null;
-    if (!j.sub) return null;
-    return { sub: String(j.sub), email: j.email ? String(j.email) : null };
-  } catch {
-    return null;
-  }
-}
 
 const PORT = Number(process.env.PORT || 4100);
 const SAMPLE_RATE = 48_000;
@@ -237,6 +220,9 @@ const userLimiter = new RateLimiter(
 );
 const redeemLimiter = new RateLimiter(10, 10 * 60_000);
 const accountLimiter = new RateLimiter(10, 10 * 60_000);
+// Its own, larger allowance: a waiting app asks every few seconds.
+const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
+const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 setInterval(() => usage.save(), 60_000).unref();
 async function refreshBlocked() {
@@ -1427,6 +1413,16 @@ const accounts = sharedDocs
       }),
     })
   : null;
+// Google sign-ups waiting for the admin (registration mode "approval").
+const signups = accounts
+  ? new SignupStore({
+      accounts,
+      invites,
+      backend: docsBackend(sharedDocs, "signup_requests"),
+      onNew: (r) => tgBot?.notifySignup(r),
+    })
+  : null;
+if (tgBot && !HOME_URL) tgBot.signups = signups;
 // Explore: public playlists (home only, own small database).
 // On every server (synced from home); only home answers /explore for now.
 const publicPlaylists = sharedDocs ? new PublicPlaylists({ file: joinPath(SHARES, "explore", "playlists.db"), cleanTrack: (t) => cleanShareTrack(t) }) : null;
@@ -4902,8 +4898,9 @@ const server = http.createServer(async (req, res) => {
         }
         return;
       }
-      if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "link/google"].includes(sub)) {
-        if (!accountLimiter.hit(clientIp(req))) {
+      if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "google/desktop", "google/poll", "link/google"].includes(sub)) {
+        const limiter = sub === "google/poll" ? signupPollLimiter : accountLimiter;
+        if (!limiter.hit(clientIp(req))) {
           sendJson(res, 429, { error: "too_many_attempts" });
           return;
         }
@@ -4978,13 +4975,32 @@ const server = http.createServer(async (req, res) => {
           }
           return;
         }
-        if (sub === "google" || sub === "link/google") {
-          const clientId = process.env.GOOGLE_CLIENT_ID;
-          if (!clientId) {
+        if (sub === "google/poll") {
+          const r = pollSignup({
+            request: body.request,
+            signups,
+            accounts,
+            isBlocked,
+            makeToken: (uid) => makeUserToken(MUSIC_API_TOKEN, uid),
+          });
+          sendJson(res, r.status, r.body);
+          return;
+        }
+        if (sub === "google" || sub === "google/desktop" || sub === "link/google") {
+          let idToken = String(body.idToken || "");
+          if (sub === "google/desktop") {
+            const x = await exchangeDesktopCode(body);
+            if (x.error) {
+              sendJson(res, x.status, { error: x.error });
+              return;
+            }
+            idToken = x.idToken;
+          }
+          if (!googleVerifier.enabled) {
             sendJson(res, 404, { error: "google_disabled" });
             return;
           }
-          const verified = await verifyGoogleIdToken(String(body.idToken || ""), clientId);
+          const verified = await googleVerifier.verify(idToken);
           if (!verified) {
             sendJson(res, 401, { error: "bad_google_token" });
             return;
@@ -5008,50 +5024,17 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           // Login or register with Google.
-          let uidForNew = null;
-          const existing = accounts.findByGoogleSub(verified.sub);
-          if (!existing) {
-            const mode = invites.registrationMode();
-            if (mode === "disabled") {
-              sendJson(res, 403, { error: "registration_disabled" });
-              return;
-            }
-            if (mode === "invite_only") {
-              const entry = body.inviteCode ? invites.redeem(body.inviteCode) : null;
-              if (!entry) {
-                sendJson(res, 403, { error: "invite_required" });
-                return;
-              }
-              uidForNew = entry.uid;
-            } else {
-              // open: mint a fresh uid via a throwaway invite entry pattern
-              uidForNew = randomBytes(6).toString("hex");
-            }
-          }
-          try {
-            const r = accounts.loginOrRegisterGoogle({
-              googleSub: verified.sub,
-              googleEmail: verified.email,
-              uid: existing?.uid || uidForNew,
-            });
-            if (!r) {
-              sendJson(res, 403, { error: "invite_required" });
-              return;
-            }
-            if (isBlocked(r.uid)) {
-              sendJson(res, 403, { error: "blocked" });
-              return;
-            }
-            sendJson(res, 200, {
-              token: makeUserToken(MUSIC_API_TOKEN, r.uid),
-              username: r.username,
-              uid: r.uid,
-              created: r.created,
-              recoveryCode: r.recoveryCode,
-            });
-          } catch (e) {
-            sendJson(res, 400, { error: String(e.message) });
-          }
+          const r = googleSignIn({
+            verified,
+            inviteCode: body.inviteCode,
+            accounts,
+            invites,
+            signups,
+            isMirror: Boolean(HOME_URL),
+            isBlocked,
+            makeToken: (uid) => makeUserToken(MUSIC_API_TOKEN, uid),
+          });
+          sendJson(res, r.status, r.body);
           return;
         }
         const uid =
@@ -5657,6 +5640,35 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(log);
+      return;
+    }
+
+    // --- Sign-up requests (the server secret only; home only).
+    if (url.pathname === "/admin/signups" || url.pathname.startsWith("/admin/signups/")) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!signups || HOME_URL) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/admin/signups") {
+        sendJson(res, 200, { requests: signups.list(url.searchParams.get("status") || "pending") });
+        return;
+      }
+      const act = /^\/admin\/signups\/(approve|reject)$/.exec(url.pathname)?.[1];
+      if (req.method === "POST" && act) {
+        const body = await readBody(req, 2_000).catch(() => ({}));
+        try {
+          const r = signups[act](String(body.id || ""), "dashboard");
+          sendJson(res, r ? 200 : 404, r || { error: "not_found" });
+        } catch (e) {
+          sendJson(res, 400, { error: String(e.message) });
+        }
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
       return;
     }
 

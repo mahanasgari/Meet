@@ -3,14 +3,16 @@
 //
 // Env: CATALOG_DB (the copy), MUSIC_API_TOKEN (required), PORT (8096), HOST
 // (127.0.0.1), HOME_URL (base of home's /app/revoked.json, e.g.
-// https://miniplayer.ir/extractor) and HOME_HOST_HEADER (optional).
+// https://miniplayer.ir/extractor) and HOME_HOST_HEADER (optional), USERS_DIR
+// (a copy of home's shares/users with its file times, kept fresh by another
+// process; unset: /song/related and /recommend are left to home).
 // Restart it after the copy is re-seeded (it holds the old file open).
 import http from "node:http";
 import https from "node:https";
 import { Catalog } from "./catalog.js";
 import { createIranCatalog, routePath } from "./iran_catalog.js";
 
-const { CATALOG_DB, MUSIC_API_TOKEN, HOME_HOST_HEADER } = process.env;
+const { CATALOG_DB, MUSIC_API_TOKEN, HOME_HOST_HEADER, USERS_DIR } = process.env;
 const PORT = Number(process.env.PORT) || 8096;
 const HOST = process.env.HOST || "127.0.0.1";
 const HOME_URL = (process.env.HOME_URL || "").replace(/\/+$/, "");
@@ -57,7 +59,7 @@ setInterval(refreshBlocked, 5 * 60_000).unref();
 
 const catalog = new Catalog(CATALOG_DB, { readOnly: true });
 catalog.db.exec("PRAGMA busy_timeout=5000");
-const iran = createIranCatalog({ catalog, token: MUSIC_API_TOKEN, blocked: (uid) => blockedUids.has(uid) });
+const iran = createIranCatalog({ catalog, token: MUSIC_API_TOKEN, usersDir: USERS_DIR || null, blocked: (uid) => blockedUids.has(uid) });
 
 // --- One log line a minute: per route answered / 404 (answered or left to home) / errors, median ms.
 let stats = new Map();

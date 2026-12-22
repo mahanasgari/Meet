@@ -53,6 +53,45 @@ export function moodSongsAnswer(catalog, url) {
   return [200, moodShelf(catalog, mood, Number(url.searchParams.get("limit")) || 40, seed == null || seed === "" ? undefined : Number(seed))];
 }
 
+const recommendLimit = (url) => Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 50);
+
+/** Like /charts/weekly's items, so the app parses them the same way. */
+const recommendItems = (list) => ({
+  items: list.filter((x) => x.title).map((x) => ({
+    id: `yt_${x.videoId}`,
+    title: x.title,
+    artist: x.artist || "",
+    reason: (x.reasons || [])[0] || "",
+    archived: Boolean(x.archived),
+  })),
+});
+
+/** GET /recommend/similar. */
+export function recommendSimilarAnswer(recommender, url) {
+  const limit = recommendLimit(url);
+  const id = String(url.searchParams.get("id") || "").replace(/^yt_/, "");
+  return recommendItems(/^[A-Za-z0-9_-]{11}$/.test(id) ? recommender.similarTo(id, { limit }) : []);
+}
+
+/**
+ * GET /recommend. [mpUser]: the friend asking; [isMaster]: the server's own
+ * secret was sent; [ownerUid]: who the owner is taken to be.
+ */
+export function recommendAnswer(recommender, url, { mpUser, isMaster, ownerUid }) {
+  const limit = recommendLimit(url);
+  // A friend gets their own picks; the owner's secret may ask for anyone.
+  // (The owner's PC uses the secret: default to the heaviest listener.)
+  let uid = mpUser || (isMaster ? String(url.searchParams.get("uid") || "") : "");
+  if (!uid && isMaster) uid = ownerUid() || "";
+  // Optional cold-start seeds from the app's Tune sheet (comma-separated names).
+  const seedArtists = String(url.searchParams.get("seeds") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  return recommendItems(recommender.forUser(uid, { limit, seedArtists }).items);
+}
+
 /** limit and lang of GET /discover/new and /discover/trending. */
 export function discoverParams(url) {
   const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 80);

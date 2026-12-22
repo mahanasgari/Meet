@@ -1,0 +1,23 @@
+[Unit]
+Description=MiniPlayer slim catalog copy on bl-iran (search/suggestions tables), fed by the Iran store
+After=network.target
+
+[Service]
+Type=simple
+# STORE_PUSH_KEY=... = the store's FORWARD_KEY (chmod 600, never in git)
+EnvironmentFile=/etc/mp-slim-store.env
+Environment=CATALOG_DB=/srv/mp-slim/slim.db PORT=8097 STORE_SLIM=1
+ExecStart=/opt/mp-catalog/node /opt/mp-catalog/mp-catalog-store.mjs
+WorkingDirectory=/opt/mp-catalog
+Restart=on-failure
+RestartSec=10
+User=root
+Nice=5
+MemoryHigh=300M
+MemoryMax=400M
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/srv/mp-slim
+
+[Install]
+WantedBy=multi-user.target

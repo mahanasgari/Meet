@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,8 @@ import { Catalog } from "../src/catalog.js";
 import {
   lyricsSongBody,
   moodSongsAnswer,
+  recommendAnswer,
+  recommendSimilarAnswer,
   songInfoAnswer,
   songMetaWithIsrc,
   trendingAnswer,
@@ -16,6 +18,8 @@ import {
 import { createIranCatalog } from "../src/iran_catalog.js";
 import { makeUserToken } from "../src/invites.js";
 import { smartSearch } from "../src/smart_search.js";
+import { Recommender } from "../src/recommend.js";
+import { _clearRelatedCache, songRelated } from "../src/song_related.js";
 
 const TOKEN = "secret-token";
 const UID = "aaaaaaaaaaaa";
@@ -133,6 +137,7 @@ test("writes, other routes and answers only home has are left to home", async ()
     ["POST", "/lyrics/song/reject"],
     ["GET", `/song/related?id=${A}`],
     ["GET", "/recommend"],
+    ["GET", `/recommend/similar?id=${A}`],
     ["GET", "/discover/new"],
   ]) {
     const r = await call(path, { method });
@@ -173,4 +178,72 @@ test("search goes to home once the copy's index misses new tracks", async () => 
   // A synced track: the row arrives, the (unsynced) search index doesn't.
   home.db.prepare("INSERT INTO tracks(video_id,title,first_seen,last_seen) VALUES('song0000003','Green',1,1)").run();
   assert.equal((await call("/search/smart?q=blue")).status, 404);
+});
+
+test("suggestions answer what home's recommender gives for the same plays and listener files", async () => {
+  const OTHER = "cccccccccccc";
+  const [C, D, E, F] = ["song0000004", "song0000005", "song0000006", "song0000007"];
+  for (const [i, [id, title, artist]] of [[C, "Third", "Dariush"], [D, "Fourth", "Hayedeh"], [E, "Fifth", "Moein"]].entries()) {
+    home.stored(id, { msgId: 10 + i, title, artist });
+  }
+  home.db.prepare("INSERT INTO tracks(video_id,title,artists_json,first_seen,last_seen) VALUES(?,?,?,1,1)")
+    .run(F, "Sixth", JSON.stringify([{ name: "Sattar" }]));
+  const rel = home.db.prepare("INSERT INTO related(video_id,related_id,kind,rank) VALUES(?,?,?,?)");
+  rel.run(A, C, "related", 0);
+  rel.run(A, D, "next", 1);
+  rel.run(C, E, "related", 0);
+  home.db.prepare("INSERT INTO lastfm_similar(video_id,similar_id,match) VALUES(?,?,?)").run(A, F, 0.9);
+  home.recordPlays([{ videoId: C, uid: OTHER }, { videoId: D, uid: OTHER }, { videoId: E, uid: OTHER }]);
+  // Home's listener files: <sync id>.jsonl and links.json (storeSyncLines).
+  const usersDir = mkdtempSync(join(tmpdir(), "irancat-users-"));
+  const ts = Date.now() - 60_000;
+  writeFileSync(join(usersDir, "device1.jsonl"), [
+    { t: "like", id: E, ts, ti: "Fifth", a: "Moein" },
+    { t: "dislike", id: D, ts: ts + 1 },
+    { t: "play", id: A, ts: ts + 2, s: 100 },
+  ].map((x) => JSON.stringify(x)).join("\n") + "\n");
+  writeFileSync(join(usersDir, "links.json"), JSON.stringify({ device1: UID }));
+
+  const iran = createIranCatalog({ catalog: copy, token: TOKEN, usersDir });
+  const srv = http.createServer(async (req, res) => {
+    if (!(await iran.handle(req, res, new URL(req.url, "http://x")))) res.writeHead(404).end("{}");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const old = base;
+  base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const recommender = new Recommender({ catalog: home, usersDir });
+    const owner = () => recommender.users()[0]?.uid || null;
+    assert.equal(owner(), OTHER);
+    for (const [query, headers, mpUser] of [
+      ["", user, UID],
+      ["?limit=2", master, undefined], // the owner: heaviest listener
+      [`?uid=${UID}`, master, undefined],
+      ["?uid=nobody000000&seeds=Googoosh,%20Ebi", master, undefined],
+      [`?uid=${OTHER}`, user, UID], // a friend can't ask for another
+      [`?uid=${OTHER}`, { ...master, "x-mp-user": UID }, UID],
+    ]) {
+      const expected = recommendAnswer(recommender, new URL(`http://x/recommend${query}`), { mpUser, isMaster: headers !== user, ownerUid: owner });
+      assert.ok(expected.items.length, query);
+      const r = await answers(`/recommend${query}`, expected, { headers });
+      assert.equal(r.headers.get("cache-control"), null);
+    }
+    for (const query of [`?id=yt_${A}`, `?id=${A}&limit=2`, "?id=nope"]) {
+      const expected = recommendSimilarAnswer(recommender, new URL(`http://x/recommend/similar${query}`));
+      assert.equal(expected.items.length > 0, query !== "?id=nope");
+      await answers(`/extractor/recommend/similar${query}`, expected);
+    }
+    for (const [id, headers, uid] of [[`yt_${A}`, user, UID], [A, master, OTHER], [C, user, UID], ["nope", user, UID]]) {
+      // The cache is per (song, listener), not per catalog: empty it between the two.
+      _clearRelatedCache();
+      const expected = songRelated(home, recommender, id, uid);
+      _clearRelatedCache();
+      await answers(`/song/related?id=${id}`, expected, { headers });
+      if (id !== "nope") assert.ok(expected.similar.length, id);
+    }
+    assert.equal((await call("/recommend", { headers: {} })).status, 401);
+  } finally {
+    base = old;
+    srv.close();
+  }
 });

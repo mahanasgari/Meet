@@ -1,15 +1,19 @@
 // Catalog reads answered in Iran from the store's full copy of home's catalog
 // (read only), with the same JSON home gives. Whatever isn't answered here
 // (handle() -> false) goes to home: other routes, writes, and reads this copy
-// can't answer exactly (/song/related and /recommend need the recommender,
-// /discover/new home's 30-minute lists).
+// can't answer exactly (/discover/new home's 30-minute lists; /song/related
+// and /recommend without the listener files the recommender reads).
 import { extractBearerOrHeader, corsAndPackedHeaders } from "./http_common.js";
 import { verifyUserToken } from "./invites.js";
 import { smartSearch } from "./smart_search.js";
+import { Recommender } from "./recommend.js";
+import { songRelated } from "./song_related.js";
 import {
   discoverParams,
   lyricsSongBody,
   moodSongsAnswer,
+  recommendAnswer,
+  recommendSimilarAnswer,
   songInfoAnswer,
   songMetaWithIsrc,
   trendingAnswer,
@@ -65,13 +69,17 @@ function send(res, status, body, headers = null) {
  */
 function searchIndexCurrent(catalog) {
   if (!catalog.ftsMode) return false;
+  // A copy still filling its index (the store's one-time pass, or a fresh
+  // slim copy) would give partial results: home answers until it's done.
+  const pass = catalog.db.prepare("SELECT value FROM meta WHERE key='store_fts_recheck'").get()?.value;
+  if (pass != null && pass !== "done") return false;
   const last = catalog.db.prepare("SELECT rowid r FROM tracks WHERE title IS NOT NULL AND title != '' ORDER BY rowid DESC LIMIT 1").get();
   return !last || Boolean(catalog.db.prepare("SELECT 1 FROM search_fts WHERE rowid=?").get(last.r));
 }
 
 const songId = (url) => String(url.searchParams.get("id") || "").replace(/^yt_/, "");
 
-export function createIranCatalog({ catalog, token, blocked = () => false, log = console, now = Date.now }) {
+export function createIranCatalog({ catalog, token, usersDir = null, blocked = () => false, log = console, now = Date.now }) {
   if (!token) throw new Error("MUSIC_API_TOKEN missing");
 
   /** index.js requireApiToken without the rate limit and usage count (home's). */
@@ -138,6 +146,26 @@ export function createIranCatalog({ catalog, token, blocked = () => false, log =
       send(res, 200, trendingAnswer(catalog, discoverParams(url)));
     },
   };
+
+  // Suggestions, as home makes them: only with a copy of home's listener files
+  // (skips, likes, links.json). A failed /recommend here is left to home.
+  if (usersDir) {
+    const recommender = new Recommender({ catalog, usersDir });
+    const isMaster = (req) => extractBearerOrHeader(req) === token;
+    const ownerUid = () => recommender.users()[0]?.uid || null; // index.js ownerUid
+    Object.assign(routes, {
+      "GET /song/related": (req, res, url) => {
+        const uid = req.mpUser || (isMaster(req) ? ownerUid() : null);
+        send(res, 200, songRelated(catalog, recommender, url.searchParams.get("id"), uid));
+      },
+      "GET /recommend": (req, res, url) => {
+        send(res, 200, recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMaster(req), ownerUid }));
+      },
+      "GET /recommend/similar": (req, res, url) => {
+        send(res, 200, recommendSimilarAnswer(recommender, url));
+      },
+    });
+  }
   const paths = new Set(Object.keys(routes).map((k) => k.split(" ")[1]));
 
   let songs = null; // { at, n }

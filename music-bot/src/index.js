@@ -18,7 +18,7 @@ import { buildWeeklyChart } from "./charts.js";
 import { discoverNew } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
 import { corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
-import { discoverParams, lyricsSongBody, moodSongsAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
+import { discoverParams, lyricsSongBody, moodSongsAnswer, recommendAnswer, recommendSimilarAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
 import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
 import { clipParams, makeClip } from "./clip.js";
@@ -5485,33 +5485,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "no_recommender" });
         return;
       }
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 50);
-      const toItem = (x) => ({
-        id: `yt_${x.videoId}`,
-        title: x.title,
-        artist: x.artist || "",
-        reason: (x.reasons || [])[0] || "",
-        archived: Boolean(x.archived),
-      });
       try {
         if (url.pathname === "/recommend/similar") {
-          const id = String(url.searchParams.get("id") || "").replace(/^yt_/, "");
-          const items = /^[A-Za-z0-9_-]{11}$/.test(id) ? recommender.similarTo(id, { limit }) : [];
-          sendJson(res, 200, { items: items.filter((x) => x.title).map(toItem) });
+          sendJson(res, 200, recommendSimilarAnswer(recommender, url));
           return;
         }
-        // A friend gets their own picks; the owner's secret may ask for anyone.
-        // (The owner's PC uses the secret: default to the heaviest listener.)
-        let uid = req.mpUser || (isMasterToken(req) ? String(url.searchParams.get("uid") || "") : "");
-        if (!uid && isMasterToken(req)) uid = ownerUid() || "";
-        // Optional cold-start seeds from the app's Tune sheet (comma-separated names).
-        const seedArtists = String(url.searchParams.get("seeds") || "")
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .slice(0, 12);
-        const r = recommender.forUser(uid, { limit, seedArtists });
-        sendJson(res, 200, { items: r.items.filter((x) => x.title).map(toItem) });
+        sendJson(res, 200, recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid }));
       } catch (e) {
         console.error("[recommend]", e.message);
         sendJson(res, 500, { error: "recommend_failed" });

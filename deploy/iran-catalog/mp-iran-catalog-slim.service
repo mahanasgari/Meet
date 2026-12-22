@@ -1,0 +1,23 @@
+[Unit]
+Description=MiniPlayer Iran catalog on bl-iran: search, moods, trending, suggestions from the slim copy (read only)
+After=network.target mp-slim-store.service
+
+[Service]
+Type=simple
+# MUSIC_API_TOKEN=... (chmod 600, never in git; copied from bl-store server-to-server)
+EnvironmentFile=/etc/mp-iran-catalog.env
+Environment=CATALOG_DB=/srv/mp-slim/slim.db USERS_DIR=/srv/mp-slim/users PORT=8096 HOST=127.0.0.1 HOME_URL=https://2.31.7.202/extractor HOME_HOST_HEADER=miniplayer.ir
+ExecStart=/opt/mp-catalog/node /opt/mp-iran-catalog/iran_catalog_main.mjs
+WorkingDirectory=/opt/mp-iran-catalog
+Restart=always
+RestartSec=5
+User=root
+MemoryHigh=700M
+MemoryMax=900M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/mp-slim
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

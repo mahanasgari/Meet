@@ -194,7 +194,7 @@ export function putFiles(dir, { files = [], keep = null } = {}) {
 }
 
 /** Opens the catalog copy and returns the HTTP handler pieces. */
-export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console, ftsSinceMs } = {}) {
+export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console, ftsSinceMs, slim = false, onApplied = null, health = null } = {}) {
   if (!key) throw new Error("STORE_PUSH_KEY missing");
   const db = new DatabaseSync(dbFile);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-${cacheKiB}; PRAGMA mmap_size=0; PRAGMA journal_size_limit=134217728;`);
@@ -225,7 +225,13 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
         e.position = pos;
         return e;
       };
-      if (!columns.has(r.tbl)) throw fail(`table ${r.tbl} missing here`);
+      if (!columns.has(r.tbl)) {
+        // A slim copy (bl-iran: only what search and suggestions read)
+        // keeps some tables only: their changes are skipped, the position
+        // still moves on (ChangeFeed.apply skips tables it doesn't have).
+        if (slim) continue;
+        throw fail(`table ${r.tbl} missing here`);
+      }
       const h = changesetHeader(r.data);
       if (!h) continue; // empty changeset: nothing to apply
       if (h.table !== r.tbl) throw fail(`change for ${h.table} filed under ${r.tbl}`);
@@ -250,6 +256,11 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
     try {
       const np = feed.apply(origin, todo); // rows + position, same transaction
       db.exec("COMMIT");
+      try {
+        onApplied?.(origin, todo);
+      } catch (e) {
+        log.error?.(`[catalog-store] onApplied: ${e.message}`);
+      }
       return { position: np, applied: todo.length };
     } catch (e) {
       try {
@@ -280,7 +291,7 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
         try {
           dbBytes = statSync(dbFile).size;
         } catch {}
-        return send(200, { ok: true, positions: syncPositions(db), dbBytes });
+        return send(200, { ok: true, positions: syncPositions(db), dbBytes, ...(health ? health() : {}) });
       }
       if (req.method === "GET" && url.pathname === "/rowids") return send(200, catalogRowIds(db));
       // Home's listener files (users/*.jsonl, links.json: skips, likes,
@@ -346,7 +357,33 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
 if (import.meta.url === `file://${process.argv[1]}`) {
   const dbFile = process.env.CATALOG_DB || "/srv/mp-catalog/catalog-full.db";
   const port = Number(process.env.PORT) || 8095;
-  const s = createStore({ dbFile, key: process.env.STORE_PUSH_KEY });
+  // Passing what this copy applies on to another copy (the slim one on
+  // bl-iran, same data centre): FORWARD_URL + FORWARD_KEY. Every origin's
+  // rows go under their own origin (positions there = the origins' seqs),
+  // spooled in forward-relay.db until it has them; the listener files too.
+  let forward = null;
+  let filesFwd = null;
+  if (process.env.FORWARD_URL && process.env.FORWARD_KEY) {
+    const { createStorePush } = await load("store_push.js");
+    const { createUsersPush } = await load("users_push.js");
+    const none = { origin: "store-forward", firstSeq: () => 0, lastSeq: () => 0, read: () => [] };
+    forward = createStorePush({
+      feed: none,
+      url: process.env.FORWARD_URL,
+      key: process.env.FORWARD_KEY,
+      relayFile: dbFile.replace(/[^/]+$/, "forward-relay.db"),
+      intervalMs: 15_000,
+      timeoutMs: 300_000,
+    });
+    filesFwd = createUsersPush({ dir: dbFile.replace(/[^/]+$/, "users"), url: process.env.FORWARD_URL, key: process.env.FORWARD_KEY, intervalMs: 5 * 60_000 });
+  }
+  const s = createStore({
+    dbFile,
+    key: process.env.STORE_PUSH_KEY,
+    slim: process.env.STORE_SLIM === "1",
+    onApplied: forward ? (origin, rows) => forward.relay(origin, rows) : null,
+    health: forward ? () => ({ forward: forward.status(), forwardFiles: filesFwd.status() }) : null,
+  });
   s.server.listen(port, "127.0.0.1", () => console.log(`[catalog-store] ${dbFile} on 127.0.0.1:${port}`));
   // The one-time search index pass (~12M tracks): small slices, and only
   // while the disk is calm. Songs stream from this disk: at full speed the
@@ -368,6 +405,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
   }, 3000);
   const bye = () => {
+    forward?.stop();
+    filesFwd?.stop();
     s.close();
     process.exit(0);
   };

@@ -44,6 +44,7 @@ MIN_FREE=$(( 300 * 1024 * 1024 ))     # the small data file and the WAL alone
 CAT_MIN_FREE=$(( 3 * 1024 * 1024 * 1024 ))
 HOLD_LOW_MB=1536
 CAT_CANCEL=""
+CAT_SKIP_OK=0
 sent_bytes=0
 C=music-bot
 V=/var/lib/docker/volumes/music_shares/_data
@@ -126,7 +127,17 @@ chown 1000:1000 "$DATA"
 #    that snapshot or later. A frame cut off at the end is ignored by SQLite.
 #    The hold lasts as long as the stream (ssh to Iran + Telegram parts).
 docker cp /usr/local/lib/tg-upload.mjs "$C:/app/tg-upload.mjs"
-[ "$free" -gt "$CAT_MIN_FREE" ] || CAT_CANCEL="catalog copy skipped: only $((free >> 20)) MB free, needs $((CAT_MIN_FREE >> 20)) MB for the WAL during the copy (bl-store has the live catalog)"
+TG_ERR=""
+tg_send() { # <file> <caption>
+  local out
+  out=$(docker exec -w /app "$C" node tg-upload.mjs "$CHANNEL" "/shares/dbbak/$(basename "$1")" "$2" 2>&1 \
+    | grep -v Experimental | tail -3 | tr '\n' ' ') || true
+  say "telegram $(basename "$1"): $out"
+  echo "$out" | grep -q 'SENT' || TG_ERR="${TG_ERR}$(basename "$1"): ${out:0:200}; "
+}
+# MP_BACKUP_NO_CATALOG=1: the small data file only (a planned skip, not a failure).
+[ "${MP_BACKUP_NO_CATALOG:-0}" = 1 ] && { CAT_CANCEL="catalog copy skipped (MP_BACKUP_NO_CATALOG=1)"; CAT_SKIP_OK=1; }
+[ -n "$CAT_CANCEL" ] || [ "$free" -gt "$CAT_MIN_FREE" ] || CAT_CANCEL="catalog copy skipped: only $((free >> 20)) MB free, needs $((CAT_MIN_FREE >> 20)) MB for the WAL during the copy (bl-store has the live catalog)"
 if [ -z "$CAT_CANCEL" ]; then
 rm -f "$W/hold-released"
 cat > "$W/mp-hold.mjs" <<'JS'
@@ -157,14 +168,6 @@ sed -i "s/HOLD_LOW_MB/$HOLD_LOW_MB/" "$W/mp-hold.mjs"
 docker cp "$W/mp-hold.mjs" "$C:/app/mp-hold.mjs"
 rm -f "$W/mp-hold.mjs"
 
-TG_ERR=""
-tg_send() { # <file> <caption>
-  local out
-  out=$(docker exec -w /app "$C" node tg-upload.mjs "$CHANNEL" "/shares/dbbak/$(basename "$1")" "$2" 2>&1 \
-    | grep -v Experimental | tail -3 | tr '\n' ' ') || true
-  say "telegram $(basename "$1"): $out"
-  echo "$out" | grep -q 'SENT' || TG_ERR="${TG_ERR}$(basename "$1"): ${out:0:200}; "
-}
 
 CATNAME=catalog-$STAMP.tar.zst
 coproc HOLD { docker exec -i "$C" node /app/mp-hold.mjs 2>/dev/null; }
@@ -227,7 +230,8 @@ trap - ERR; set +e
   | { "${SINK[@]}" >/dev/null; }
 pipe_rc=("${PIPESTATUS[@]}")
 set -e; trap 'fail "step failed (line $LINENO): $BASH_COMMAND"' ERR
-hold_in=${HOLD[1]}; exec {hold_in}>&-
+# The hold may have let go already (low disk): its coproc is gone then.
+if [ -n "${HOLD[1]:-}" ]; then hold_in=${HOLD[1]}; exec {hold_in}>&-; fi
 wait "$HOLD_PID" 2>/dev/null || true
 kill "$WATCH_PID" 2>/dev/null || true
 docker exec -u 0 "$C" rm -f /app/mp-hold.mjs 2>/dev/null || true
@@ -263,7 +267,7 @@ fi   # catalog copy attempted
 
 # 3. The small data file: Telegram, then bl-store (whole file, legacy command).
 BYTES=$(( sent_bytes + $(stat -c %s "$DATA") ))
-FILES="$CATNAME + $(basename "$DATA")"
+FILES="$([ "$sent_bytes" -gt 0 ] && echo "$CATNAME + ")$(basename "$DATA")"
 say "catalog $((sent_bytes >> 20)) MB, data $(( $(stat -c %s "$DATA") >> 20 )) MB"
 sum=$(sha256sum "$DATA" | cut -c1-16)
 tg_send "$DATA" "MiniPlayer home backup $STAMP UTC (Germany): $(basename "$DATA"). zstd; sha256 starts $sum."
@@ -272,8 +276,8 @@ say "bl-store: $out"
 echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$DATA"): $out"
 rm -f "$DATA"
 
-[ -z "$CAT_CANCEL" ] || fail "$CAT_CANCEL (data file backed up)"
+[ -z "$CAT_CANCEL" ] || [ "$CAT_SKIP_OK" = 1 ] || fail "$CAT_CANCEL (data file backed up)"
 [ -z "$TG_ERR" ] || fail "Telegram upload (bl-store copy is fine): $TG_ERR"
-status true "$TG_NOTE"
+status true "${TG_NOTE:-$([ "$CAT_SKIP_OK" = 1 ] && echo "$CAT_CANCEL")}"
 say "DONE${TG_NOTE:+ ($TG_NOTE)}"
 tail -n 300 "$LOG" > "$LOG.tmp" && cat "$LOG.tmp" > "$LOG" && rm -f "$LOG.tmp"

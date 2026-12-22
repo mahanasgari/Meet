@@ -35,6 +35,7 @@ import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, vid
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
 import { start as startStorePush, storePushStatus } from "./store_push.js";
+import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { SongGraph } from "./song_graph.js";
@@ -336,6 +337,7 @@ function serverStats() {
   }
   return {
     storePush: storePushStatus(),
+    usersPush: usersPush?.status() ?? null,
     server: {
       startedAt,
       uptimeS: Math.round(process.uptime()),
@@ -631,6 +633,8 @@ const catalogFeed = syncDb
   : null;
 // Push every catalog change to the full copy on Iran storage (STORE_PUSH=1).
 const storePush = catalogFeed && SYNC_ORIGIN === "home" ? startStorePush({ feed: catalogFeed, relayFile: joinPath(SHARES, "catalog", "store-relay.db") }) : null;
+// The listener files (skips, likes) too, for the recommender in Iran.
+const usersPush = storePush ? startUsersPush({ dir: joinPath(SHARES, "users") }) : null;
 // A consistent copy for the nightly backup (the live file is in WAL mode).
 // VACUUM INTO takes minutes on home's disk: on a worker thread with its own
 // connection, so the server keeps answering meanwhile.

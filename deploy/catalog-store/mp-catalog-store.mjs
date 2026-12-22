@@ -24,7 +24,8 @@
 // Runs with Node >= 24 (node:sqlite with sessions) next to catalog_sync.js and
 // catalog_counts.js (copied beside this file by INSTALL.md, or found in the repo).
 import { createServer } from "node:http";
-import { readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
@@ -140,6 +141,58 @@ export function changesetHeader(data) {
   return { columns, table: Buffer.from(b.subarray(start, end)).toString("utf8") };
 }
 
+const FILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
+
+/** { name: { size, mtimeMs } } of the plain files in [dir]. */
+export function listFiles(dir) {
+  const out = {};
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    if (!FILE_NAME.test(n) || n.endsWith(".tmp")) continue;
+    try {
+      const st = statSync(join(dir, n));
+      if (st.isFile()) out[n] = { size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+    } catch {}
+  }
+  return out;
+}
+
+/**
+ * Writes [files] ([{ name, mtimeMs, data: base64 }]) into [dir] with their
+ * own modification times (the recommender reads only files touched in 90
+ * days), then removes files not in [keep] (gone at home). { written, removed }.
+ */
+export function putFiles(dir, { files = [], keep = null } = {}) {
+  mkdirSync(dir, { recursive: true });
+  let written = 0;
+  let removed = 0;
+  for (const f of files) {
+    if (!FILE_NAME.test(f?.name || "") || typeof f.data !== "string") continue;
+    const path = join(dir, f.name);
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, Buffer.from(f.data, "base64"));
+    const t = new Date(Number(f.mtimeMs) || Date.now());
+    utimesSync(tmp, t, t);
+    renameSync(tmp, path);
+    written++;
+  }
+  if (Array.isArray(keep)) {
+    const want = new Set(keep);
+    for (const n of Object.keys(listFiles(dir))) {
+      if (!want.has(n)) {
+        rmSync(join(dir, n), { force: true });
+        removed++;
+      }
+    }
+  }
+  return { written, removed };
+}
+
 /** Opens the catalog copy and returns the HTTP handler pieces. */
 export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "") + "-out.db", cacheKiB = 32000, log = console, ftsSinceMs } = {}) {
   if (!key) throw new Error("STORE_PUSH_KEY missing");
@@ -206,6 +259,8 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
     }
   }
 
+  const usersDir = join(dirname(dbFile), "users");
+
   function handle(req, res, bodyBuf) {
     const url = new URL(req.url, "http://x");
     const send = (code, obj) => {
@@ -228,6 +283,22 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
         return send(200, { ok: true, positions: syncPositions(db), dbBytes });
       }
       if (req.method === "GET" && url.pathname === "/rowids") return send(200, catalogRowIds(db));
+      // Home's listener files (users/*.jsonl, links.json: skips, likes,
+      // linked devices) for the recommender in Iran; see users_push.js.
+      if (url.pathname === "/files") {
+        if (url.searchParams.get("dir") !== "users") return send(400, { error: "bad dir" });
+        if (req.method === "GET") return send(200, { files: listFiles(usersDir) });
+        if (req.method === "POST") {
+          let body;
+          try {
+            const raw = req.headers["content-encoding"] === "gzip" ? gunzipSync(bodyBuf, { maxOutputLength: MAX_RAW }) : bodyBuf;
+            body = JSON.parse(raw.toString("utf8"));
+          } catch (e) {
+            return send(400, { error: `bad body: ${e.message}` });
+          }
+          return send(200, putFiles(usersDir, body));
+        }
+      }
       if (req.method === "POST" && url.pathname === "/apply") {
         if (!okOrigin(origin)) return send(400, { error: "bad origin" });
         let rows;

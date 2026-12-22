@@ -35,6 +35,10 @@ export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince 
   db.exec("PRAGMA busy_timeout=60000");
   db.prepare("ATTACH DATABASE ? AS slim").run(outFile);
   db.exec("PRAGMA slim.journal_mode=OFF; PRAGMA slim.synchronous=OFF; PRAGMA slim.page_size=4096;");
+  // tracks is keyed by video_id (random order): with the default cache its
+  // key index went to disk on every insert once it grew (65 -> 26 MB/min on
+  // bl-store, 2026-12-22). SLIM_CACHE_MB (default 500) keeps it in RAM.
+  db.exec(`PRAGMA slim.cache_size=-${(Number(process.env.SLIM_CACHE_MB) || 500) * 1024}`);
   const master = db.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_master WHERE sql IS NOT NULL").all();
   const have = new Set(master.filter((m) => m.type === "table").map((m) => m.name));
   const keep = tables.filter((t) => have.has(t));

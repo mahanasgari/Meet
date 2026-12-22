@@ -13,6 +13,9 @@
 #                               sha256 are what Germany counted while sending;
 #                               prune to 14 nights, start the catalog check
 #   ping                        "pong free=<GB>"
+#   catalog-status              the last catalog backup made here from the
+#                               store's own copy (mp-store-catalog-backup.sh):
+#                               catalog-latest.json, or {"none":true}
 set -euo pipefail
 DIR=${MP_STORE_DIR:-/srv/mp-backups}
 KEEP=14
@@ -64,6 +67,9 @@ receive() {
 
 case "$VERB" in
   ping) echo "pong free=$(( $(stat -f -c '%a*%S' "$DIR") >> 30 ))"; exit 0 ;;
+  catalog-status)
+    if [ -f "$DIR/catalog-latest.json" ]; then cat "$DIR/catalog-latest.json"; else echo '{"none":true}'; fi
+    exit 0 ;;
   put)
     [[ "${ARG1:-}" =~ $NAME_RE ]] || die "bad name"
     rm -f -- "$DIR/$ARG1.part" "$DIR/$ARG1.part.sha"

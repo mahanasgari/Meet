@@ -235,3 +235,25 @@ test("progress is recorded when the store's position moves, even if the round th
     store.close();
   }
 });
+
+test("longFetch: no 5-minute header limit of its own; the caller's signal still cuts it", async () => {
+  const { longFetch } = await import("../src/store_push.js");
+  const { createServer } = await import("node:http");
+  let hold = 300;
+  const srv = createServer((req, res) => {
+    const parts = [];
+    req.on("data", (c) => parts.push(c));
+    req.on("end", () => setTimeout(() => res.end(JSON.stringify({ got: Buffer.concat(parts).length, method: req.method })), hold));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/apply`;
+  try {
+    const r = await longFetch(url, { method: "POST", body: new Uint8Array([1, 2, 3]), signal: AbortSignal.timeout(5000) });
+    assert.equal(r.ok, true);
+    assert.deepEqual(await r.json(), { got: 3, method: "POST" });
+    hold = 2000;
+    await assert.rejects(longFetch(url, { signal: AbortSignal.timeout(200) }), /abort|timeout/i);
+  } finally {
+    srv.close();
+  }
+});

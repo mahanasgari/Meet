@@ -19,6 +19,8 @@
 // Env: STORE_PUSH=1 (on), STORE_PUSH_URL (e.g. https://storage.miniplayer.ir/_catalog),
 //      STORE_PUSH_KEY (sent as X-Store-Key).
 import { mkdirSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -83,7 +85,40 @@ class Relay {
  * opts: url, key, fetchImpl, intervalMs, relayFile, allowGap, log, now,
  *       timeoutMs, maxBatchBytes.
  */
-export function createStorePush({ feed, url, key, fetchImpl = fetch, intervalMs = 60_000, relayFile = null, allowGap = false, log = console, now = Date.now, timeoutMs = 600_000, maxBatchBytes = MAX_BATCH, summaryMs = 10 * 60_000, maxBatchesPerTick = 60 }) {
+/**
+ * A small fetch for the store link without undici's own 5-minute limit on
+ * the answer's headers: the store answers /apply only after applying the
+ * batch, which took 4-13 min on bl-store's disk, so every such batch read as
+ * "fetch failed" (the store committed it anyway) and the round backed off.
+ * The caller's [signal] is the only time limit. Supports what store_push
+ * uses: method, headers, Buffer/Uint8Array body; .ok .status .json() .text().
+ */
+export function longFetch(url, { method = "GET", headers = {}, body = null, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = (u.protocol === "https:" ? httpsRequest : httpRequest)(u, { method, headers: body ? { ...headers, "content-length": body.length } : headers });
+    const abort = () => req.destroy(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted due to timeout"));
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    req.on("error", (e) => {
+      signal?.removeEventListener("abort", abort);
+      reject(e);
+    });
+    req.on("response", (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("error", reject);
+      res.on("end", () => {
+        signal?.removeEventListener("abort", abort);
+        const buf = Buffer.concat(chunks);
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, text: async () => buf.toString("utf8"), json: async () => JSON.parse(buf.toString("utf8")) });
+      });
+    });
+    req.end(body ? Buffer.from(body.buffer ?? body, body.byteOffset ?? 0, body.length) : undefined);
+  });
+}
+
+export function createStorePush({ feed, url, key, fetchImpl = longFetch, intervalMs = 60_000, relayFile = null, allowGap = false, log = console, now = Date.now, timeoutMs = 600_000, maxBatchBytes = MAX_BATCH, summaryMs = 10 * 60_000, maxBatchesPerTick = 60 }) {
   const base = String(url || "").replace(/\/+$/, "");
   const relayDb = relayFile ? new Relay(relayFile) : null;
   const st = {

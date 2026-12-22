@@ -135,8 +135,12 @@ tg_send() { # <file> <caption>
   say "telegram $(basename "$1"): $out"
   echo "$out" | grep -q 'SENT' || TG_ERR="${TG_ERR}$(basename "$1"): ${out:0:200}; "
 }
-# MP_BACKUP_NO_CATALOG=1: the small data file only (a planned skip, not a failure).
-[ "${MP_BACKUP_NO_CATALOG:-0}" = 1 ] && { CAT_CANCEL="catalog copy skipped (MP_BACKUP_NO_CATALOG=1)"; CAT_SKIP_OK=1; }
+# Since 2026-12-22 bl-store backs up the catalog from its own live copy
+# (mp-store-catalog-backup.sh, 00:30 UTC) and this reports that result below.
+# MP_BACKUP_STREAM_CATALOG=1 streams Germany's catalog as before (needs
+# CAT_MIN_FREE; the hold lets go when the disk gets low).
+[ "${MP_BACKUP_STREAM_CATALOG:-0}" = 1 ] && [ "${MP_BACKUP_NO_CATALOG:-0}" != 1 ] \
+  || { CAT_CANCEL="catalog not streamed from Germany (bl-store backs it up itself)"; CAT_SKIP_OK=1; }
 [ -n "$CAT_CANCEL" ] || [ "$free" -gt "$CAT_MIN_FREE" ] || CAT_CANCEL="catalog copy skipped: only $((free >> 20)) MB free, needs $((CAT_MIN_FREE >> 20)) MB for the WAL during the copy (bl-store has the live catalog)"
 if [ -z "$CAT_CANCEL" ]; then
 rm -f "$W/hold-released"
@@ -277,6 +281,31 @@ echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$DATA"
 rm -f "$DATA"
 
 [ -z "$CAT_CANCEL" ] || [ "$CAT_SKIP_OK" = 1 ] || fail "$CAT_CANCEL (data file backed up)"
+
+# 4. The catalog backup bl-store makes itself: missing for 30 h or failed = a
+#    failed backup here too (the panel and the bot alert on backup.json).
+if [ "$CAT_SKIP_OK" = 1 ]; then
+  st=$(ssh_store catalog-status 2>&1 | tail -1) || st=""
+  verdict=$(python3 -I -c 'import json,sys,datetime
+try:
+    j=json.loads(sys.argv[1])
+except Exception:
+    print("bad no answer from bl-store about its catalog backup: "+sys.argv[1][:120]); sys.exit()
+if j.get("none"):
+    print("note no catalog backup made on bl-store yet"); sys.exit()
+age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(j["at"].replace("Z","+00:00"))).total_seconds()/3600
+if not j.get("ok"):
+    print("bad Iran catalog backup failed %.0f h ago: %s" % (age, j.get("detail","")[:160]))
+elif age>30:
+    print("bad Iran catalog backup is %.0f h old (%s)" % (age, j.get("file","")))
+else:
+    print("ok catalog backed up on bl-store %.0f h ago: %s, %d MB, %s songs" % (age, j.get("file",""), j.get("bytes",0)>>20, j.get("songs",0)))' "$st")
+  say "bl-store catalog: ${verdict#* }"
+  case "$verdict" in
+    bad\ *) fail "${verdict#bad } (data file backed up)" ;;
+    *) TG_NOTE="${verdict#* }" ;;
+  esac
+fi
 [ -z "$TG_ERR" ] || fail "Telegram upload (bl-store copy is fine): $TG_ERR"
 status true "${TG_NOTE:-$([ "$CAT_SKIP_OK" = 1 ] && echo "$CAT_CANCEL")}"
 say "DONE${TG_NOTE:+ ($TG_NOTE)}"

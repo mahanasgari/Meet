@@ -14,6 +14,12 @@ scp -q mp-store-receive.sh bl-store:/usr/local/bin/mp-store-receive.sh
 scp -q mp-catalog-check.py mp-catalog-check.sh bl-store:/usr/local/lib/
 ssh bl-store 'chmod 755 /usr/local/bin/mp-store-receive.sh; mkdir -p /srv/mp-backups; chmod 700 /srv/mp-backups'
 
+echo "== bl-store: nightly catalog backup from the store's own copy (00:30 UTC)"
+scp -q ../catalog-store/mp-store-catalog-backup.sh bl-store:/usr/local/bin/mp-store-catalog-backup.sh
+ssh bl-store 'chmod 755 /usr/local/bin/mp-store-catalog-backup.sh
+  echo "30 0 * * * root /usr/local/bin/mp-store-catalog-backup.sh" > /etc/cron.d/mp-store-catalog-backup
+  chmod 644 /etc/cron.d/mp-store-catalog-backup'
+
 echo "== Germany: its own key for bl-store (can only drop backup files)"
 ssh bl-de 'test -f /root/.ssh/mp_store_ed25519 || ssh-keygen -q -t ed25519 -N "" -C "germany-backup" -f /root/.ssh/mp_store_ed25519; cat /root/.ssh/mp_store_ed25519.pub' \
   | ssh bl-store 'k=$(cat); grep -qF "$k" /root/.ssh/authorized_keys 2>/dev/null || echo "command=\"/usr/local/bin/mp-store-receive.sh\",restrict,from=\"2.31.7.202\" $k" >> /root/.ssh/authorized_keys; echo "  key allowed"'

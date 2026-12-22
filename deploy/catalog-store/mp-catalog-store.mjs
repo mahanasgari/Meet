@@ -83,6 +83,10 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
   const columns = new Map(syncTables(db).map((t) => [t, db.prepare("SELECT COUNT(*) n FROM pragma_table_info(?)").get(t).n]));
 
   /** Refuses the whole batch when a change wouldn't fit this copy's schema. */
+  // SQLite applies a change with FEWER columns than the table (the missing
+  // ones get their defaults: a peer still on old code, Turkey 2026-12-22) but
+  // silently skips one with MORE (the store's table is behind: every song
+  // change for 2 days was lost, 2026-12-19). Only the second is refused.
   function checkSchema(rows, pos) {
     for (const r of rows) {
       const fail = (why) => {
@@ -95,7 +99,7 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
       const h = changesetHeader(r.data);
       if (!h) continue; // empty changeset: nothing to apply
       if (h.table !== r.tbl) throw fail(`change for ${h.table} filed under ${r.tbl}`);
-      if (h.columns !== columns.get(r.tbl)) throw fail(`${r.tbl} has ${columns.get(r.tbl)} columns here, the change ${h.columns}`);
+      if (h.columns > columns.get(r.tbl)) throw fail(`${r.tbl} has ${columns.get(r.tbl)} columns here, the change ${h.columns}`);
     }
   }
 

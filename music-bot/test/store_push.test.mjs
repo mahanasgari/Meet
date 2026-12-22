@@ -257,3 +257,60 @@ test("longFetch: no 5-minute header limit of its own; the caller's signal still 
     srv.close();
   }
 });
+
+test("a peer on an older table layout neither blocks the relay nor other peers", async () => {
+  const { feed, store, url, d } = await setup();
+  try {
+    // Turkey still on old code: its songs table has one column less.
+    const old = new Catalog(join(d, "old.db"));
+    old.db.exec("ALTER TABLE songs DROP COLUMN tg_chan");
+    const of = new ChangeFeed({ db: old.db, outFile: join(d, "old-out.db"), origin: "turkey" });
+    old.db.prepare("INSERT INTO songs(video_id, status, title, artist, stored_at) VALUES('song0000001','stored','t','a',?)").run(NOW);
+    of.flush(NOW);
+    // The US is up to date.
+    const us = new Catalog(join(d, "us.db"));
+    const uf = new ChangeFeed({ db: us.db, outFile: join(d, "us-out.db"), origin: "united-states" });
+    song(us, uf, "song0000002");
+    const p = push(feed, url, { relayFile: join(d, "relay.db") });
+    p.relay("turkey", of.read(0, { maxBytes: 1e9 }));
+    p.relay("united-states", uf.read(0, { maxBytes: 1e9 }));
+    await p.tick();
+    const s = p.status();
+    assert.equal(s.lastError, null);
+    assert.deepEqual(s.relayErrors, {});
+    // Both positions moved; Turkey's old-layout song is applied (missing column = its default), as at home.
+    assert.equal(syncPosition(store.db, "turkey"), of.lastSeq());
+    assert.equal(syncPosition(store.db, "united-states"), uf.lastSeq());
+    assert.ok(store.db.prepare("SELECT 1 FROM songs WHERE video_id='song0000002'").get());
+    assert.equal(store.db.prepare("SELECT tg_chan FROM songs WHERE video_id='song0000001'").get().tg_chan, null);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});
+
+test("one stuck relayed origin is reported apart; the others still go through", async () => {
+  const { feed, store, url, d } = await setup();
+  try {
+    const t = new Catalog(join(d, "t.db"));
+    const tf = new ChangeFeed({ db: t.db, outFile: join(d, "t-out.db"), origin: "turkey" });
+    song(t, tf, "song0000001");
+    song(t, tf, "song0000003");
+    const us = new Catalog(join(d, "us.db"));
+    const uf = new ChangeFeed({ db: us.db, outFile: join(d, "us-out.db"), origin: "united-states" });
+    song(us, uf, "song0000002");
+    const p = push(feed, url, { relayFile: join(d, "relay.db") });
+    // Turkey's first row never reached Germany: a gap at the store.
+    p.relay("turkey", tf.read(0, { maxBytes: 1e9 }).slice(1));
+    p.relay("united-states", uf.read(0, { maxBytes: 1e9 }));
+    await p.tick();
+    const s = p.status();
+    assert.equal(s.lastError, null); // Germany's own round is fine
+    assert.match(s.relayErrors.turkey.error, /gap for turkey/);
+    assert.equal(syncPosition(store.db, "united-states"), uf.lastSeq());
+    assert.equal(syncPosition(store.db, "turkey"), 0);
+    p.stop();
+  } finally {
+    store.close();
+  }
+});

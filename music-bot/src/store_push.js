@@ -138,6 +138,7 @@ export function createStorePush({ feed, url, key, fetchImpl = longFetch, interva
     batchBytes: Math.min(maxBatchBytes, 4 * 1024 * 1024),
     sent: { batches: 0, rows: 0, bytes: 0, gzBytes: 0 },
     relayed: {}, // origin -> position at the store
+    relayErrors: {}, // origin -> { error, at (first failure) }: kept apart from the round's own result
   };
   const summary = { batches: 0, rows: 0, gzBytes: 0, errors: 0 };
   let running = false;
@@ -228,10 +229,21 @@ export function createStorePush({ feed, url, key, fetchImpl = longFetch, interva
       st.lastSeq = feed.lastSeq();
       st.pendingRows = Math.max(0, st.lastSeq - pos);
       if (relayDb) {
+        // Each relayed origin on its own: one stuck peer (a gap, an old
+        // table layout) used to fail the round and hold back every other
+        // (Turkey blocked the US, 2026-12-22).
         for (const origin of relayDb.origins()) {
-          const p = await pushOrigin(origin, (since, maxBytes) => relayDb.read(origin, since, maxBytes), (v) => (st.relayed[origin] = v));
-          relayDb.trim(origin, p, now(), 7 * 864e5);
-          st.pendingRows += relayDb.pending(origin, p);
+          try {
+            const p = await pushOrigin(origin, (since, maxBytes) => relayDb.read(origin, since, maxBytes), (v) => (st.relayed[origin] = v));
+            relayDb.trim(origin, p, now(), 7 * 864e5);
+            st.pendingRows += relayDb.pending(origin, p);
+            delete st.relayErrors[origin];
+          } catch (e) {
+            const msg = String(e?.message || e).slice(0, 200);
+            if (st.relayErrors[origin]?.error !== msg) log.error?.(`[store-push] relay ${origin}: ${msg}`);
+            st.relayErrors[origin] = { error: msg, at: st.relayErrors[origin]?.at ?? now() };
+            if (stopped) throw e;
+          }
         }
       }
       if (st.pendingRows === 0) st.lagSeconds = 0;
@@ -255,7 +267,7 @@ export function createStorePush({ feed, url, key, fetchImpl = longFetch, interva
     try {
       st.lastSeq = feed.lastSeq();
     } catch {}
-    return { ...st, sent: { ...st.sent }, relayed: { ...st.relayed }, retryInS: Math.max(0, Math.round((st.nextTryAt - now()) / 1000)) };
+    return { ...st, sent: { ...st.sent }, relayed: { ...st.relayed }, relayErrors: { ...st.relayErrors }, retryInS: Math.max(0, Math.round((st.nextTryAt - now()) / 1000)) };
   }
 
   timer = setInterval(tick, intervalMs);

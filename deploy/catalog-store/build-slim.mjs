@@ -8,6 +8,9 @@
 // Usage on bl-store (nice/ionice'd):
 //   node build-slim.mjs /srv/mp-catalog/catalog-full.db /srv/mp-catalog/slim-build.db
 // Env: PLAYS_DAYS (keep only plays this recent; default all).
+//      SLIM_TRIM=1: only songs Iran can play fast (archived, or ever played),
+//      plus one hop of their related/similar songs; per-song tables follow.
+//      Artist tables stay whole. (Full copy: 8.7 GB, too big for bl-iran.)
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, rmSync, statSync } from "node:fs";
 
@@ -28,7 +31,9 @@ export function inSchema(sql, schema) {
   return sql.replace(/^(CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIRTUAL\s+TABLE)\s+(?:IF\s+NOT\s+EXISTS\s+)?)("?)([A-Za-z_][A-Za-z0-9_]*)\2/i, (_, head, q, name) => `${head}${schema}.${q}${name}${q}`);
 }
 
-export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince = null, log = console } = {}) {
+const SIMILAR = ["related:related_id", "lastfm_similar:similar_id", "lb_similar:similar_id"];
+
+export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince = null, trim = false, log = console } = {}) {
   if (existsSync(outFile)) rmSync(outFile);
   for (const ext of ["-wal", "-shm", "-journal"]) rmSync(outFile + ext, { force: true });
   const db = new DatabaseSync(fullFile);
@@ -47,12 +52,30 @@ export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince 
   // store's writer carries on meanwhile (WAL).
   db.exec("BEGIN");
   try {
+    if (trim) {
+      db.exec("CREATE TEMP TABLE keep_ids(video_id TEXT PRIMARY KEY) WITHOUT ROWID");
+      db.exec("INSERT OR IGNORE INTO keep_ids SELECT video_id FROM main.songs WHERE status = 'stored' OR plays > 0");
+      if (have.has("plays")) db.exec("INSERT OR IGNORE INTO keep_ids SELECT DISTINCT video_id FROM main.plays");
+      const base = db.prepare("SELECT COUNT(*) n FROM keep_ids").get().n;
+      db.exec("CREATE TEMP TABLE hop_ids(video_id TEXT PRIMARY KEY) WITHOUT ROWID");
+      for (const x of SIMILAR) {
+        const [t, col] = x.split(":");
+        if (have.has(t)) db.exec(`INSERT OR IGNORE INTO hop_ids SELECT s.${col} FROM keep_ids k JOIN main."${t}" s ON s.video_id = k.video_id`);
+      }
+      db.exec("INSERT OR IGNORE INTO keep_ids SELECT video_id FROM hop_ids");
+      log.log?.(`[slim] trim: ${base} playable songs + similar = ${db.prepare("SELECT COUNT(*) n FROM keep_ids").get().n}`);
+    }
     for (const t of keep) {
       const m = master.find((x) => x.type === "table" && x.name === t);
       db.exec(inSchema(m.sql, "slim"));
       const cols = db.prepare(`SELECT name FROM main.pragma_table_info(?)`).all(t).map((c) => `"${c.name}"`).join(",");
       const rowid = /WITHOUT\s+ROWID/i.test(m.sql) ? "" : "rowid,";
-      const where = t === "plays" && playsSince != null ? ` WHERE at >= ${Number(playsSince)}` : "";
+      const colNames = db.prepare(`SELECT name FROM main.pragma_table_info(?)`).all(t).map((c) => c.name);
+      const where = t === "plays"
+        ? (playsSince != null ? ` WHERE at >= ${Number(playsSince)}` : "")
+        : trim && colNames.includes("video_id")
+          ? " WHERE video_id IN (SELECT video_id FROM temp.keep_ids)"
+          : "";
       const n = db.prepare(`INSERT INTO slim."${t}"(${rowid}${cols}) SELECT ${rowid}${cols} FROM main."${t}"${where}`).run().changes;
       log.log?.(`[slim] ${t}: ${n} rows (${Math.round((Date.now() - t0) / 1000)} s)`);
     }
@@ -61,6 +84,7 @@ export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince 
     db.exec(inSchema(meta.sql, "slim"));
     db.exec(`INSERT INTO slim.meta SELECT * FROM main.meta WHERE key NOT LIKE 'store_fts_%' AND key != 'search_fts_cursor'`);
     db.exec(`INSERT INTO slim.meta(key,value) VALUES('store_fts_since','0'),('store_fts_recheck','0'),('slim_built_at','${Date.now()}')`);
+    if (trim) db.exec("INSERT INTO slim.meta(key,value) VALUES('slim_trim','1')");
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -85,6 +109,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(2);
   }
   const days = Number(process.env.PLAYS_DAYS);
-  const r = buildSlim(full, out, { playsSince: days > 0 ? Date.now() - days * 864e5 : null });
+  const r = buildSlim(full, out, { playsSince: days > 0 ? Date.now() - days * 864e5 : null, trim: process.env.SLIM_TRIM === "1" });
   console.log(`[slim] done: ${r.tables.length} tables, ${(r.bytes / 1e9).toFixed(2)} GB, ${r.secs} s`);
 }

@@ -5115,6 +5115,13 @@ const server = http.createServer(async (req, res) => {
               sendJson(res, 400, { error: "no_user" });
               return;
             }
+            // Like changing the phone or email: a stolen session alone must
+            // not be able to attach the thief's Google account.
+            const refusal = safety.confirm(req.mpSession || { uid: req.mpUser }, body);
+            if (refusal) {
+              sendJson(res, refusal.status, refusal.body);
+              return;
+            }
             try {
               const r = accounts.linkGoogle({
                 uid: req.mpUser,

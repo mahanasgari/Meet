@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 SRC=music-bot/src
 STORE_FILES="deploy/catalog-store/mp-catalog-store.mjs $SRC/catalog_sync.js $SRC/catalog_counts.js $SRC/search_text.js $SRC/store_push.js $SRC/users_push.js"
-CAT_FILES="iran_catalog_main.mjs iran_catalog.js catalog.js song_meta.js search_text.js mood_model.js lastfm.js persian.js lyric_timing.js http_common.js invites.js sessions.js smart_search.js catalog_reads.js discover.js mood_songs.js recommend.js song_related.js"
+CAT_FILES="iran_catalog_main.mjs iran_catalog.js catalog.js song_meta.js search_text.js mood_model.js lastfm.js persian.js lyric_timing.js http_common.js invites.js sessions.js google_auth.js smart_search.js catalog_reads.js discover.js mood_songs.js recommend.js song_related.js"
 retry() { for i in 1 2 3 4; do "$@" && return 0; sleep 5; done; return 1; }
 
 code() {

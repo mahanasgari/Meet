@@ -74,8 +74,11 @@ export function buildSlim(fullFile, outFile, { tables = SLIM_TABLES, playsSince 
       const where = t === "plays"
         ? (playsSince != null ? ` WHERE at >= ${Number(playsSince)}` : "")
         : trim && colNames.includes("video_id")
-          ? " WHERE video_id IN (SELECT video_id FROM temp.keep_ids)"
+          ? " WHERE +video_id IN (SELECT video_id FROM temp.keep_ids)"
           : "";
+      // "+video_id": read the table in order and test each row against the
+      // in-memory list. A lookup per kept id was random reads on the slow
+      // disk: nothing written after 1.5 h (2026-12-23).
       const n = db.prepare(`INSERT INTO slim."${t}"(${rowid}${cols}) SELECT ${rowid}${cols} FROM main."${t}"${where}`).run().changes;
       log.log?.(`[slim] ${t}: ${n} rows (${Math.round((Date.now() - t0) / 1000)} s)`);
     }

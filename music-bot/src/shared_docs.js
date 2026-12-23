@@ -81,6 +81,10 @@ export class SharedDocs {
       .run(coll, id, JSON.stringify(value), now);
   }
 
+  delete(coll, id) {
+    this.db.prepare("DELETE FROM docs WHERE coll=? AND id=?").run(coll, id);
+  }
+
   /** [fn]() runs when other servers' changes to [coll] arrive. */
   onChange(coll, fn) {
     if (!this.listeners.has(coll)) this.listeners.set(coll, new Set());

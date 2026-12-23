@@ -4,7 +4,7 @@
 // can't answer exactly (/discover/new home's 30-minute lists; /song/related
 // and /recommend without the listener files the recommender reads).
 import { extractBearerOrHeader, corsAndPackedHeaders } from "./http_common.js";
-import { verifyUserToken } from "./invites.js";
+import { verifyAnyUserToken } from "./sessions.js";
 import { smartSearch } from "./smart_search.js";
 import { Recommender } from "./recommend.js";
 import { songRelated } from "./song_related.js";
@@ -79,7 +79,7 @@ function searchIndexCurrent(catalog) {
 
 const songId = (url) => String(url.searchParams.get("id") || "").replace(/^yt_/, "");
 
-export function createIranCatalog({ catalog, token, usersDir = null, blocked = () => false, log = console, now = Date.now }) {
+export function createIranCatalog({ catalog, token, sessionKey = "", usersDir = null, blocked = () => false, revoked = () => false, log = console, now = Date.now }) {
   if (!token) throw new Error("MUSIC_API_TOKEN missing");
 
   /** index.js requireApiToken without the rate limit and usage count (home's). */
@@ -90,10 +90,15 @@ export function createIranCatalog({ catalog, token, usersDir = null, blocked = (
       if (/^[a-f0-9]{12}$/.test(who)) req.mpUser = who;
       return true;
     }
-    const uid = verifyUserToken(token, got);
+    const session = verifyAnyUserToken({ sessionKey, legacyKey: token, token: got, now: now() });
+    const uid = session?.uid;
     if (uid) {
       if (blocked(uid)) {
         send(res, 403, { error: "blocked" });
+        return false;
+      }
+      if (revoked(session)) {
+        send(res, 401, { error: "unauthorized" });
         return false;
       }
       req.mpUser = uid;

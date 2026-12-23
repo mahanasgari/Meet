@@ -250,6 +250,21 @@ export class InviteStore {
     return entry;
   }
 
+  /**
+   * A deleted account: its entries (remove() keeps the uid blocked), the
+   * invites it made that nobody used, and its quota. The uid is blocked even
+   * without an entry (open registration).
+   */
+  purge(uid) {
+    while (Object.values(this.data.invites).some((e) => e.uid === uid)) this.remove(uid);
+    for (const [code, e] of Object.entries(this.data.invites)) {
+      if (e.createdBy === uid && !(e.redeemed > 0)) delete this.data.invites[code];
+    }
+    delete this.data.quotas?.[uid];
+    if (!(this.data.removed ||= []).includes(uid)) this.data.removed.push(uid);
+    this.save();
+  }
+
   list() {
     return Object.entries(this.data.invites).map(([code, e]) => ({ code, ...e }));
   }

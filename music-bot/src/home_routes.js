@@ -49,6 +49,7 @@ const COPY_RES = [
   "accept-ranges",
   "cache-control",
   "content-disposition",
+  "x-mp-new-token",
 ];
 
 /** Headers to send home; X-MP-User only counts when the master token was used. */

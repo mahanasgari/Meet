@@ -1,0 +1,214 @@
+// Signing out, deleting an account, the password-guess limit and who owns a
+// listening-sync file. Kept apart from index.js so it can be tested.
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { issueUserToken, verifyAnyUserToken } from "./sessions.js";
+
+/** How long after a Google sign-in a Google-only account may be deleted. */
+export const REAUTH_MS = 10 * 60_000;
+
+/** At most [limit] wrong passwords / recovery codes per username in [windowMs]. */
+export class FailureLimiter {
+  constructor({ limit = 5, windowMs = 15 * 60_000, now = Date.now } = {}) {
+    Object.assign(this, { limit, windowMs, now, fails: new Map() });
+  }
+
+  #key(name) {
+    return String(name || "").trim().toLowerCase().slice(0, 64);
+  }
+
+  #recent(key) {
+    const t = this.now() - this.windowMs;
+    const list = (this.fails.get(key) || []).filter((at) => at > t);
+    if (list.length) this.fails.set(key, list);
+    else this.fails.delete(key);
+    return list;
+  }
+
+  /** Seconds until [name] may try again; 0 = now. */
+  retryAfter(name) {
+    const list = this.#recent(this.#key(name));
+    if (list.length < this.limit) return 0;
+    return Math.max(1, Math.ceil((list[list.length - this.limit] + this.windowMs - this.now()) / 1000));
+  }
+
+  fail(name) {
+    const key = this.#key(name);
+    this.fails.set(key, [...this.#recent(key), this.now()]);
+    if (this.fails.size > 10_000) for (const k of [...this.fails.keys()]) this.#recent(k);
+  }
+
+  clear(name) {
+    this.fails.delete(this.#key(name));
+  }
+}
+
+// --- Listening-sync files (users/<sync id>.jsonl; links.json: sync id -> uid).
+// The sync id is chosen by the app, so it proves nothing about who asks.
+
+/**
+ * The file [user] may write when asking for sync id [id]: [id] itself while
+ * it's free or theirs; otherwise (another account's: a guess, or one phone
+ * that switched accounts) one of their own, derived from both.
+ */
+export function ownedSyncId(links, id, user) {
+  if (!user || !links[id] || links[id] === user) return id;
+  return createHash("sha256").update(`${user}:${id}`).digest("hex").slice(0, 32);
+}
+
+const readJson = (file, fallback) => {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+};
+
+/** Removes every sync file linked to [uid], and the links. */
+export function deleteSyncFiles(usersDir, uid) {
+  const file = join(usersDir, "links.json");
+  const links = readJson(file, {});
+  let changed = false;
+  for (const [syncId, owner] of Object.entries(links)) {
+    if (owner !== uid || !/^[A-Za-z0-9_-]{1,64}$/.test(syncId)) continue;
+    rmSync(join(usersDir, `${syncId}.jsonl`), { force: true });
+    delete links[syncId];
+    changed = true;
+  }
+  if (changed) writeFileSync(file, JSON.stringify(links));
+}
+
+/** Feedback the user sent (<time>-<uid>.json). */
+export function deleteFeedback(dir, uid) {
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) if (n.endsWith(`-${uid}.json`)) rmSync(join(dir, n), { force: true });
+}
+
+export class AccountSafety {
+  /**
+   * [steps] extra per-user data to remove on deletion: [name, async (uid)].
+   * [isMirror]: only home signs out or deletes.
+   */
+  constructor({ sessionKey, legacyKey, accounts, invites, signups = null, revocations, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
+    Object.assign(this, { sessionKey, legacyKey, accounts, invites, signups, revocations, dataDir, steps, isMirror, log, now });
+    this.limiter = new FailureLimiter({ now });
+    this.googleLogins = new Map(); // sid -> when (ms): proof of a recent Google sign-in
+  }
+
+  issue(uid) {
+    return issueUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, uid, now: this.now() });
+  }
+
+  /**
+   * A token that just came from a Google sign-in. Only these count as "signed
+   * in again": upgraded and renewed tokens are new without anyone proving
+   * anything. Kept in memory: after a restart, sign in with Google once more.
+   */
+  noteGoogleLogin(token) {
+    const s = verifyAnyUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, token, now: this.now() });
+    if (!s?.sid) return;
+    for (const [sid, at] of this.googleLogins) if (this.now() - at > REAUTH_MS) this.googleLogins.delete(sid);
+    this.googleLogins.set(s.sid, this.now());
+  }
+
+  #freshGoogle(session) {
+    const at = session?.sid ? this.googleLogins.get(session.sid) : undefined;
+    return at != null && this.now() - at <= REAUTH_MS && this.now() - session.iat * 1000 <= REAUTH_MS + 1000;
+  }
+
+  /** A password login or a recovery, behind the per-username limit: { status, body } or { uid }. */
+  attempt(username, check) {
+    const retryAfter = this.limiter.retryAfter(username);
+    if (retryAfter) return { status: 429, body: { error: "too_many_attempts", retryAfter } };
+    const uid = check();
+    if (uid) this.limiter.clear(username);
+    else this.limiter.fail(username);
+    return { uid };
+  }
+
+  /** POST /account/session/upgrade | logout | logout-all | delete, for a checked user token. */
+  async route(sub, { session, token, body = {} }) {
+    const reply = (status, b) => ({ status, body: b });
+    if (!session) return reply(400, { error: "no_user" });
+    if (sub === "session/upgrade") {
+      if (!session.legacy) return reply(200, { token });
+      if (!this.sessionKey) return reply(404, { error: "not_enabled" });
+      return reply(200, { token: this.issue(session.uid) });
+    }
+    if (this.isMirror) return reply(503, { error: "home_unreachable" });
+    if (sub === "logout") {
+      if (session.sid) this.revocations.revoke(session.sid);
+      return reply(200, { ok: true });
+    }
+    if (sub === "logout-all") {
+      this.#signOutEverywhere(session.uid);
+      if (session.sid) this.revocations.revoke(session.sid); // issued this very second
+      return reply(200, { ok: true });
+    }
+    if (sub === "delete") {
+      const refusal = this.#confirmDelete(session, body);
+      if (refusal) return refusal;
+      if (session.sid) this.revocations.revoke(session.sid);
+      return (await this.deleteUser(session.uid))
+        ? reply(200, { deleted: true })
+        : reply(500, { error: "delete_incomplete" });
+    }
+    return reply(404, { error: "not_found" });
+  }
+
+  /** null = go ahead; otherwise the refusal. */
+  #confirmDelete(session, body) {
+    const reply = (status, b) => ({ status, body: b });
+    const name = this.accounts.usernameOf(session.uid);
+    if (!name) return reply(403, { error: "no_account" });
+    const { googleSub, noPassword } = this.accounts.record(session.uid);
+    const password = typeof body.password === "string" ? body.password : "";
+    // Google accounts made before the noPassword mark: we can't tell whether
+    // the owner knows a password, so either proof does.
+    const googleProof = googleSub && noPassword !== false;
+    if (googleProof && this.#freshGoogle(session)) return null;
+    if (googleSub && noPassword === true) return reply(403, { error: "reauth_needed" });
+    if (!password) {
+      return googleProof ? reply(403, { error: "reauth_needed" }) : reply(400, { error: "password_required" });
+    }
+    const r = this.attempt(name, () => (this.accounts.checkPassword({ uid: session.uid, password }) ? session.uid : null));
+    if (r.status) return r;
+    return r.uid ? null : reply(401, { error: "wrong_password" });
+  }
+
+  #signOutEverywhere(uid) {
+    this.revocations.logoutAll(uid);
+    this.signups?.dropTokens(uid); // an approved poll token gives logins too
+  }
+
+  /** Everything of [uid], and the uid stays blocked. False when a step failed (safe to run again). */
+  async deleteUser(uid) {
+    let ok = true;
+    const run = async (name, fn) => {
+      try {
+        await fn(uid);
+      } catch (e) {
+        ok = false;
+        this.log.error?.(`[accounts] delete ${uid.slice(0, 6)}: ${name}: ${e.message}`);
+      }
+    };
+    const googleSub = this.accounts.record(uid)?.googleSub || null;
+    // Shut the door first, then clear out; the account record goes last so a
+    // failed step can still be traced to a name.
+    await run("block", () => this.invites.purge(uid));
+    await run("sessions", () => this.#signOutEverywhere(uid));
+    await run("signup", () => this.signups?.forget(uid, googleSub));
+    await run("sync files", () => deleteSyncFiles(join(this.dataDir, "users"), uid));
+    await run("feedback", () => deleteFeedback(join(this.dataDir, "feedback"), uid));
+    for (const [name, fn] of this.steps) await run(name, fn);
+    if (ok) await run("account", () => this.accounts.remove(uid));
+    if (ok) this.log.log?.(`[accounts] deleted ${uid.slice(0, 6)}`);
+    return ok;
+  }
+}

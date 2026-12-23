@@ -117,6 +117,8 @@ services:
       ARCHIVE_CACHE_GB: ${ARCHIVE_CACHE_GB:-}
       # Shared secret for MiniPlayer + Meet app search proxy.
       MUSIC_API_TOKEN: ${MUSIC_API_TOKEN:-}
+      # Signs login sessions (u2 tokens); same value on every music server, not the API token.
+      SESSION_KEY: ${SESSION_KEY:-}
     volumes:
       - ./secrets:/data:ro
     ports:

@@ -33,7 +33,7 @@ export function corsAndPackedHeaders(req, res, url) {
   }
   if (!req.headers.origin) return false;
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Expose-Headers", "X-MP-Source, Content-Range, Content-Length, Accept-Ranges");
+  res.setHeader("Access-Control-Expose-Headers", "X-MP-Source, X-MP-New-Token, Content-Range, Content-Length, Accept-Ranges");
   if (req.method !== "OPTIONS") return false;
   res.writeHead(204, {
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",

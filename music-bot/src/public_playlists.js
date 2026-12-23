@@ -161,6 +161,13 @@ export class PublicPlaylists {
     return true;
   }
 
+  /** A deleted account: its playlists, saves and reports. */
+  removeOwner(uid) {
+    for (const r of this.db.prepare("SELECT id FROM playlists WHERE owner=?").all(uid)) this.remove(r.id, uid);
+    this.db.prepare("DELETE FROM events WHERE uid=?").run(uid);
+    this.db.prepare("DELETE FROM reports WHERE uid=?").run(uid);
+  }
+
   /** A public playlist with its songs; hidden ones only for their owner or admin. */
   get(id, { viewer = null, admin = false } = {}) {
     const r = this.db.prepare("SELECT * FROM playlists WHERE id=?").get(id);

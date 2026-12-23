@@ -50,6 +50,8 @@ import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from 
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
+import { AccountSafety, ownedSyncId } from "./account_safety.js";
+import { Revocations, renewedToken, verifyAnyUserToken } from "./sessions.js";
 import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
 import { SignupStore, googleSignIn, pollSignup } from "./signups.js";
 import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js";
@@ -95,8 +97,6 @@ import {
   InviteStore,
   RateLimiter,
   Usage,
-  makeUserToken,
-  verifyUserToken,
 } from "./invites.js";
 import {
   AudioFrame,
@@ -224,6 +224,11 @@ const accountLimiter = new RateLimiter(10, 10 * 60_000);
 const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
 const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
+// Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
+const SESSION_KEY = process.env.SESSION_KEY || "";
+// Signed-out sessions fetched from home (mirrors) and the synced store (set
+// with sharedDocs below).
+let revocations = new Revocations();
 setInterval(() => usage.save(), 60_000).unref();
 async function refreshBlocked() {
   if (!HOME_URL) return;
@@ -231,7 +236,11 @@ async function refreshBlocked() {
     const r = await fetch(`${HOME_URL}/app/revoked.json`, {
       signal: AbortSignal.timeout(10_000),
     });
-    if (r.ok) remoteBlocked = new Set((await r.json()).uids || []);
+    if (r.ok) {
+      const list = await r.json();
+      remoteBlocked = new Set(list.uids || []);
+      revocations.setRemote(list);
+    }
   } catch {
     // keep the last list
   }
@@ -1423,6 +1432,36 @@ const signups = accounts
     })
   : null;
 if (tgBot && !HOME_URL) tgBot.signups = signups;
+if (sharedDocs) {
+  const fetched = revocations.remote;
+  revocations = new Revocations({ docs: sharedDocs });
+  revocations.remote = fetched;
+}
+const safety = new AccountSafety({
+  sessionKey: SESSION_KEY,
+  legacyKey: process.env.MUSIC_API_TOKEN || "",
+  accounts,
+  invites,
+  signups,
+  revocations,
+  dataDir: SHARES,
+  isMirror: Boolean(HOME_URL),
+  // uploads, publicPlaylists and playHistory are made further down.
+  steps: [
+    ["play history", (uid) => {
+      for (const month of Object.keys(playHistory?.since(uid, 0).months || {})) sharedDocs.delete("play_history", `${uid}:${month}`);
+    }],
+    ["uploads", async (uid) => {
+      for (const song of uploads?.list(uid).songs || []) await uploads.remove(uid, song.id);
+    }],
+    ["playlists", (uid) => publicPlaylists?.removeOwner(uid)],
+    ["usage", (uid) => {
+      delete usage.data[uid];
+      usage.dirty = true;
+      usage.save();
+    }],
+  ],
+});
 // Explore: public playlists (home only, own small database).
 // On every server (synced from home); only home answers /explore for now.
 const publicPlaylists = sharedDocs ? new PublicPlaylists({ file: joinPath(SHARES, "explore", "playlists.db"), cleanTrack: (t) => cleanShareTrack(t) }) : null;
@@ -1743,8 +1782,10 @@ function readSyncLinks() {
 function ownerUid() {
   return recommender?.users()[0]?.uid || null;
 }
-function storeSyncLines(id, lines, user) {
+/** [restrict]: the caller is that user, not the server secret: only their own files. */
+function storeSyncLines(syncId, lines, user, { restrict = false } = {}) {
   if (!lines.length) return;
+  const id = restrict ? ownedSyncId(readSyncLinks(), syncId, user) : syncId;
   mkdirSync(joinPath(SHARES_DIR, "users"), { recursive: true });
   appendFileSync(joinPath(SHARES_DIR, "users", `${id}.jsonl`), lines.join("\n") + "\n");
   if (/^[a-f0-9]{12}$/.test(user || "")) {
@@ -2299,6 +2340,8 @@ function isMasterToken(req) {
   return Boolean(MUSIC_API_TOKEN) && extractBearerOrHeader(req) === MUSIC_API_TOKEN;
 }
 
+const RENEW_PATHS = /^(?:\/extractor)?\/(account\/(me|data|history|invites)|sync\/(events|user)|connect\/(poll|send)|reports)$/;
+
 /**
  * Check MUSIC_API_TOKEN or a MiniPlayer user token (from an invite). When
  * [optional], missing token is allowed (in-compose Meet app).
@@ -2313,10 +2356,15 @@ function requireApiToken(req, res, { optional = false } = {}) {
     return true;
   }
   if (optional && !got) return true;
-  const uid = verifyUserToken(MUSIC_API_TOKEN, got);
-  if (uid) {
+  const session = verifyAnyUserToken({ sessionKey: SESSION_KEY, legacyKey: MUSIC_API_TOKEN, token: got });
+  if (session) {
+    const { uid } = session;
     if (isBlocked(uid)) {
       sendJson(res, 403, { error: "blocked" });
+      return false;
+    }
+    if (revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY) })) {
+      sendJson(res, 401, { error: "unauthorized" });
       return false;
     }
     if (!userLimiter.hit(uid)) {
@@ -2325,6 +2373,14 @@ function requireApiToken(req, res, { optional = false } = {}) {
     }
     usage.touch(uid, new Date(), String(req.url || "").split("?")[0]);
     req.mpUser = uid;
+    req.mpSession = session;
+    // Sliding renewal. Only home (a mirror may not have heard of a sign-out
+    // yet) and only where no shared cache keeps the answer (the Iran front
+    // caches many reads for everyone, headers included).
+    if (!HOME_URL && RENEW_PATHS.test(String(req.url || "").split("?")[0])) {
+      const fresh = renewedToken({ sessionKey: SESSION_KEY, session });
+      if (fresh) res.setHeader("X-MP-New-Token", fresh);
+    }
     return true;
   }
   sendJson(res, 401, { error: "unauthorized" });
@@ -4870,7 +4926,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, {
-        token: makeUserToken(MUSIC_API_TOKEN, entry.uid),
+        token: safety.issue(entry.uid),
         name: entry.name,
       });
       return;
@@ -4891,11 +4947,24 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req, 8_000).catch(() => ({}));
         try {
           accounts.adminSetPassword({ username: body.username, newPassword: body.password });
+          safety.limiter.clear(body.username);
           console.log(`[accounts] admin set the password of ${String(body.username).slice(0, 40)}`);
           sendJson(res, 200, { ok: true });
         } catch (e) {
           sendJson(res, 400, { error: e.message });
         }
+        return;
+      }
+      if (req.method === "POST" && ["session/upgrade", "logout", "logout-all", "delete"].includes(sub)) {
+        if (sub === "delete" && !accountLimiter.hit(clientIp(req))) {
+          sendJson(res, 429, { error: "too_many_attempts" });
+          return;
+        }
+        if (!requireApiToken(req, res)) return;
+        const body = sub === "delete" ? await readBody(req, 8_000).catch(() => ({})) : {};
+        const r = await safety.route(sub, { session: req.mpSession, token: extractBearerOrHeader(req), body });
+        if (sub === "delete") dataCache.clear();
+        sendJson(res, r.status, r.body);
         return;
       }
       if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "google/desktop", "google/poll", "link/google"].includes(sub)) {
@@ -4914,7 +4983,7 @@ const server = http.createServer(async (req, res) => {
           try {
             const { uid, recoveryCode } = accounts.registerOpen({ username: body.username, password: body.password });
             sendJson(res, 200, {
-              token: makeUserToken(MUSIC_API_TOKEN, uid),
+              token: safety.issue(uid),
               username: accounts.usernameOf(uid),
               uid,
               recoveryCode,
@@ -4933,7 +5002,7 @@ const server = http.createServer(async (req, res) => {
           try {
             const { recoveryCode } = accounts.signup({ username: body.username, password: body.password, uid: req.mpUser });
             sendJson(res, 200, {
-              token: makeUserToken(MUSIC_API_TOKEN, req.mpUser),
+              token: safety.issue(req.mpUser),
               username: accounts.usernameOf(req.mpUser),
               recoveryCode,
             });
@@ -4949,6 +5018,12 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           try {
+            const name = accounts.usernameOf(req.mpUser);
+            const retryAfter = name ? safety.limiter.retryAfter(name) : 0;
+            if (retryAfter) {
+              sendJson(res, 429, { error: "too_many_attempts", retryAfter });
+              return;
+            }
             accounts.changePassword({
               uid: req.mpUser,
               currentPassword: body.currentPassword,
@@ -4957,6 +5032,7 @@ const server = http.createServer(async (req, res) => {
             sendJson(res, 200, { ok: true });
           } catch (e) {
             const code = String(e.message);
+            if (code === "wrong_password") safety.limiter.fail(accounts.usernameOf(req.mpUser));
             sendJson(res, code === "wrong_password" ? 401 : 400, { error: code });
           }
           return;
@@ -4967,10 +5043,17 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           try {
+            const name = accounts.usernameOf(req.mpUser);
+            const retryAfter = name ? safety.limiter.retryAfter(name) : 0;
+            if (retryAfter) {
+              sendJson(res, 429, { error: "too_many_attempts", retryAfter });
+              return;
+            }
             const { recoveryCode } = accounts.rotateRecovery({ uid: req.mpUser, password: body.password });
             sendJson(res, 200, { recoveryCode });
           } catch (e) {
             const code = String(e.message);
+            if (code === "wrong_password") safety.limiter.fail(accounts.usernameOf(req.mpUser));
             sendJson(res, code === "wrong_password" ? 401 : 400, { error: code });
           }
           return;
@@ -4981,7 +5064,7 @@ const server = http.createServer(async (req, res) => {
             signups,
             accounts,
             isBlocked,
-            makeToken: (uid) => makeUserToken(MUSIC_API_TOKEN, uid),
+            makeToken: (uid) => safety.issue(uid),
           });
           sendJson(res, r.status, r.body);
           return;
@@ -5032,15 +5115,22 @@ const server = http.createServer(async (req, res) => {
             signups,
             isMirror: Boolean(HOME_URL),
             isBlocked,
-            makeToken: (uid) => makeUserToken(MUSIC_API_TOKEN, uid),
+            makeToken: (uid) => safety.issue(uid),
           });
+          if (r.status === 200) safety.noteGoogleLogin(r.body.token);
           sendJson(res, r.status, r.body);
           return;
         }
-        const uid =
+        const tried = safety.attempt(body.username, () =>
           sub === "login"
             ? accounts.login({ username: body.username, password: body.password })
-            : accounts.recover({ username: body.username, recoveryCode: body.recoveryCode, newPassword: body.newPassword });
+            : accounts.recover({ username: body.username, recoveryCode: body.recoveryCode, newPassword: body.newPassword }),
+        );
+        if (tried.status) {
+          sendJson(res, tried.status, tried.body);
+          return;
+        }
+        const { uid } = tried;
         if (!uid) {
           sendJson(res, 401, { error: sub === "login" ? "wrong_login" : "wrong_recovery" });
           return;
@@ -5050,7 +5140,7 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const username = accounts.usernameOf(uid);
-        sendJson(res, 200, { token: makeUserToken(MUSIC_API_TOKEN, uid), username, ...(sub === "login" ? { uid } : {}) });
+        sendJson(res, 200, { token: safety.issue(uid), username, ...(sub === "login" ? { uid } : {}) });
         return;
       }
       // Per-user invite wallet.
@@ -5148,7 +5238,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/app/revoked.json") {
-      sendJson(res, 200, { uids: invites.disabledUids() });
+      sendJson(res, 200, { uids: invites.disabledUids(), ...revocations.payload() });
       return;
     }
     // --- Feedback from the app (signed-in users; stored on this server).
@@ -5245,7 +5335,8 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: "invalid_uid" });
           return;
         }
-        storeSyncLines(id, lines, typeof body.user === "string" ? body.user : body.owner === true ? ownerUid() : null);
+        const forUser = typeof body.user === "string";
+        storeSyncLines(id, lines, forUser ? body.user : body.owner === true ? ownerUid() : null, { restrict: forUser });
         sendJson(res, 200, { ok: true, stored: lines.length });
         return;
       }
@@ -5257,7 +5348,8 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.pathname === "/archive/sync-delete") {
         const id = String(body.uid || "").toLowerCase();
-        if (/^[a-f0-9]{16,40}$/.test(id)) {
+        const owner = readSyncLinks()[id];
+        if (/^[a-f0-9]{16,40}$/.test(id) && (typeof body.user !== "string" || !owner || owner === body.user)) {
           rmSync(joinPath(SHARES_DIR, "users", `${id}.jsonl`), { force: true });
           unlinkSyncUser(id);
         }
@@ -5672,6 +5764,27 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // --- Delete an account and its data (the server secret only; home only).
+    if (req.method === "POST" && url.pathname === "/admin/users/delete") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!accounts || HOME_URL) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      const body = await readBody(req, 2_000).catch(() => ({}));
+      if (!/^[a-f0-9]{12}$/.test(String(body.uid || ""))) {
+        sendJson(res, 400, { error: "bad_uid" });
+        return;
+      }
+      const ok = await safety.deleteUser(body.uid);
+      dataCache.clear();
+      sendJson(res, ok ? 200 : 500, ok ? { deleted: true } : { error: "delete_incomplete" });
+      return;
+    }
+
     // --- Invite admin (the server secret only).
     if (url.pathname.startsWith("/admin/invites")) {
       if (!isMasterToken(req)) {
@@ -5937,7 +6050,7 @@ const server = http.createServer(async (req, res) => {
             // stored here below
           }
         }
-        storeSyncLines(id, lines, req.mpUser || (isMasterToken(req) ? ownerUid() : null));
+        storeSyncLines(id, lines, req.mpUser || (isMasterToken(req) ? ownerUid() : null), { restrict: Boolean(req.mpSession) });
         sendJson(res, 200, { ok: true, stored: lines.length });
         return;
       }
@@ -5946,9 +6059,16 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: "invalid_uid" });
           return;
         }
-        rmSync(joinPath(SHARES_DIR, "users", `${uid}.jsonl`), { force: true });
-        if (!catalog && archive) await archive.home.post("/archive/sync-delete", { uid }, 10000).catch(() => null);
-        else unlinkSyncUser(uid);
+        // A user token only removes its own files (the id may be another's).
+        const me = req.mpSession?.uid || null;
+        const target = me ? ownedSyncId(readSyncLinks(), uid, me) : uid;
+        if (target !== uid && !existsSync(joinPath(SHARES_DIR, "users", `${target}.jsonl`))) {
+          sendJson(res, 403, { error: "not_yours" });
+          return;
+        }
+        rmSync(joinPath(SHARES_DIR, "users", `${target}.jsonl`), { force: true });
+        if (!catalog && archive) await archive.home.post("/archive/sync-delete", { uid: target, ...(me ? { user: me } : {}) }, 10000).catch(() => null);
+        else unlinkSyncUser(target);
         sendJson(res, 200, { ok: true, deleted: true });
         return;
       }

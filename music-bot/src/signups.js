@@ -71,6 +71,24 @@ export class SignupStore {
     return r ? publicRecord(r) : null;
   }
 
+  /** Poll tokens of [uid] stop working (an approved one gives a login). */
+  dropTokens(uid) {
+    let changed = false;
+    for (const r of Object.values(this.data)) {
+      if (r.uid === uid && r.tokenHash) {
+        delete r.tokenHash;
+        changed = true;
+      }
+    }
+    if (changed) this.#save();
+  }
+
+  /** Removes the request records of a deleted account. */
+  forget(uid, sub = null) {
+    for (const [key, r] of Object.entries(this.data)) if (r.uid === uid || (sub && key === sub)) delete this.data[key];
+    this.#save();
+  }
+
   /** Newest first; [status] "pending", or anything else for all. */
   list(status = "all") {
     return Object.values(this.data)

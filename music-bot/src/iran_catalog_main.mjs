@@ -1,7 +1,8 @@
 // The Iran catalog server (iran_catalog.js), run on the store server next to
 // deploy/catalog-store, which keeps the catalog copy up to date.
 //
-// Env: CATALOG_DB (the copy), MUSIC_API_TOKEN (required), PORT (8096), HOST
+// Env: CATALOG_DB (the copy), MUSIC_API_TOKEN (required), SESSION_KEY (home's,
+// for u2 tokens), PORT (8096), HOST
 // (127.0.0.1), HOME_URL (base of home's /app/revoked.json, e.g.
 // https://miniplayer.ir/extractor) and HOME_HOST_HEADER (optional), USERS_DIR
 // (a copy of home's shares/users with its file times, kept fresh by another
@@ -11,8 +12,10 @@ import http from "node:http";
 import https from "node:https";
 import { Catalog } from "./catalog.js";
 import { createIranCatalog, routePath } from "./iran_catalog.js";
+import { Revocations } from "./sessions.js";
 
 const { CATALOG_DB, MUSIC_API_TOKEN, HOME_HOST_HEADER, USERS_DIR } = process.env;
+const SESSION_KEY = process.env.SESSION_KEY || "";
 const PORT = Number(process.env.PORT) || 8096;
 const HOST = process.env.HOST || "127.0.0.1";
 const HOME_URL = (process.env.HOME_URL || "").replace(/\/+$/, "");
@@ -21,8 +24,9 @@ if (!MUSIC_API_TOKEN || !CATALOG_DB) {
   process.exit(1);
 }
 
-// --- Blocked listeners: home's list, the last one kept when home can't be asked.
+// --- Blocked listeners and signed-out sessions: home's list, the last one kept when home can't be asked.
 let blockedUids = new Set();
+const revocations = new Revocations();
 function getJson(address) {
   const u = new URL(address);
   const options = { signal: AbortSignal.timeout(10_000) };
@@ -48,8 +52,9 @@ function getJson(address) {
 async function refreshBlocked() {
   if (!HOME_URL) return;
   try {
-    const { uids } = await getJson(`${HOME_URL}/app/revoked.json`);
-    if (Array.isArray(uids)) blockedUids = new Set(uids);
+    const list = await getJson(`${HOME_URL}/app/revoked.json`);
+    if (Array.isArray(list.uids)) blockedUids = new Set(list.uids);
+    revocations.setRemote(list);
   } catch (e) {
     console.error("[iran-catalog] revoked list:", e.message);
   }
@@ -59,7 +64,14 @@ setInterval(refreshBlocked, 5 * 60_000).unref();
 
 const catalog = new Catalog(CATALOG_DB, { readOnly: true });
 catalog.db.exec("PRAGMA busy_timeout=5000");
-const iran = createIranCatalog({ catalog, token: MUSIC_API_TOKEN, usersDir: USERS_DIR || null, blocked: (uid) => blockedUids.has(uid) });
+const iran = createIranCatalog({
+  catalog,
+  token: MUSIC_API_TOKEN,
+  usersDir: USERS_DIR || null,
+  blocked: (uid) => blockedUids.has(uid),
+  sessionKey: SESSION_KEY,
+  revoked: (session) => revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY) }),
+});
 
 // --- One log line a minute: per route answered / 404 (answered or left to home) / errors, median ms.
 let stats = new Map();

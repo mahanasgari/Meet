@@ -2,7 +2,7 @@
 // username to a uid, so a new device can log in and get that uid's token;
 // the app's synced data is stored per uid.
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // No 0/O/1/I/L: recovery codes get written down and typed by hand.
@@ -79,6 +79,26 @@ export class AccountStore {
     return Object.keys(this.data.users).find((n) => this.data.users[n].uid === uid) || null;
   }
 
+  /** What decides how a deletion is confirmed (no hashes). */
+  record(uid) {
+    const u = this.data.users[this.usernameOf(uid)];
+    return u ? { googleSub: u.googleSub || null, noPassword: u.noPassword } : null;
+  }
+
+  checkPassword({ uid, password }) {
+    const u = this.data.users[this.usernameOf(uid)];
+    return Boolean(u) && matches(String(password ?? "").slice(0, 200), u.salt, u.hash);
+  }
+
+  /** Deletes the account (with its Google link) and its library copy. */
+  remove(uid) {
+    if (!/^[a-f0-9]{12}$/.test(uid)) throw new Error("bad_uid");
+    this.dataDocs?.delete("account_data", uid);
+    rmSync(join(this.dir, "data", `${uid}.json`), { force: true });
+    for (const [name, u] of Object.entries(this.data.users)) if (u.uid === uid) delete this.data.users[name];
+    this.#save();
+  }
+
   /** Public profile fields (no hashes). */
   profile(username) {
     const u = this.data.users[cleanName(username)];
@@ -108,6 +128,7 @@ export class AccountStore {
       hash: hashSecret(pw, Buffer.from(salt, "hex")),
       recoverySalt,
       recoveryHash: hashSecret(recoveryCode, Buffer.from(recoverySalt, "hex")),
+      noPassword: false,
       createdAt: new Date().toISOString(),
       lastLoginAt: null,
     };
@@ -134,6 +155,7 @@ export class AccountStore {
     const salt = randomBytes(16).toString("hex");
     u.salt = salt;
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
+    u.noPassword = false;
     this.#save();
     return u.uid;
   }
@@ -157,6 +179,7 @@ export class AccountStore {
     const salt = randomBytes(16).toString("hex");
     u.salt = salt;
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
+    u.noPassword = false;
     this.#save();
     return true;
   }
@@ -173,6 +196,7 @@ export class AccountStore {
     const salt = randomBytes(16).toString("hex");
     u.salt = salt;
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
+    u.noPassword = false;
     this.#save();
     return true;
   }
@@ -254,6 +278,7 @@ export class AccountStore {
       recoveryHash: hashSecret(recoveryCode, Buffer.from(recoverySalt, "hex")),
       googleSub,
       googleEmail: googleEmail || null,
+      noPassword: true, // until one is set (recover / admin)
       createdAt: new Date().toISOString(),
       lastLoginAt: new Date().toISOString(),
     };

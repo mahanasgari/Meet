@@ -107,6 +107,15 @@ services:
       GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
       GOOGLE_DESKTOP_CLIENT_ID: ${GOOGLE_DESKTOP_CLIENT_ID:-}
       GOOGLE_DESKTOP_CLIENT_SECRET: ${GOOGLE_DESKTOP_CLIENT_SECRET:-}
+      # SMS / email verification codes (home server), sent through the relay on
+      # the Iran server (deploy/iran-notify; see music-bot/src/verify_codes.js).
+      NOTIFY_URL: ${NOTIFY_URL:-}
+      NOTIFY_KEY: ${NOTIFY_KEY:-}
+      NOTIFY_CA: ${NOTIFY_CA:-}
+      SMS_ENABLED: ${SMS_ENABLED:-}
+      EMAIL_ENABLED: ${EMAIL_ENABLED:-}
+      SMS_DAILY_CAP: ${SMS_DAILY_CAP:-}
+      SMS_CREDIT_ALERT: ${SMS_CREDIT_ALERT:-}
       # Song archive (Telegram): storage bot + channel(s); see music-bot/src/archive.js.
       TG_API_ID: ${TG_API_ID:-}
       TG_API_HASH: ${TG_API_HASH:-}

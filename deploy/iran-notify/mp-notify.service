@@ -1,0 +1,22 @@
+[Unit]
+Description=MiniPlayer code sender on bl-iran: SMS (amootSMS) and email (local postfix) for Germany
+After=network.target postfix.service
+
+[Service]
+Type=simple
+# NOTIFY_KEY, MAIL_FROM / AMOOTSMS_TOKEN, AMOOTSMS_OTP_PATTERN (chmod 600, never in git)
+EnvironmentFile=/etc/mp-notify.env
+EnvironmentFile=/etc/mp-sms.env
+ExecStart=/opt/mp-catalog/node /opt/mp-notify/mp-notify.mjs
+WorkingDirectory=/opt/mp-notify
+Restart=always
+RestartSec=5
+DynamicUser=yes
+MemoryMax=200M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

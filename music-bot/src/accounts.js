@@ -1,7 +1,7 @@
 // Username + password accounts (home server only). An account ties a
 // username to a uid, so a new device can log in and get that uid's token;
 // the app's synced data is stored per uid.
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -82,7 +82,7 @@ export class AccountStore {
   /** What decides how a deletion is confirmed (no hashes). */
   record(uid) {
     const u = this.data.users[this.usernameOf(uid)];
-    return u ? { googleSub: u.googleSub || null, noPassword: u.noPassword } : null;
+    return u ? { googleSub: u.googleSub || null, noPassword: u.noPassword, ...(u.phone ? { phone: u.phone } : {}) } : null;
   }
 
   checkPassword({ uid, password }) {
@@ -107,6 +107,8 @@ export class AccountStore {
       uid: u.uid,
       googleSub: u.googleSub || null,
       googleEmail: u.googleEmail || null,
+      phone: u.phone || null,
+      email: u.email || null,
       createdAt: u.createdAt || null,
       lastLoginAt: u.lastLoginAt || null,
     };
@@ -284,6 +286,67 @@ export class AccountStore {
     };
     this.#save();
     return { uid, username: name, created: true, recoveryCode };
+  }
+
+  // --- Verified phone / email (normalized by verify_codes.js; one account each).
+
+  #findBy(field, value) {
+    if (!value) return null;
+    for (const [username, u] of Object.entries(this.data.users)) if (u[field] === value) return { username, ...u };
+    return null;
+  }
+
+  findByPhone(phone) {
+    return this.#findBy("phone", phone);
+  }
+
+  findByEmail(email) {
+    return this.#findBy("email", email);
+  }
+
+  #link(uid, field, value) {
+    const name = this.usernameOf(uid);
+    if (!name) throw new Error("no_account");
+    const other = this.#findBy(field, value);
+    if (other && other.uid !== uid) throw new Error(`${field}_taken`);
+    this.data.users[name][field] = value;
+    this.#save();
+  }
+
+  setPhone(uid, phone) {
+    this.#link(uid, "phone", phone);
+  }
+
+  setEmail(uid, email) {
+    this.#link(uid, "email", email);
+  }
+
+  /**
+   * Sign-in by a verified phone: its account, else a new one with [uid], no
+   * usable password, and a "user1234" name.
+   */
+  loginOrRegisterPhone({ phone, uid = null }) {
+    const existing = this.findByPhone(phone);
+    if (existing) {
+      this.data.users[existing.username].lastLoginAt = new Date().toISOString();
+      this.#save();
+      return { uid: existing.uid, username: existing.username, created: false };
+    }
+    if (!uid) return null;
+    if (this.usernameOf(uid)) throw new Error("has_account");
+    let name;
+    for (let n = 0; !name || this.data.users[name]; n++) name = `user${randomInt(1000, n < 20 ? 10_000 : 100_000_000)}`;
+    const { recoveryCode } = this.signup({ username: name, password: randomBytes(24).toString("hex"), uid });
+    Object.assign(this.data.users[name], { phone, noPassword: true, lastLoginAt: new Date().toISOString() });
+    this.#save();
+    return { uid, username: name, created: true, recoveryCode };
+  }
+
+  /** Password reset after a code proved the account's phone or email. */
+  resetPassword({ uid, newPassword }) {
+    const name = this.usernameOf(uid);
+    if (!name) throw new Error("no_account");
+    this.adminSetPassword({ username: name, newPassword });
   }
 
   getData(uid) {

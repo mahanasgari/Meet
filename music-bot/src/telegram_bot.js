@@ -29,7 +29,8 @@ const TEHRAN_MS = 3.5 * 3600_000;
 /** A sign-up request as a message. */
 export function signupText(r) {
   const at = new Date(Date.parse(r.createdAt) + TEHRAN_MS).toISOString().slice(5, 16).replace("T", " ");
-  return `🙋 <b>Sign-up request</b>\n${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}\n${at} (Tehran)`;
+  const who = r.phone ? `📱 ${escHtml(r.phone)}` : `${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}`;
+  return `🙋 <b>Sign-up request</b>\n${who}\n${at} (Tehran)`;
 }
 
 const signupButtons = (id) => ({

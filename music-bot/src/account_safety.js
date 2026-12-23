@@ -106,7 +106,7 @@ export class AccountSafety {
   }
 
   /**
-   * A token that just came from a Google sign-in. Only these count as "signed
+   * A token that just came from a Google or SMS sign-in. Only these count as "signed
    * in again": upgraded and renewed tokens are new without anyone proving
    * anything. Kept in memory: after a restart, sign in with Google once more.
    */
@@ -115,6 +115,11 @@ export class AccountSafety {
     if (!s?.sid) return;
     for (const [sid, at] of this.googleLogins) if (this.now() - at > REAUTH_MS) this.googleLogins.delete(sid);
     this.googleLogins.set(s.sid, this.now());
+  }
+
+  /** Signs [uid] out on every device (tokens issued from now on still work). */
+  signOutEverywhere(uid) {
+    this.#signOutEverywhere(uid);
   }
 
   #freshGoogle(session) {
@@ -152,7 +157,7 @@ export class AccountSafety {
       return reply(200, { ok: true });
     }
     if (sub === "delete") {
-      const refusal = this.#confirmDelete(session, body);
+      const refusal = this.confirm(session, body);
       if (refusal) return refusal;
       if (session.sid) this.revocations.revoke(session.sid);
       return (await this.deleteUser(session.uid))
@@ -162,18 +167,25 @@ export class AccountSafety {
     return reply(404, { error: "not_found" });
   }
 
-  /** null = go ahead; otherwise the refusal. */
-  #confirmDelete(session, body) {
+  /**
+   * Re-confirmation before deleting the account or changing its phone or
+   * email (a stolen session alone must not be enough): the password, or for
+   * accounts without one a sign-in just now. null = go ahead; otherwise the
+   * refusal.
+   */
+  confirm(session, body = {}) {
     const reply = (status, b) => ({ status, body: b });
     const name = this.accounts.usernameOf(session.uid);
     if (!name) return reply(403, { error: "no_account" });
-    const { googleSub, noPassword } = this.accounts.record(session.uid);
+    const { googleSub, noPassword, phone } = this.accounts.record(session.uid);
     const password = typeof body.password === "string" ? body.password : "";
     // Google accounts made before the noPassword mark: we can't tell whether
     // the owner knows a password, so either proof does.
     const googleProof = googleSub && noPassword !== false;
-    if (googleProof && this.#freshGoogle(session)) return null;
-    if (googleSub && noPassword === true) return reply(403, { error: "reauth_needed" });
+    // Phone accounts without a password prove it by signing in by SMS again.
+    const phoneProof = phone && noPassword === true;
+    if ((googleProof || phoneProof) && this.#freshGoogle(session)) return null;
+    if ((googleSub || phone) && noPassword === true) return reply(403, { error: "reauth_needed" });
     if (!password) {
       return googleProof ? reply(403, { error: "reauth_needed" }) : reply(400, { error: "password_required" });
     }

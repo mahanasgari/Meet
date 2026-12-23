@@ -54,6 +54,7 @@ import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { Revocations, renewedToken, verifyAnyUserToken } from "./sessions.js";
 import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
 import { SignupStore, googleSignIn, pollSignup } from "./signups.js";
+import { CODE_ROUTES, VerifyService } from "./verify_codes.js";
 import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js";
 import { isHomeOnlyPath, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
@@ -222,6 +223,8 @@ const redeemLimiter = new RateLimiter(10, 10 * 60_000);
 const accountLimiter = new RateLimiter(10, 10 * 60_000);
 // Its own, larger allowance: a waiting app asks every few seconds.
 const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
+// Asking for and typing SMS / email codes (sends have their own limits).
+const codeLimiter = new RateLimiter(40, 10 * 60_000);
 const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 // Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
@@ -1462,6 +1465,10 @@ const safety = new AccountSafety({
     }],
   ],
 });
+// SMS / email codes, sent by the relay on the Iran server (verify_codes.js).
+const verify = accounts && !HOME_URL
+  ? VerifyService.fromEnv({ accounts, invites, signups, safety, isBlocked, alert: notifyTelegram, log: console })
+  : null;
 // Explore: public playlists (home only, own small database).
 // On every server (synced from home); only home answers /explore for now.
 const publicPlaylists = sharedDocs ? new PublicPlaylists({ file: joinPath(SHARES, "explore", "playlists.db"), cleanTrack: (t) => cleanShareTrack(t) }) : null;
@@ -4902,7 +4909,7 @@ const server = http.createServer(async (req, res) => {
 
     // --- Invites: redeem a code (public, rate-limited per address).
     if (req.method === "GET" && url.pathname === "/invite/status") {
-      sendJson(res, 200, invites.status());
+      sendJson(res, 200, { ...invites.status(), ...(verify?.features() ?? { sms: false, email: false }) });
       return;
     }
     if (req.method === "POST" && url.pathname === "/invite/redeem") {
@@ -4967,8 +4974,23 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, r.status, r.body);
         return;
       }
-      if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "google/desktop", "google/poll", "link/google"].includes(sub)) {
-        const limiter = sub === "google/poll" ? signupPollLimiter : accountLimiter;
+      if (req.method === "POST" && CODE_ROUTES.includes(sub)) {
+        if (!verify) {
+          sendJson(res, 503, { error: "home_unreachable" });
+          return;
+        }
+        if (!codeLimiter.hit(clientIp(req))) {
+          sendJson(res, 429, { error: "too_many_attempts" });
+          return;
+        }
+        if ((sub.startsWith("phone/") || sub.startsWith("email/")) && !requireApiToken(req, res)) return;
+        const body = await readBody(req, 8_000).catch(() => ({}));
+        const r = await verify.route(sub, { body, uid: req.mpUser, session: req.mpSession, ip: clientIp(req) });
+        sendJson(res, r.status, r.body);
+        return;
+      }
+      if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "google/desktop", "google/poll", "signup/poll", "link/google"].includes(sub)) {
+        const limiter = sub === "google/poll" || sub === "signup/poll" ? signupPollLimiter : accountLimiter;
         if (!limiter.hit(clientIp(req))) {
           sendJson(res, 429, { error: "too_many_attempts" });
           return;
@@ -5058,7 +5080,7 @@ const server = http.createServer(async (req, res) => {
           }
           return;
         }
-        if (sub === "google/poll") {
+        if (sub === "google/poll" || sub === "signup/poll") {
           const r = pollSignup({
             request: body.request,
             signups,
@@ -5190,6 +5212,8 @@ const server = http.createServer(async (req, res) => {
           username,
           googleEmail: u?.googleEmail || null,
           googleLinked: Boolean(u?.googleSub),
+          phone: u?.phone || null,
+          email: u?.email || null,
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
         return;

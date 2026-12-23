@@ -1398,8 +1398,8 @@ function signupRow(s) {
   var btn = function (how, cls, label) { return ' <button class="btn sm ' + cls + '" data-act="sudo" data-a="' + how + '" data-id="' + esc(s.id) + '">' + label + "</button>"; };
   return '<div class="card" style="margin-bottom:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">' +
     (/^https:/.test(s.picture || "") ? '<img src="' + esc(s.picture) + '" alt="" width="40" height="40" style="border-radius:50%;flex:none">' : "") +
-    '<div style="flex:1;min-width:0"><div><b>' + esc(s.name || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
-    '<div class="muted">' + esc(s.email || "–") + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
+    '<div style="flex:1;min-width:0"><div><b>' + esc(s.name || s.phone || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
+    '<div class="muted">' + esc(s.email || s.phone || "–") + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
     (s.status === "approved" ? "" : btn("approve", "primary", "Approve")) + (s.status === "pending" ? btn("reject", "", "Reject") : "") + "</div></div>";
 }
 function signupsBody() {

@@ -1,5 +1,5 @@
-// Beta sign-up by approval (registration mode "approval"): a new Google user
-// leaves a request the admin approves or rejects (dashboard or Telegram);
+// Beta sign-up by approval (registration mode "approval"): a new Google or
+// phone user leaves a request the admin approves or rejects (dashboard or Telegram);
 // the app polls with a secret token until then. Requests are made and decided
 // on the home server only; they sync like the other shared records.
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +15,7 @@ const publicRecord = ({ tokenHash, ...r }) => r;
 export class SignupStore {
   /**
    * [accounts] the AccountStore approved users are created in; [backend]
-   * (shared_docs) keeps the requests, keyed by Google sub; [onNew](request)
+   * (shared_docs) keeps the requests, keyed by Google sub or "phone:09…"; [onNew](request)
    * runs once per new request.
    */
   constructor({ accounts, invites = null, backend = null, onNew = null, now = Date.now }) {
@@ -41,6 +41,15 @@ export class SignupStore {
    * reuses it. Returns the new poll token; the previous one stops working.
    */
   request({ sub, email, name, picture }) {
+    return this.#request(sub, { email: email || null, name: name || null, picture: picture || null });
+  }
+
+  /** The same for a verified phone number that has no account. */
+  requestPhone(phone) {
+    return this.#request(`phone:${phone}`, { phone });
+  }
+
+  #request(sub, fields) {
     let r = this.data[sub];
     // Approved once but the account no longer has this Google identity.
     const isNew = !r || r.status === "approved";
@@ -51,7 +60,7 @@ export class SignupStore {
       };
     }
     const token = randomBytes(32).toString("base64url");
-    Object.assign(r, { email: email || null, name: name || null, picture: picture || null, tokenHash: sha256(token) });
+    Object.assign(r, fields, { tokenHash: sha256(token) });
     this.#save();
     if (isNew) {
       try {
@@ -102,12 +111,11 @@ export class SignupStore {
     const r = this.#byId(id);
     if (!r) return null;
     if (r.status !== "approved") {
-      const a = this.accounts.loginOrRegisterGoogle({
-        googleSub: r.sub,
-        googleEmail: r.email,
-        uid: randomBytes(6).toString("hex"),
-      });
-      this.invites?.member({ uid: a.uid, name: r.name, email: r.email, source: "google" });
+      const uid = randomBytes(6).toString("hex");
+      const a = r.phone
+        ? this.accounts.loginOrRegisterPhone({ phone: r.phone, uid })
+        : this.accounts.loginOrRegisterGoogle({ googleSub: r.sub, googleEmail: r.email, uid });
+      this.invites?.member({ uid: a.uid, name: r.name || (r.phone && a.username), email: r.email, source: r.phone ? "phone" : "google" });
       Object.assign(r, { status: "approved", uid: a.uid, decidedAt: new Date(this.now()).toISOString(), decidedBy: by });
       this.#save();
     }
@@ -168,14 +176,15 @@ export function googleSignIn({ verified, inviteCode, accounts, invites, signups,
   }
 }
 
-/** POST /account/google/poll: { status, body } for a poll token. */
+/** POST /account/signup/poll (and /account/google/poll): { status, body } for a poll token. */
 export function pollSignup({ request, signups, accounts, isBlocked, makeToken }) {
   const r = signups.byToken(request);
   if (!r) return { status: 404, body: { error: "unknown_request" } };
   if (r.status !== "approved") return { status: 200, body: { status: r.status } };
   if (isBlocked(r.uid)) return { status: 403, body: { error: "blocked" } };
+  const username = accounts.usernameOf(r.uid);
   return {
     status: 200,
-    body: { status: "approved", token: makeToken(r.uid), name: r.name, username: accounts.usernameOf(r.uid), uid: r.uid },
+    body: { status: "approved", token: makeToken(r.uid), name: r.name || (r.phone ? username : r.name), username, uid: r.uid },
   };
 }

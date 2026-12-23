@@ -177,15 +177,16 @@ export class AccountSafety {
     const reply = (status, b) => ({ status, body: b });
     const name = this.accounts.usernameOf(session.uid);
     if (!name) return reply(403, { error: "no_account" });
-    const { googleSub, noPassword, phone } = this.accounts.record(session.uid);
+    const { googleSub, noPassword, phone, email } = this.accounts.record(session.uid);
     const password = typeof body.password === "string" ? body.password : "";
     // Google accounts made before the noPassword mark: we can't tell whether
     // the owner knows a password, so either proof does.
     const googleProof = googleSub && noPassword !== false;
-    // Phone accounts without a password prove it by signing in by SMS again.
-    const phoneProof = phone && noPassword === true;
+    // Phone and email accounts without a password prove it by signing in
+    // with a code again.
+    const phoneProof = (phone || email) && noPassword === true;
     if ((googleProof || phoneProof) && this.#freshGoogle(session)) return null;
-    if ((googleSub || phone) && noPassword === true) return reply(403, { error: "reauth_needed" });
+    if ((googleSub || phone || email) && noPassword === true) return reply(403, { error: "reauth_needed" });
     if (!password) {
       return googleProof ? reply(403, { error: "reauth_needed" }) : reply(400, { error: "password_required" });
     }

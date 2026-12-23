@@ -479,3 +479,39 @@ test("the relay's self-signed certificate is trusted through NOTIFY_CA, by name"
   assert.equal(await NotifyClient.fromEnv({ ...env, NOTIFY_CA: crt }, quiet).sms(PHONE, "123456"), "sent");
   assert.equal(await NotifyClient.fromEnv(env, quiet).sms(PHONE, "123456"), "failed");
 });
+
+test("email sign-in: approval request, approve, then a code logs in; Google-made accounts too", async () => {
+  const t = setup();
+  const mail = "Nima@Example.com";
+  assert.deepEqual(await t.call("mail/start", { email: mail }), { status: 200, body: { sent: true } });
+  assert.equal(t.sent[0].to, "nima@example.com");
+  assert.equal((await t.call("mail/verify", { email: mail, code: t.other() })).body.error, "wrong_code");
+  const r = await t.call("mail/verify", { email: mail, code: t.code() });
+  assert.equal(r.status, 202);
+  assert.equal(r.body.email, "nima@example.com");
+  assert.match(signupText(t.created[0]), /✉️ nima@example.com/);
+  const done = t.signups.approve(t.created[0].id, "dashboard");
+  const p = t.poll(r.body.request);
+  assert.equal(p.body.status, "approved");
+  assert.equal(t.accounts.findByEmail("nima@example.com").uid, done.uid);
+  assert.equal(t.accounts.findByEmail("nima@example.com").noPassword, true);
+  assert.equal(t.invites.list().find((e) => e.uid === done.uid).source, "email");
+
+  t.wait();
+  await t.call("mail/start", { email: mail });
+  const again = await t.call("mail/verify", { email: mail, code: t.code() });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.uid, done.uid);
+  assert.equal(again.body.created, false);
+  // Fresh sign-in is the proof for deleting a password-less email account.
+  assert.equal(t.safety.confirm(t.session(again.body.token)), null);
+
+  // An account whose email came from Google signs in by email code too.
+  const g = t.accounts.loginOrRegisterGoogle({ googleSub: "g1", googleEmail: "Lea@Gmail.com", uid: "aaaaaaaaaaaa" });
+  t.wait();
+  await t.call("mail/start", { email: "lea@gmail.com" });
+  assert.equal((await t.call("mail/verify", { email: "lea@gmail.com", code: t.code() })).body.uid, g.uid);
+
+  const off = setup({ email: false });
+  assert.deepEqual(await off.call("mail/start", { email: mail }), { status: 503, body: { error: "email_off" } });
+});

@@ -25,7 +25,8 @@ const DAY = 24 * HOUR;
 
 export const CODE_ROUTES = [
   "phone/start", "phone/verify", "email/start", "email/verify",
-  "sms/start", "sms/verify", "reset/start", "reset/finish",
+  "sms/start", "sms/verify", "mail/start", "mail/verify",
+  "reset/start", "reset/finish",
 ];
 
 /** Persian and Arabic digits -> ASCII. */
@@ -341,19 +342,22 @@ export class VerifyService {
     body ||= {};
     if (sub.startsWith("phone/") || sub.startsWith("sms/")) {
       if (!this.sms) return fail(503, "sms_off");
-    } else if (sub.startsWith("email/")) {
+    } else if (sub.startsWith("email/") || sub.startsWith("mail/")) {
       if (!this.email) return fail(503, "email_off");
     } else if (!this.sms && !this.email) return fail(503, "sms_off");
 
     if (sub === "reset/start") return this.#resetStart(body, ip);
     if (sub === "reset/finish") return this.#resetFinish(body);
 
-    const channel = sub.startsWith("email/") ? "email" : "sms";
+    const channel = sub.startsWith("email/") || sub.startsWith("mail/") ? "email" : "sms";
     const to = channel === "email" ? normalizeEmail(body.email) : normalizePhone(body.phone);
     if (!to) return fail(400, channel === "email" ? "bad_email" : "bad_phone");
 
     if (sub === "sms/start") return this.#start("sms", to, `signin:${to}`, ip);
-    if (sub === "sms/verify") return this.#smsVerify(to, body.code);
+    if (sub === "sms/verify") return this.#signInVerify("phone", to, body.code);
+    // Sign-in by a code sent to the email.
+    if (sub === "mail/start") return this.#start("email", to, `signin:${to}`, ip);
+    if (sub === "mail/verify") return this.#signInVerify("email", to, body.code);
 
     // Linking to the signed-in account.
     if (!uid) return fail(400, "no_user");
@@ -380,22 +384,26 @@ export class VerifyService {
     return reply(200, { ok: true, [field]: to });
   }
 
-  #smsVerify(phone, code) {
-    const wrong = this.#wrong(`signin:${phone}`, code);
+  /** A sign-in code for [to] (a phone or an email) was entered. */
+  #signInVerify(field, to, code) {
+    const wrong = this.#wrong(`signin:${to}`, code);
     if (wrong) return wrong;
+    const byEmail = field === "email";
     let uid = null;
-    if (!this.accounts.findByPhone(phone)) {
+    if (!(byEmail ? this.accounts.findByEmail(to) : this.accounts.findByPhone(to))) {
       const mode = this.invites.registrationMode();
       if (mode === "disabled") return fail(403, "registration_disabled");
       if (mode === "approval") {
-        const { token } = this.signups.requestPhone(phone);
-        return reply(202, { pending: true, request: token, phone });
+        const { token } = byEmail ? this.signups.requestEmail(to) : this.signups.requestPhone(to);
+        return reply(202, { pending: true, request: token, [field]: to });
       }
       if (mode !== "open") return fail(403, "invite_required");
       uid = randomBytes(6).toString("hex");
     }
-    const r = this.accounts.loginOrRegisterPhone({ phone, uid });
-    if (r.created) this.invites.member({ uid: r.uid, name: r.username, source: "phone" });
+    const r = byEmail
+      ? this.accounts.loginOrRegisterEmail({ email: to, uid })
+      : this.accounts.loginOrRegisterPhone({ phone: to, uid });
+    if (r.created) this.invites.member({ uid: r.uid, name: r.username, source: field });
     if (this.isBlocked(r.uid)) return fail(403, "blocked");
     const token = this.safety.issue(r.uid);
     this.safety.noteGoogleLogin(token); // a fresh proof of who this is

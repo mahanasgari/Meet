@@ -82,7 +82,7 @@ export class AccountStore {
   /** What decides how a deletion is confirmed (no hashes). */
   record(uid) {
     const u = this.data.users[this.usernameOf(uid)];
-    return u ? { googleSub: u.googleSub || null, noPassword: u.noPassword, ...(u.phone ? { phone: u.phone } : {}) } : null;
+    return u ? { googleSub: u.googleSub || null, noPassword: u.noPassword, ...(u.phone ? { phone: u.phone } : {}), ...(u.email ? { email: u.email } : {}) } : null;
   }
 
   checkPassword({ uid, password }) {
@@ -356,7 +356,16 @@ export class AccountStore {
    * usable password, and a "user1234" name.
    */
   loginOrRegisterPhone({ phone, uid = null }) {
-    const existing = this.findByPhone(phone);
+    return this.#loginOrRegisterBy("phone", phone, uid);
+  }
+
+  /** The same for a verified email (sign-in by a code sent to it). */
+  loginOrRegisterEmail({ email, uid = null }) {
+    return this.#loginOrRegisterBy("email", email, uid);
+  }
+
+  #loginOrRegisterBy(field, value, uid) {
+    const existing = this.#findBy(field, value);
     if (existing) {
       this.data.users[existing.username].lastLoginAt = new Date().toISOString();
       this.#save();
@@ -367,7 +376,7 @@ export class AccountStore {
     let name;
     for (let n = 0; !name || this.data.users[name]; n++) name = `user${randomInt(1000, n < 20 ? 10_000 : 100_000_000)}`;
     const { recoveryCode } = this.signup({ username: name, password: randomBytes(24).toString("hex"), uid });
-    Object.assign(this.data.users[name], { phone, noPassword: true, lastLoginAt: new Date().toISOString() });
+    Object.assign(this.data.users[name], { [field]: value, noPassword: true, lastLoginAt: new Date().toISOString() });
     this.#save();
     return { uid, username: name, created: true, recoveryCode };
   }

@@ -49,6 +49,11 @@ export class SignupStore {
     return this.#request(`phone:${phone}`, { phone });
   }
 
+  /** The same for a verified email (sign-in by email code). */
+  requestEmail(email) {
+    return this.#request(`email:${email}`, { email, byEmail: true });
+  }
+
   #request(sub, fields) {
     let r = this.data[sub];
     // Approved once but the account no longer has this Google identity.
@@ -114,8 +119,11 @@ export class SignupStore {
       const uid = randomBytes(6).toString("hex");
       const a = r.phone
         ? this.accounts.loginOrRegisterPhone({ phone: r.phone, uid })
-        : this.accounts.loginOrRegisterGoogle({ googleSub: r.sub, googleEmail: r.email, googleName: r.name, googlePicture: r.picture, uid });
-      this.invites?.member({ uid: a.uid, name: r.name || (r.phone && a.username), email: r.email, source: r.phone ? "phone" : "google" });
+        : r.byEmail
+          ? this.accounts.loginOrRegisterEmail({ email: r.email, uid })
+          : this.accounts.loginOrRegisterGoogle({ googleSub: r.sub, googleEmail: r.email, googleName: r.name, googlePicture: r.picture, uid });
+      const source = r.phone ? "phone" : r.byEmail ? "email" : "google";
+      this.invites?.member({ uid: a.uid, name: r.name || (source !== "google" ? a.username : null), email: r.email, source });
       Object.assign(r, { status: "approved", uid: a.uid, decidedAt: new Date(this.now()).toISOString(), decidedBy: by });
       this.#save();
     }
@@ -187,6 +195,6 @@ export function pollSignup({ request, signups, accounts, isBlocked, makeToken })
   const username = accounts.usernameOf(r.uid);
   return {
     status: 200,
-    body: { status: "approved", token: makeToken(r.uid), name: r.name || (r.phone ? username : r.name), username, uid: r.uid },
+    body: { status: "approved", token: makeToken(r.uid), name: r.name || username, username, uid: r.uid },
   };
 }

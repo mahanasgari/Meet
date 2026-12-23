@@ -50,6 +50,10 @@ copy() {
   # bl-store -> bl-iran directly (same data centre), with this PC's ssh agent.
   ssh bl-iran 'systemctl stop mp-iran-catalog-slim mp-slim-store 2>/dev/null || true; rm -f /srv/mp-slim/slim.db*'
   ssh -A bl-store 'scp -q -o StrictHostKeyChecking=accept-new /srv/mp-catalog/slim-build.db root@91.216.159.91:/srv/mp-slim/slim.db'
+  # The search index in one go (~8 min for 2.6 M songs); the store's own
+  # background pass is gentle and would take about a day.
+  scp -q deploy/iran-catalog/fts-fill.mjs bl-iran:/opt/mp-catalog/fts-fill.mjs
+  ssh bl-iran 'cd /opt/mp-catalog && nice -n 10 ./node fts-fill.mjs /srv/mp-slim/slim.db | tail -1'
   ssh bl-iran 'set -e; systemctl enable --now mp-slim-store >/dev/null 2>&1; sleep 5; systemctl is-active mp-slim-store
     systemctl enable --now mp-iran-catalog-slim >/dev/null 2>&1; sleep 3; systemctl is-active mp-iran-catalog-slim'
 }

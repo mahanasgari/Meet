@@ -9,6 +9,7 @@
 //
 // Codes live in memory (a restart forgets them and the send counts), are
 // stored hashed, and are never logged.
+import { changedMailHtml, codeMailHtml } from "./mail_design.js";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -237,6 +238,7 @@ const codeMail = (to, code) => ({
     "It works for 10 minutes. If you didn't ask for it, ignore this email.",
     "",
   ].join("\n"),
+  html: codeMailHtml(code),
 });
 
 /** To the account's earlier address, so a change nobody asked for is noticed. */
@@ -251,6 +253,7 @@ const changedMail = (to, field) => ({
     "If it wasn't you, change your password and sign out of all devices.",
     "",
   ].join("\n"),
+  html: changedMailHtml(field),
 });
 
 const reply = (status, body) => ({ status, body });

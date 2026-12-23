@@ -84,3 +84,31 @@ test("admin sets a password without the current one", () => {
   assert.equal(s.login({ username: "erin", password: "password1" }), null);
   assert.equal(s.login({ username: "erin", password: "password2" }), U);
 });
+
+test("Google fills the email, name and photo; a chosen name and an existing email stay", () => {
+  const s = store();
+  const pic = "https://lh3.googleusercontent.com/a/photo=s96-c";
+  const r = s.loginOrRegisterGoogle({ googleSub: "g-9", googleEmail: "Sara.K@Gmail.com", googleName: "Sara K", googlePicture: pic, uid: U });
+  let p = s.profile(r.username);
+  assert.equal(p.email, "sara.k@gmail.com", "Google's verified address is the account email");
+  assert.equal(p.displayName, "Sara K");
+  assert.equal(p.picture, pic);
+  assert.equal(p.hasPassword, false);
+  assert.equal(s.findByEmail("sara.k@gmail.com").uid, U, "reset by email finds it");
+
+  s.setDisplayName(U, "  Sara  ");
+  s.loginOrRegisterGoogle({ googleSub: "g-9", googleEmail: "sara.k@gmail.com", googleName: "Sara K", googlePicture: "https://evil.example/x.png" });
+  p = s.profile(r.username);
+  assert.equal(p.displayName, "Sara", "a chosen name is kept");
+  assert.equal(p.picture, pic, "only Google's photo host is accepted");
+  s.setDisplayName(U, "");
+  assert.equal(s.profile(r.username).displayName, null);
+
+  // Someone else already uses the address: it isn't taken over.
+  const other = s.registerOpen({ username: "omid", password: "password1" });
+  s.loginOrRegisterGoogle({ googleSub: "g-10", googleEmail: "SARA.K@gmail.com", uid: "bbbbbbbbbbbb" });
+  assert.equal(s.findByEmail("sara.k@gmail.com").uid, U);
+  s.linkGoogle({ uid: other.uid, googleSub: "g-11", googleEmail: "omid@gmail.com", googleName: "Omid" });
+  assert.equal(s.profile("omid").email, "omid@gmail.com");
+  assert.equal(s.profile("omid").hasPassword, true);
+});

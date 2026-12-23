@@ -5127,6 +5127,8 @@ const server = http.createServer(async (req, res) => {
                 uid: req.mpUser,
                 googleSub: verified.sub,
                 googleEmail: verified.email,
+                googleName: verified.name,
+                googlePicture: verified.picture,
               });
               sendJson(res, 200, { ...r, googleEmail: verified.email });
             } catch (e) {
@@ -5221,8 +5223,26 @@ const server = http.createServer(async (req, res) => {
           googleLinked: Boolean(u?.googleSub),
           phone: u?.phone || null,
           email: u?.email || null,
+          name: u?.displayName || null,
+          picture: u?.picture || null,
+          hasPassword: u ? u.hasPassword : false,
+          createdAt: u?.createdAt || null,
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
+        return;
+      }
+      if (sub === "profile" && req.method === "POST") {
+        if (!requireApiToken(req, res)) return;
+        if (!req.mpUser || !accounts.usernameOf(req.mpUser)) {
+          sendJson(res, 403, { error: "no_account" });
+          return;
+        }
+        const body = await readBody(req, 2_000).catch(() => null);
+        if (!body || typeof body.name !== "string") {
+          sendJson(res, 400, { error: "bad_body" });
+          return;
+        }
+        sendJson(res, 200, accounts.setDisplayName(req.mpUser, body.name));
         return;
       }
       if (sub === "data" && (req.method === "GET" || req.method === "PUT")) {

@@ -114,7 +114,7 @@ export class SignupStore {
       const uid = randomBytes(6).toString("hex");
       const a = r.phone
         ? this.accounts.loginOrRegisterPhone({ phone: r.phone, uid })
-        : this.accounts.loginOrRegisterGoogle({ googleSub: r.sub, googleEmail: r.email, uid });
+        : this.accounts.loginOrRegisterGoogle({ googleSub: r.sub, googleEmail: r.email, googleName: r.name, googlePicture: r.picture, uid });
       this.invites?.member({ uid: a.uid, name: r.name || (r.phone && a.username), email: r.email, source: r.phone ? "phone" : "google" });
       Object.assign(r, { status: "approved", uid: a.uid, decidedAt: new Date(this.now()).toISOString(), decidedBy: by });
       this.#save();
@@ -163,6 +163,8 @@ export function googleSignIn({ verified, inviteCode, accounts, invites, signups,
     const r = accounts.loginOrRegisterGoogle({
       googleSub: verified.sub,
       googleEmail: verified.email,
+      googleName: verified.name,
+      googlePicture: verified.picture,
       uid: existing?.uid || uidForNew,
     });
     if (!r) return fail(403, "invite_required");

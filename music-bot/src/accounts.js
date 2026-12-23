@@ -99,6 +99,31 @@ export class AccountStore {
     this.#save();
   }
 
+  /**
+   * What Google tells us at each sign-in: its verified address becomes the
+   * account's email when it has none (and no other account uses it), its name
+   * the display name when none was chosen, its photo the picture.
+   */
+  #fromGoogle(u, { googleEmail, googleName, googlePicture }) {
+    if (!u) return;
+    if (googleEmail) u.googleEmail = googleEmail;
+    const mail = String(googleEmail || "").trim().toLowerCase();
+    if (!u.email && mail.includes("@") && !this.#findBy("email", mail)) u.email = mail;
+    const nm = String(googleName || "").trim().slice(0, 40);
+    if (nm && !u.displayName) u.displayName = nm;
+    if (typeof googlePicture === "string" && /^https:\/\/[a-z0-9.-]*googleusercontent\.com\//.test(googlePicture)) u.picture = googlePicture.slice(0, 500);
+  }
+
+  /** The name shown in the app (1-40 characters; empty = the username). */
+  setDisplayName(uid, displayName) {
+    const name = this.usernameOf(uid);
+    if (!name) throw new Error("no_account");
+    const v = String(displayName ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40);
+    this.data.users[name].displayName = v || null;
+    this.#save();
+    return { displayName: v || null };
+  }
+
   /** Public profile fields (no hashes). */
   profile(username) {
     const u = this.data.users[cleanName(username)];
@@ -109,6 +134,9 @@ export class AccountStore {
       googleEmail: u.googleEmail || null,
       phone: u.phone || null,
       email: u.email || null,
+      displayName: u.displayName || null,
+      picture: u.picture || null,
+      hasPassword: u.noPassword !== true,
       createdAt: u.createdAt || null,
       lastLoginAt: u.lastLoginAt || null,
     };
@@ -227,14 +255,14 @@ export class AccountStore {
   }
 
   /** Attach Google identity to an existing account uid. */
-  linkGoogle({ uid, googleSub, googleEmail }) {
+  linkGoogle({ uid, googleSub, googleEmail, googleName, googlePicture }) {
     const name = this.usernameOf(uid);
     if (!name) throw new Error("no_account");
     const other = this.findByGoogleSub(googleSub);
     if (other && other.uid !== uid) throw new Error("google_taken");
     const u = this.data.users[name];
     u.googleSub = googleSub;
-    u.googleEmail = googleEmail || null;
+    this.#fromGoogle(u, { googleEmail, googleName, googlePicture });
     this.#save();
     return { username: name, uid };
   }
@@ -244,17 +272,18 @@ export class AccountStore {
    * (fresh invite), create a passwordless-linked account shell — caller should
    * have already minted the invite uid. Username is derived from email local-part.
    */
-  loginOrRegisterGoogle({ googleSub, googleEmail, uid = null }) {
+  loginOrRegisterGoogle({ googleSub, googleEmail, googleName, googlePicture, uid = null }) {
     const existing = this.findByGoogleSub(googleSub);
     if (existing) {
       existing.lastLoginAt = new Date().toISOString();
+      this.#fromGoogle(this.data.users[existing.username], { googleEmail, googleName, googlePicture });
       this.#save();
       return { uid: existing.uid, username: this.usernameOf(existing.uid), created: false };
     }
     if (!uid) return null; // need invite/open registration first
     if (this.usernameOf(uid)) {
       // Invite device already has username/password — just link.
-      this.linkGoogle({ uid, googleSub, googleEmail });
+      this.linkGoogle({ uid, googleSub, googleEmail, googleName, googlePicture });
       return { uid, username: this.usernameOf(uid), created: false };
     }
     // Create a Google-backed account: random unusable password hash + email username.
@@ -284,6 +313,7 @@ export class AccountStore {
       createdAt: new Date().toISOString(),
       lastLoginAt: new Date().toISOString(),
     };
+    this.#fromGoogle(this.data.users[name], { googleEmail, googleName, googlePicture });
     this.#save();
     return { uid, username: name, created: true, recoveryCode };
   }

@@ -248,6 +248,12 @@ const MIGRATIONS = [
   // v30: which Telegram store target (channel id as text) holds the song's
   // message. NULL = the primary channel (every song stored before targets).
   `ALTER TABLE songs ADD COLUMN tg_chan TEXT;`,
+  // v31: recommender v2's precomputed neighbours of played songs (rec_neighbors.js):
+  // one row per seed song, a compact text list. LOCAL (catalog_sync.js isLocal:
+  // "rec_" tables are never synced): derived data each server rebuilds itself.
+  // A rowid table on purpose (catalog_prune.js walks tables by rowid).
+  `CREATE TABLE IF NOT EXISTS rec_neighbors (video_id TEXT PRIMARY KEY, built_at INTEGER NOT NULL,
+    ver INTEGER NOT NULL DEFAULT 1, n INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;

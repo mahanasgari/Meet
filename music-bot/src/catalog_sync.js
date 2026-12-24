@@ -16,9 +16,13 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, constants } from "node:sqlite";
 
-/** Tables never synced: server-local state (job queue, crawl cursors, meta) and the search index (rebuilt locally). */
+/**
+ * Tables never synced: server-local state (job queue, crawl cursors, meta),
+ * the search index (rebuilt locally) and derived recommender tables ("rec_",
+ * rebuilt by each server: recommend_v2.js / rec_neighbors.js).
+ */
 const LOCAL_TABLES = new Set(["meta", "jobs", "crawl", "sqlite_sequence"]);
-const isLocal = (name) => LOCAL_TABLES.has(name) || name.startsWith("search_fts") || name.startsWith("sqlite_");
+export const isLocal = (name) => LOCAL_TABLES.has(name) || name.startsWith("search_fts") || name.startsWith("sqlite_") || name.startsWith("rec_");
 
 /** The catalog tables that are synced. */
 export function syncTables(db) {

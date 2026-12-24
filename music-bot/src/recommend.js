@@ -259,6 +259,15 @@ export class Recommender {
     return this.#m;
   }
 
+  /**
+   * The built listening model (read only; rebuilt every 30 minutes):
+   * neighbors (co-listening), perUser, feedback, songFb, badNext, recent,
+   * titles, builtAt. Recommender v2 (recommend_v2.js) reads it.
+   */
+  model() {
+    return this.#model();
+  }
+
   stats() {
     const m = this.#m;
     if (!m) return { listeners: 0, sessions: 0, songsWithNeighbors: 0, pairs: 0, builtAt: null, surfaces: [] };

@@ -4,6 +4,7 @@
 import { randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { GROUPS, PLANS, activePlan } from "./app_channels.js";
 
 // No 0/O/1/I/L: recovery codes get written down and typed by hand.
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -122,6 +123,40 @@ export class AccountStore {
     this.data.users[name].displayName = v || null;
     this.#save();
     return { displayName: v || null };
+  }
+
+  /**
+   * The operator's choices for an account: [group] (which builds it gets) and
+   * [plan] with [until] (ISO day or null = no end). Missing ones stay.
+   */
+  setAccess(uid, { group, plan, until } = {}) {
+    const name = this.usernameOf(uid);
+    if (!name) throw new Error("no_account");
+    const u = this.data.users[name];
+    if (group !== undefined && !GROUPS.includes(group)) throw new Error("bad_group");
+    if (plan !== undefined && !PLANS.includes(plan)) throw new Error("bad_plan");
+    let end = null;
+    if (until) {
+      const t = Date.parse(until);
+      if (!Number.isFinite(t)) throw new Error("bad_until");
+      end = new Date(t).toISOString();
+    }
+    if (group !== undefined) {
+      if (group === "everyone") delete u.group;
+      else u.group = group;
+    }
+    if (plan !== undefined) {
+      if (plan === "free") delete u.plan;
+      else u.plan = { id: plan, until: end, since: new Date().toISOString() };
+    }
+    this.#save();
+    return this.access(uid);
+  }
+
+  /** { group, plan: { id, until } } of an account; the plan is the one in force. */
+  access(uid, now = Date.now()) {
+    const u = this.data.users[this.usernameOf(uid)];
+    return { group: GROUPS.includes(u?.group) ? u.group : "everyone", plan: activePlan(u?.plan, now) };
   }
 
   /** Public profile fields (no hashes). */

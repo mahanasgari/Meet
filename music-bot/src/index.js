@@ -38,6 +38,7 @@ import { start as startStorePush, storePushStatus } from "./store_push.js";
 import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
+import { updateFor } from "./app_channels.js";
 import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
@@ -2237,6 +2238,7 @@ function userActivityData(uid) {
     disabled: Boolean(invite?.disabled),
     username,
     accountCreatedAt: profile?.createdAt || null,
+    access: username ? accounts.access(uid) : null,
     lastLoginAt: profile?.lastLoginAt || null,
     usage,
     ...merged,
@@ -5227,8 +5229,21 @@ const server = http.createServer(async (req, res) => {
           picture: u?.picture || null,
           hasPassword: u ? u.hasPassword : false,
           createdAt: u?.createdAt || null,
+          ...accounts.access(req.mpUser), // group and plan
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
+        return;
+      }
+      // The newest build for this account's group (testers get theirs first).
+      if (sub === "update" && req.method === "GET") {
+        if (!requireApiToken(req, res)) return;
+        const m = updateFor({
+          dir: joinPath(SHARES_DIR, "app"),
+          group: accounts.access(req.mpUser).group,
+          platform: String(url.searchParams.get("platform") || ""),
+        });
+        res.setHeader("Cache-Control", "no-store");
+        sendJson(res, m ? 200 : 404, m || { error: "no_release" });
         return;
       }
       if (sub === "profile" && req.method === "POST") {
@@ -5673,6 +5688,23 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, userActivityData(uid));
+      return;
+    }
+    // Dashboard → Users → a name: the account's group and plan.
+    if (req.method === "POST" && url.pathname === "/admin/api/access") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      const body = await readBody(req, 2_000).catch(() => null);
+      try {
+        if (!accounts || !body) throw new Error("bad_body");
+        const out = accounts.setAccess(String(body.uid || ""), body);
+        console.log(`[accounts] admin set ${String(body.uid).slice(0, 12)}: ${out.group}, ${out.plan.id}`);
+        sendJson(res, 200, out);
+      } catch (e) {
+        sendJson(res, 400, { error: String(e.message) });
+      }
       return;
     }
     if (req.method === "GET" && url.pathname === "/admin/api/graph") {

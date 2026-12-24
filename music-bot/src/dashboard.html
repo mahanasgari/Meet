@@ -876,6 +876,21 @@ function upTable(head, rows, emptyMsg) {
   return '<div class="tw"><table><thead><tr>' + head.map(function (h) { return "<th" + (h.r ? ' class="r"' : "") + ">" + esc(h.l) + "</th>"; }).join("") + "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
 }
 
+/* group (which builds they get) and plan of the account */
+var GROUP_NAMES = [["everyone", "Everyone"], ["beta", "Beta"], ["team", "Team"]];
+var PLAN_NAMES = [["free", "Free"], ["plus", "Plus"], ["family", "Family"], ["gift", "Gift"]];
+function upAccess(d) {
+  function sel(id, label, list, cur) {
+    return '<label style="display:inline-flex;gap:6px;align-items:center"><span class="muted">' + label + '</span><select id="' + id + '">' + list.map(function (x) {
+      return '<option value="' + x[0] + '"' + (x[0] === cur ? " selected" : "") + ">" + x[1] + "</option>";
+    }).join("") + "</select></label>";
+  }
+  var p = d.access.plan || {};
+  return '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px">' +
+    sel("acGroup", "Updates group", GROUP_NAMES, d.access.group) + sel("acPlan", "Plan", PLAN_NAMES, p.id) +
+    '<label style="display:inline-flex;gap:6px;align-items:center"><span class="muted">until (empty = no end)</span><input type="date" id="acUntil" value="' + esc(String(p.until || "").slice(0, 10)) + '"></label>' +
+    '<button class="chip" data-act="accesssave">Save</button></div>';
+}
 function upHeader(d) {
   var u = d.usage || {}, T = d.totals || {}, S = d.sources || {}, sv = u.servers || {}, tot = 0, keys = Object.keys(sv);
   keys.forEach(function (k) { tot += sv[k] || 0; });
@@ -892,6 +907,7 @@ function upHeader(d) {
     kv("Account created", d.accountCreatedAt ? '<span title="' + esc(tzStr(new Date(d.accountCreatedAt).getTime())) + '">' + esc(rel(d.accountCreatedAt)) + "</span>" : "–") +
     kv("Last seen", u.lastSeen ? '<span title="' + esc(tzStr(new Date(u.lastSeen).getTime())) + '">' + esc(rel(u.lastSeen)) + "</span>" : "never") +
     kv("First play", esc(tzStr(T.first))) + kv("Last play", esc(tzStr(T.last))) + "</div>" + '<div style="margin-top:8px">' + '<span class="muted">Servers used: </span>' + servers + "</div>";
+  if (d.access) h += upAccess(d);
   h += '<div class="note" style="margin-top:10px">Data sources: server log ' + fmt(S.server) + " &middot; app sync " + fmt(S.sync) + " &middot; account history " + fmt(S.history) + " (all times Tehran)</div>";
   return h;
 }
@@ -1053,6 +1069,15 @@ function upAct(act, a) {
   if (act === "openuser") upOpen(a.getAttribute("data-uid") || "");
   else if (act === "userback") { state.userUid = ""; render(true); window.scrollTo(0, 0); }
   else if (act === "userrefresh") { delete state.userData[state.userUid]; delete state.userErr[state.userUid]; render(true); }
+  else if (act === "accesssave") {
+    var who = state.userUid;
+    a.disabled = true;
+    api("api/access", { body: { uid: who, group: $("acGroup").value, plan: $("acPlan").value, until: $("acUntil").value || null } }).then(function (r) {
+      if (state.userData[who]) state.userData[who].access = r;
+      toast("Saved");
+      if (state.page === "users" && state.userUid === who) render(true);
+    }).catch(function (e) { a.disabled = false; if (state.token) toast("Failed: " + e.message); });
+  }
   else if (act === "uprange") { state.up.range = +a.getAttribute("data-n"); render(true); }
   else if (!d) return;
   else if (act === "upsess") { var k = a.getAttribute("data-i"); state.up.openSess[k] = !state.up.openSess[k]; el = $("upSess"); if (el) el.innerHTML = upSessHtml(d); }
@@ -1768,7 +1793,7 @@ function openGraph(id) {
 }
 function handleAct(a) {
   var act = a.getAttribute("data-act");
-  if (/^(openuser|userback|userrefresh|uprange|upsess|upmoresess|upmoreplays)$/.test(act)) { upAct(act, a); return; }
+  if (/^(openuser|userback|userrefresh|accesssave|uprange|upsess|upmoresess|upmoreplays)$/.test(act)) { upAct(act, a); return; }
   if (act === "invite") {
     var m = modal('<h3>New invite</h3><input type="text" id="invName" placeholder="Name (e.g. Ali)" autocomplete="off"><div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="invitego">Create</button></div>');
     setTimeout(function () { var i = $("invName"); if (i) i.focus(); }, 30);

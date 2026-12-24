@@ -52,6 +52,7 @@ import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from 
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
+import { Friends, renderFriendPage } from "./friends.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { Revocations, renewedToken, verifyAnyUserToken } from "./sessions.js";
 import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
@@ -227,6 +228,7 @@ const accountLimiter = new RateLimiter(10, 10 * 60_000);
 const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
 // Asking for and typing SMS / email codes (sends have their own limits).
 const codeLimiter = new RateLimiter(40, 10 * 60_000);
+const friendPageLimiter = new RateLimiter(120, 10 * 60_000);
 const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 // Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
@@ -1445,6 +1447,14 @@ if (sharedDocs) {
 // Profile photos, home only; testers first (group Beta or Team).
 const profilePhotos = accounts && !HOME_URL ? new ProfilePhotos({ dir: joinPath(SHARES, "photos") }) : null;
 const photosOn = (uid) => Boolean(profilePhotos && uid && accounts.access(uid).group !== "everyone");
+const friends = profilePhotos
+  ? new Friends({
+      file: joinPath(SHARES, "friends", "friends.db"),
+      accounts,
+      enabled: photosOn,
+      photos: (uid) => (photosOn(uid) ? profilePhotos.list(uid) : null),
+    })
+  : null;
 const safety = new AccountSafety({
   sessionKey: SESSION_KEY,
   legacyKey: process.env.MUSIC_API_TOKEN || "",
@@ -1464,6 +1474,7 @@ const safety = new AccountSafety({
     }],
     ["playlists", (uid) => publicPlaylists?.removeOwner(uid)],
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
+    ["friends", (uid) => friends?.removeAll(uid)],
     ["usage", (uid) => {
       delete usage.data[uid];
       usage.dirty = true;
@@ -5235,13 +5246,13 @@ const server = http.createServer(async (req, res) => {
           hasPassword: u ? u.hasPassword : false,
           createdAt: u?.createdAt || null,
           ...accounts.access(req.mpUser), // group and plan
-          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser) } : {}),
+          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
         return;
       }
-      // The account's photo album. Only its owner sees any of it for now.
-      if (sub === "photos" || sub === "photo") {
+      // The account's photo album (its friends see it too, with ?user=) and friends.
+      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find") {
         if (!requireApiToken(req, res)) return;
         const uid = req.mpUser;
         if (!uid || !accounts.usernameOf(uid)) {
@@ -5253,8 +5264,29 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         res.setHeader("Cache-Control", "private, no-store");
+        if (sub === "friends" || sub === "friends/find") {
+          const find = sub === "friends/find";
+          try {
+            if (req.method === "GET") {
+              sendJson(res, 200, find
+                ? friends.find(uid, { user: url.searchParams.get("user"), code: url.searchParams.get("code") })
+                : friends.list(uid));
+            } else if (req.method === "POST" && !find) {
+              const body = await readBody(req, 2_000).catch(() => null);
+              sendJson(res, 200, friends.act(uid, body && typeof body === "object" ? body : {}));
+            } else sendJson(res, 405, { error: "method" });
+          } catch (e) {
+            const code = String(e.message);
+            const status = { not_found: 404, too_many: 429, too_many_sent: 409, list_full: 409, their_list_full: 409, you_blocked: 409, no_request: 409, yourself: 400, bad_action: 400 }[code];
+            if (!status) console.error("[friends]", e);
+            sendJson(res, status || 500, { error: status ? code : "failed" });
+          }
+          return;
+        }
         if (sub === "photo") {
-          const jpg = req.method === "GET" ? profilePhotos.read(uid, String(url.searchParams.get("id") || "")) : null;
+          const user = url.searchParams.get("user");
+          const owner = user ? friends.friendUid(uid, user) : uid;
+          const jpg = req.method === "GET" && owner && photosOn(owner) ? profilePhotos.read(owner, String(url.searchParams.get("id") || "")) : null;
           if (!jpg) {
             sendJson(res, 404, { error: "not_found" });
             return;
@@ -5330,6 +5362,12 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, { updatedAt: accounts.putData(req.mpUser, body.data) });
         } catch {
           sendJson(res, 413, { error: "too_big" });
+          return;
+        }
+        try {
+          friends?.saveFace(req.mpUser, body.data);
+        } catch (e) {
+          console.error("[friends] face", e);
         }
         return;
       }
@@ -5979,6 +6017,19 @@ const server = http.createServer(async (req, res) => {
     // sends the domain root to /web/, so /web/s/<code> is /s/<code> outside.
     if ((req.method === "GET" || req.method === "HEAD") && /^(?:\/web)?\/\.well-known\/assetlinks\.json$/.test(url.pathname)) {
       sendJson(res, 200, assetLinks(APP_CERTS));
+      return;
+    }
+    // A friend link's page: who it is, and the way into the app.
+    const friendLink = url.pathname.match(/^(?:\/web)?\/f\/([A-Za-z2-9]{8})\/?$/);
+    if ((req.method === "GET" || req.method === "HEAD") && friendLink) {
+      if (HOME_URL || !friends) {
+        res.writeHead(302, { Location: `${SONG_LINK_BASE}/f/${friendLink[1]}` });
+        res.end();
+        return;
+      }
+      const who = friendPageLimiter.hit(clientIp(req)) ? friends.owner(friendLink[1]) : null;
+      res.writeHead(who ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : renderFriendPage(who, { base: SONG_LINK_BASE, code: friendLink[1].toUpperCase() }));
       return;
     }
     const songLink = url.pathname.match(/^(?:\/web)?\/s\/([A-Za-z2-9]{8})(?:\/(audio|cover|info))?\/?$/);

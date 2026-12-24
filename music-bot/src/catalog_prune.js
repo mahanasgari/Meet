@@ -141,7 +141,19 @@ export async function prune(db, { check, batch = 100, pauseMs = 300, minFreeByte
       after = last;
       if (ids.length) {
         const t0 = Date.now();
-        db.exec("BEGIN IMMEDIATE");
+        // A busy catalog (the bot restarting, a long write of its own): wait
+        // and try again, up to 10 minutes, rather than give up.
+        for (let tries = 0; ; tries++) {
+          try {
+            db.exec("BEGIN IMMEDIATE");
+          } catch (e) {
+            if ((e?.errcode & 0xff) !== 5 || tries >= 60) throw e;
+            done.waits++;
+            await sleepMs(10_000);
+            continue;
+          }
+          break;
+        }
         try {
           for (const id of ids) {
             const r = ftsDel && trackRow.get(id);

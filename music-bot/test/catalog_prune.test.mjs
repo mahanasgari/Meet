@@ -80,6 +80,11 @@ test("nothing goes when the store lacks a sample, or the disk is low", async () 
   const r = await prune(db, { now: NOW, pauseMs: 0, freeBytes: () => 1e8, check: async () => true });
   assert.equal(r.stopped, "low_disk");
   assert.equal(c.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 36);
+  // A bot that stays unwell stops it after a while (no real waiting here).
+  const sick = await prune(db, { now: NOW, pauseMs: 0, batch: 1, freeBytes: () => 5e9, check: async () => true, healthy: async () => false, sleepMs: async () => {} });
+  assert.equal(sick.stopped, "bot_unwell");
+  assert.equal(sick.batches, 20);
+  assert.equal(c.db.prepare("SELECT COUNT(*) n FROM songs").get().n, 20); // rows 0-19 scanned: 4 kept, 16 gone
 });
 
 test("store reads: found, missing, slow, and cached", async () => {

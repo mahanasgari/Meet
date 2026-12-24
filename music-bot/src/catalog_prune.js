@@ -13,7 +13,7 @@
 // album tables stay whole. Freed pages are reused, so the file stops growing;
 // it only gets smaller with a VACUUM INTO (see deploy/oneoff/shrink-catalog.sh).
 import { DatabaseSync } from "node:sqlite";
-import { statfsSync } from "node:fs";
+import { statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { PERSIAN_WEIGHT } from "./persian.js";
 
@@ -87,7 +87,7 @@ export function plan(db, opts = {}) {
  * a sample of ids before anything is deleted; it must say they're all on the
  * store. Stops when the disk has less than [minFreeBytes] left.
  */
-export async function prune(db, { check, batch = 2000, pauseMs = 150, minFreeBytes = 1_000_000_000, freeBytes = null, log = console, now = Date.now(), keepNewDays = 1, maxBatches = Infinity, stop = () => false } = {}) {
+export async function prune(db, { check, batch = 100, pauseMs = 300, minFreeBytes = 1_200_000_000, freeBytes = null, log = console, now = Date.now(), keepNewDays = 1, maxBatches = Infinity, stop = () => false, healthy = async () => true, walBytes = () => 0, maxWalBytes = 200_000_000, sleepMs = sleep } = {}) {
   const dir = dirname(db.prepare("PRAGMA database_list").all().find((d) => d.name === "main").file);
   const diskFree = freeBytes || (() => {
     const s = statfsSync(dir);
@@ -98,12 +98,33 @@ export async function prune(db, { check, batch = 2000, pauseMs = 150, minFreeByt
   const tables = songTables(db);
   const hasFts = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='search_fts'").get());
   // A sample of what goes must be on the store, or nothing goes.
-  const sample = db.prepare("SELECT video_id v FROM songs WHERE video_id NOT IN (SELECT video_id FROM temp.keep) ORDER BY random() LIMIT 40").all().map((r) => r.v);
+  // (Random rowids, not ORDER BY random(): that sorted 11M rows and took
+  // the memory the bot needed, 2026-12-24.)
+  const top = Number(db.prepare("SELECT MAX(rowid) n FROM songs").get().n) || 0;
+  const pick = db.prepare("SELECT video_id v FROM songs WHERE rowid >= ? AND video_id NOT IN (SELECT video_id FROM temp.keep) LIMIT 1");
+  const sample = [];
+  for (let i = 0; i < 400 && sample.length < 40 && top; i++) {
+    const r = pick.get(1 + Math.floor(Math.random() * top));
+    if (r && !sample.includes(r.v)) sample.push(r.v);
+  }
   if (sample.length && !(await check(sample))) throw new Error("store_missing_songs");
   const del = Object.fromEntries(tables.map((t) => [t, db.prepare(`DELETE FROM "${t}" WHERE video_id = ?`)]));
   const trackRow = db.prepare("SELECT rowid r FROM tracks WHERE video_id = ?");
   const ftsDel = hasFts ? db.prepare("DELETE FROM search_fts WHERE rowid = ?") : null;
-  const done = { songs: 0, batches: 0, stopped: null };
+  const done = { songs: 0, batches: 0, stopped: null, waits: 0 };
+  // Every 20 steps: empty the WAL (it lives on the same tight disk) and make
+  // sure the bot is well; when it isn't, wait (up to 10 minutes), then stop.
+  const settle = async () => {
+    for (let tries = 0; ; tries++) {
+      const r = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      const ok = (await healthy()) && walBytes() <= maxWalBytes && diskFree() >= minFreeBytes;
+      if (ok && !r?.busy) return true;
+      if (tries >= 10) return false;
+      done.waits++;
+      log.log?.(`[prune] waiting: bot ${ok ? "ok" : "not ok"}, checkpoint ${r?.busy ? "busy" : "done"}, wal ${walBytes()} B`);
+      await sleepMs(60_000);
+    }
+  };
   for (const table of ["tracks", "songs"]) {
     let after = 0;
     for (;;) {
@@ -129,10 +150,9 @@ export async function prune(db, { check, batch = 2000, pauseMs = 150, minFreeByt
         done.songs += ids.length;
       }
       done.batches++;
-      // Keep the WAL small: it lives on the same tight disk.
-      db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-      if (done.batches % 200 === 0) log.log?.(`[prune] ${table} rowid ${after}: ${done.songs} removed`);
-      await sleep(pauseMs);
+      if (done.batches % 20 === 0 && !(await settle())) return { ...done, stopped: "bot_unwell" };
+      if (done.batches % 500 === 0) log.log?.(`[prune] ${table} rowid ${after}: ${done.songs} removed`);
+      await sleepMs(pauseMs);
     }
   }
   return done;
@@ -145,7 +165,8 @@ async function main() {
     process.exit(2);
   }
   const db = new DatabaseSync(file);
-  db.exec("PRAGMA busy_timeout = 60000; PRAGMA foreign_keys = ON; PRAGMA temp_store = FILE; PRAGMA cache_size = -100000");
+  // A short wait: the bot's writes come first.
+  db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = FILE; PRAGMA cache_size = -50000");
   const keepNewDays = Number(process.env.KEEP_NEW_DAYS) || 1;
   if (mode !== "--delete") {
     console.log(JSON.stringify(plan(db, { keepNewDays }), null, 1));
@@ -169,8 +190,24 @@ async function main() {
   const r = await prune(db, {
     check,
     keepNewDays,
-    batch: Number(process.env.PRUNE_BATCH) || 2000,
-    pauseMs: Number(process.env.PRUNE_PAUSE_MS) || 150,
+    batch: Number(process.env.PRUNE_BATCH) || 100,
+    pauseMs: Number(process.env.PRUNE_PAUSE_MS) || 300,
+    // The bot's health (run with --network host) and the WAL's size.
+    healthy: async () => {
+      try {
+        const r = await fetch(process.env.BOT_HEALTH_URL || "http://127.0.0.1:4100/health", { signal: AbortSignal.timeout(5000) });
+        return r.ok;
+      } catch {
+        return false;
+      }
+    },
+    walBytes: () => {
+      try {
+        return statSync(`${file}-wal`).size;
+      } catch {
+        return 0;
+      }
+    },
     maxBatches: Number(process.env.PRUNE_MAX_BATCHES) || Infinity,
     stop: () => stopping,
   });

@@ -430,7 +430,9 @@ export class Catalog {
     // never corrupt the database.
     // journal_size_limit: after a checkpoint the WAL file shrinks back to
     // 64 MB (it stayed at its biggest ever, 438 MB, on Germany's 38 GB disk).
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 67108864;");
+    // busy_timeout: wait a moment for another writer (catalog_prune.js runs
+    // beside the bot) instead of failing the request at once.
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 67108864; PRAGMA busy_timeout = 2000;");
     watchSlowQueries(this.db);
     this.#migrate();
     this.#initFts(ftsTokenizer);

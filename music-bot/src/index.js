@@ -7547,5 +7547,15 @@ async function shutdown() {
 
 // A failed background task (e.g. a write on a full disk) is logged, not fatal.
 process.on("unhandledRejection", (e) => console.error("[music-bot] unhandled:", e?.stack || e));
+// A busy catalog (another writer held the lock past busy_timeout) in a
+// fire-and-forget path is not worth a restart; anything else still crashes.
+process.on("uncaughtException", (e) => {
+  if (e?.code === "ERR_SQLITE_ERROR" && (e.errcode & 0xff) === 5) {
+    console.error("[music-bot] busy catalog, skipped:", e.stack?.split("\n").slice(0, 4).join(" | "));
+    return;
+  }
+  console.error(e?.stack || e);
+  process.exit(1);
+});
 process.on("SIGINT", () => void shutdown());
 process.on("SIGTERM", () => void shutdown());

@@ -272,8 +272,9 @@ export class HomeLink {
     if (this.catalog) return this.catalog.nextJobs(server, limit, Date.now(), { urgentOnly });
     return (await this.post("/archive/jobs", { server, limit, ...(urgentOnly ? { urgentOnly } : {}) })).ids || [];
   }
-  /** Queue songs listeners are likely to play next (fire and forget). */
-  enqueue(ids, reason) {
+  /** Queue songs listeners are likely to play next (fire and forget). Async:
+   * a busy catalog becomes a rejection the callers catch, not a crash. */
+  async enqueue(ids, reason) {
     if (!ids.length) return Promise.resolve(0);
     if (this.catalog) return Promise.resolve(this.catalog.enqueue(ids, reason));
     return this.post("/archive/enqueue", { ids, reason }).then((r) => r.queued || 0);

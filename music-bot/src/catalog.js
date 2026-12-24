@@ -474,9 +474,12 @@ export class Catalog {
     }
   }
 
-  // Run fn inside a transaction (rolls back on throw).
+  // Run fn inside a transaction (rolls back on throw). IMMEDIATE: a deferred
+  // BEGIN that later needs to write fails at once with "database is locked"
+  // when another connection wrote meanwhile (busy_timeout doesn't apply);
+  // IMMEDIATE waits for the lock up front (2026-12-24, prune beside the bot).
   #tx(fn) {
-    this.db.exec("BEGIN");
+    this.db.exec("BEGIN IMMEDIATE");
     try { const r = fn(); this.db.exec("COMMIT"); return r; }
     catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }

@@ -9,7 +9,7 @@
 // Kept: archived / failed / unavailable or ever played songs, the plays
 // table's, queued jobs that aren't the background crawl, Persian crawl jobs,
 // songs with lyrics, votes, timing, analysis or a video, and anything first
-// seen in the last KEEP_NEW_DAYS (it may not be on the store yet). Artist and
+// seen in the last KEEP_NEW_DAYS (default 1: it may not be on the store yet). Artist and
 // album tables stay whole. Freed pages are reused, so the file stops growing;
 // it only gets smaller with a VACUUM INTO (see deploy/oneoff/shrink-catalog.sh).
 import { DatabaseSync } from "node:sqlite";
@@ -31,7 +31,7 @@ export function songTables(db) {
 }
 
 /** Builds temp.keep on [db]; returns how many and why. */
-export function buildKeep(db, { now = Date.now(), keepNewDays = 3 } = {}) {
+export function buildKeep(db, { now = Date.now(), keepNewDays = 1 } = {}) {
   const has = (t) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t));
   db.exec("DROP TABLE IF EXISTS temp.keep; CREATE TEMP TABLE keep(video_id TEXT PRIMARY KEY) WITHOUT ROWID");
   const why = {};
@@ -45,7 +45,8 @@ export function buildKeep(db, { now = Date.now(), keepNewDays = 3 } = {}) {
     add("queued", "SELECT video_id FROM jobs WHERE state IN ('queued','running') AND reason != 'crawl'");
     add("persian", "SELECT video_id FROM jobs WHERE reason = 'crawl' AND weight >= ?", PERSIAN_WEIGHT);
   }
-  for (const t of ["lyrics", "mood_votes", "video_votes", "lyric_timing", "song_analysis", "video_map", "videos"]) {
+  // (video_map is not a reason: a match is cheap to make again when played.)
+  for (const t of ["lyrics", "mood_votes", "video_votes", "lyric_timing", "song_analysis", "videos"]) {
     if (has(t)) add(t, `SELECT DISTINCT video_id FROM "${t}"`);
   }
   const since = now - keepNewDays * 86_400_000;
@@ -86,7 +87,7 @@ export function plan(db, opts = {}) {
  * a sample of ids before anything is deleted; it must say they're all on the
  * store. Stops when the disk has less than [minFreeBytes] left.
  */
-export async function prune(db, { check, batch = 2000, pauseMs = 150, minFreeBytes = 1_000_000_000, freeBytes = null, log = console, now = Date.now(), keepNewDays = 3, maxBatches = Infinity, stop = () => false } = {}) {
+export async function prune(db, { check, batch = 2000, pauseMs = 150, minFreeBytes = 1_000_000_000, freeBytes = null, log = console, now = Date.now(), keepNewDays = 1, maxBatches = Infinity, stop = () => false } = {}) {
   const dir = dirname(db.prepare("PRAGMA database_list").all().find((d) => d.name === "main").file);
   const diskFree = freeBytes || (() => {
     const s = statfsSync(dir);
@@ -145,7 +146,7 @@ async function main() {
   }
   const db = new DatabaseSync(file);
   db.exec("PRAGMA busy_timeout = 60000; PRAGMA foreign_keys = ON; PRAGMA temp_store = FILE; PRAGMA cache_size = -100000");
-  const keepNewDays = Number(process.env.KEEP_NEW_DAYS) || 3;
+  const keepNewDays = Number(process.env.KEEP_NEW_DAYS) || 1;
   if (mode !== "--delete") {
     console.log(JSON.stringify(plan(db, { keepNewDays }), null, 1));
     return;

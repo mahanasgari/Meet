@@ -237,7 +237,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
 
@@ -1466,6 +1466,29 @@ function pageExplore() {
   return card("Public playlists", '<div id="exList">' + exploreList() + "</div>", '<a href="#explore" data-act="exreload">Reload</a>');
 }
 
+/* Public profile photos listeners reported. */
+var PHOTO_WHY = { nudity: "nudity", violence: "hate or violence", impersonation: "pretends to be someone", other: "something else" };
+function photoRow(p) {
+  var b = function (a, label, cls) { return ' <button class="btn sm ' + cls + '" data-act="phdo" data-a="' + a + '" data-uid="' + esc(p.uid) + '" data-id="' + esc(p.id) + '">' + label + "</button>"; };
+  return '<div class="card" style="margin-bottom:10px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">' +
+    (p.image ? '<img src="data:image/jpeg;base64,' + esc(p.image) + '" alt="Reported photo" width="160" height="160" style="border-radius:12px;object-fit:cover;flex:none">' : "") +
+    '<div style="flex:1;min-width:160px"><div><b>@' + esc(p.username) + '</b> <span class="badge warn">' + fmt(p.reports) + (p.reports === 1 ? " report" : " reports") + "</span></div>" +
+    '<div class="muted">' + esc(arr(p.reasons).map(function (r) { return PHOTO_WHY[r] || r; }).join(", ")) + " · " + esc(rel(new Date(p.at).toISOString())) + (p.visibility === "private" ? " · made private since" : "") + "</div></div>" +
+    "<div>" + b("remove", "Remove photo", "primary") + b("keep", "It is fine", "") + "</div></div>";
+}
+function photosList() {
+  if (!state.photos) return empty("Loading…");
+  return state.photos.length ? state.photos.map(photoRow).join("") : empty("No reported photos");
+}
+function loadPhotos() {
+  api("api/photos").then(function (r) { state.photos = arr(r && r.items); var e = $("phList"); if (e) e.innerHTML = photosList(); })
+    .catch(function (e) { var x = $("phList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function pagePhotos() {
+  if (!state.photos) setTimeout(loadPhotos, 0);
+  return card("Reported photos", '<div id="phList">' + photosList() + "</div>", '<a href="#photos" data-act="phreload">Reload</a>');
+}
+
 /* Lyric timing: listeners' fixes (shift or tapped line by line). Accept =
    everyone gets it; reject = only its sender keeps it; undo = back to before. */
 function msLabel(ms) { if (!isNum(ms)) return "–"; var s = Math.abs(ms) / 1000; return (ms < 0 ? "-" : "") + Math.floor(s / 60) + ":" + ("0" + (s % 60).toFixed(1)).slice(-4); }
@@ -1817,6 +1840,13 @@ function handleAct(a) {
       .then(function () { toast("Saved"); loadSignups(); })
       .catch(function (e) { toast("Failed: " + e.message); });
   }
+  else if (act === "phreload") { state.photos = null; loadPhotos(); }
+  else if (act === "phdo") {
+    var pa = a.getAttribute("data-a");
+    if (pa === "remove" && !confirm("Remove this photo from the account for good?")) return;
+    api("api/photos/decide", { body: { uid: a.getAttribute("data-uid"), id: a.getAttribute("data-id"), action: pa } })
+      .then(function () { loadPhotos(); toast(pa === "remove" ? "Photo removed" : "Kept"); }).catch(function (e) { toast("Failed: " + e.message); });
+  }
   else if (act === "exreload") { state.explore = null; loadExplore(); }
   else if (act === "ltreload") { state.lt = null; loadLyrics(); }
   else if (act === "ltstatus") { state.ltStatus = a.getAttribute("data-s"); state.lt = null; var ll = $("ltList"); if (ll) ll.innerHTML = ltList(); loadLyrics(); }
@@ -1893,7 +1923,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";

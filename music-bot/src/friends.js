@@ -15,6 +15,7 @@ const MAX_SENT = 100;
 const MAX_BLOCKS = 1000;
 const ASK_AGAIN_MS = 30 * 86_400_000;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
+export const REPORT_REASONS = ["nudity", "violence", "impersonation", "other"];
 export const FRIEND_CODE = /^[A-Za-z2-9]{8}$/;
 
 export class Friends {
@@ -25,6 +26,7 @@ export class Friends {
   constructor({ file, accounts, enabled = () => true, photos = () => null, now = Date.now, lookups = 60 }) {
     Object.assign(this, { accounts, enabled, photos, now });
     this.lookups = new RateLimiter(lookups, 3_600_000);
+    this.reporting = new RateLimiter(20, 86_400_000);
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     // One file at rest (no WAL): the nightly backup copies the folder as it is.
@@ -41,7 +43,11 @@ export class Friends {
         uid TEXT NOT NULL, blocked TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (uid, blocked)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS links (uid TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE);
       -- Each account's Mini, copied out of its synced data (up to 2 MB of JSON).
-      CREATE TABLE IF NOT EXISTS faces (uid TEXT PRIMARY KEY, mini TEXT, at INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS faces (uid TEXT PRIMARY KEY, mini TEXT, at INTEGER NOT NULL);
+      -- Public photos someone reported, until the operator decides.
+      CREATE TABLE IF NOT EXISTS photo_reports (
+        owner TEXT NOT NULL, photo TEXT NOT NULL, reporter TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (owner, photo, reporter)) WITHOUT ROWID;`);
     this.statements = new Map();
   }
 
@@ -85,14 +91,20 @@ export class Friends {
     return this.#get("SELECT mini, at FROM faces WHERE uid = ?", uid);
   }
 
-  /** What [uid]'s row shows; photos only for a [friend]. Null: account gone. */
-  #person(uid, { friend = false, at = null } = {}) {
+  /**
+   * What [uid]'s row shows to [viewer]: all photos for a friend, the public
+   * ones for others, none across a block. Null: account gone.
+   */
+  #person(uid, { viewer = null, friend = false, at = null } = {}) {
     const username = this.accounts.usernameOf(uid);
     if (!username) return null;
     const face = this.#face(uid);
-    const album = friend ? this.photos(uid) : null;
-    const ids = (album?.items || []).map((p) => p.id);
-    const main = ids.includes(album?.main) ? album.main : null;
+    const blocked = !friend && viewer && (this.#blocks(viewer, uid) || this.#blocks(uid, viewer));
+    const album = viewer && !blocked ? this.photos(uid) : null;
+    const open = (album?.items || []).filter((p) => p.visibility === "public").map((p) => p.id);
+    const ids = friend ? (album?.items || []).map((p) => p.id) : open;
+    // Their picture is private: others see the newest public photo instead.
+    const main = ids.includes(album?.main) ? album.main : album?.main && ids.length ? ids.at(-1) : null;
     return {
       username,
       name: this.accounts.profile(username).displayName,
@@ -100,6 +112,7 @@ export class Friends {
       // The picture is the photo or the Mini, whichever was chosen last.
       photo: main && album.mainAt > face.at ? main : null,
       photos: main ? [main, ...ids.filter((x) => x !== main)] : ids,
+      public: open,
       at,
     };
   }
@@ -151,7 +164,7 @@ export class Friends {
   }
 
   list(uid) {
-    const people = (rows, o) => rows.map((r) => this.#person(r.id, { ...o, at: r.at })).filter(Boolean);
+    const people = (rows, o) => rows.map((r) => this.#person(r.id, { ...o, viewer: uid, at: r.at })).filter(Boolean);
     return {
       max: MAX_FRIENDS,
       code: this.link(uid),
@@ -175,7 +188,7 @@ export class Friends {
   find(uid, { user, code }) {
     const other = this.#lookUp(uid, { user, code });
     const relation = this.#relation(uid, other);
-    return { ...this.#person(other, { friend: relation === "friend" }), relation };
+    return { ...this.#person(other, { viewer: uid, friend: relation === "friend" }), relation };
   }
 
   #lookUp(uid, { user, code }) {
@@ -193,10 +206,48 @@ export class Friends {
       : null;
   }
 
-  /** The uid of [uid]'s friend [user], or null. */
-  friendUid(uid, user) {
+  /** The uid of [user] when [uid] may see their photo [id], or null. */
+  photoOwner(uid, user, id) {
     const other = this.#uidOf(user);
-    return other && this.are(uid, other) ? other : null;
+    if (!other) return null;
+    return this.#person(other, { viewer: uid, friend: this.are(uid, other) })?.photos.includes(id) ? other : null;
+  }
+
+  // --- Reported photos.
+
+  /** True when it is the photo's first report (the operator is told once). */
+  report(uid, { user, id, reason } = {}) {
+    const owner = this.photoOwner(uid, user, String(id || ""));
+    // Private photos are between friends: nobody else gets to look at them.
+    if (!owner || owner === uid || !this.photos(owner).items.some((p) => p.id === id && p.visibility === "public")) throw new Error("not_found");
+    if (!REPORT_REASONS.includes(reason)) throw new Error("bad_reason");
+    if (!this.reporting.hit(uid, this.now())) throw new Error("too_many");
+    const first = !this.#get("SELECT 1 FROM photo_reports WHERE owner = ? AND photo = ?", owner, id);
+    this.#run("INSERT OR REPLACE INTO photo_reports VALUES (?, ?, ?, ?, ?)", owner, id, uid, reason, this.now());
+    return first;
+  }
+
+  /** For the dashboard, most reported first; deleted photos drop out. */
+  reported(limit = 30) {
+    const rows = this.#all(`SELECT owner, photo, COUNT(*) AS n, GROUP_CONCAT(DISTINCT reason) AS reasons, MAX(at) AS at
+      FROM photo_reports GROUP BY owner, photo ORDER BY n DESC, at DESC`);
+    const out = [];
+    for (const r of rows) {
+      const username = this.accounts.usernameOf(r.owner);
+      const p = username && this.photos(r.owner)?.items.find((x) => x.id === r.photo);
+      if (!p) this.settle(r.owner, r.photo);
+      else if (out.length < limit) out.push({ uid: r.owner, username, id: r.photo, visibility: p.visibility, reports: r.n, reasons: r.reasons.split(","), at: r.at });
+    }
+    return out;
+  }
+
+  isReported(owner, photo) {
+    return Boolean(this.#get("SELECT 1 FROM photo_reports WHERE owner = ? AND photo = ?", owner, photo));
+  }
+
+  /** Decided: the photo was removed, or it is fine. */
+  settle(owner, photo) {
+    this.#run("DELETE FROM photo_reports WHERE owner = ? AND photo = ?", owner, photo);
   }
 
   // --- Changing. Each returns the new list.
@@ -286,6 +337,7 @@ export class Friends {
       this.#run("DELETE FROM friends WHERE uid = ? OR friend = ?", uid, uid);
       this.#run("DELETE FROM requests WHERE sender = ? OR target = ?", uid, uid);
       this.#run("DELETE FROM blocks WHERE uid = ? OR blocked = ?", uid, uid);
+      this.#run("DELETE FROM photo_reports WHERE owner = ? OR reporter = ?", uid, uid);
       this.#run("DELETE FROM links WHERE uid = ?", uid);
       this.#run("DELETE FROM faces WHERE uid = ?", uid);
     });

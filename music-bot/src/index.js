@@ -5252,7 +5252,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // The account's photo album (its friends see it too, with ?user=) and friends.
-      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find") {
+      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "photo/report") {
         if (!requireApiToken(req, res)) return;
         const uid = req.mpUser;
         if (!uid || !accounts.usernameOf(uid)) {
@@ -5283,9 +5283,28 @@ const server = http.createServer(async (req, res) => {
           }
           return;
         }
+        if (sub === "photo/report") {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          const body = await readBody(req, 2_000).catch(() => null);
+          try {
+            if (friends.report(uid, body && typeof body === "object" ? body : {})) {
+              notifyTelegram(`🚩 A public photo of @${body.user} was reported (${body.reason}). Dashboard → Photos`).catch(() => {});
+            }
+            sendJson(res, 200, { ok: true });
+          } catch (e) {
+            const code = String(e.message);
+            const status = { not_found: 404, bad_reason: 400, too_many: 429 }[code];
+            if (!status) console.error("[photos] report", e);
+            sendJson(res, status || 500, { error: status ? code : "failed" });
+          }
+          return;
+        }
         if (sub === "photo") {
           const user = url.searchParams.get("user");
-          const owner = user ? friends.friendUid(uid, user) : uid;
+          const owner = user ? friends.photoOwner(uid, user, String(url.searchParams.get("id") || "")) : uid;
           const jpg = req.method === "GET" && owner && photosOn(owner) ? profilePhotos.read(owner, String(url.searchParams.get("id") || "")) : null;
           if (!jpg) {
             sendJson(res, 404, { error: "not_found" });
@@ -6679,6 +6698,42 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           sendJson(res, 400, { error: ["not_found", "rejected_lyrics"].includes(e.message) ? e.message : "bad_request" });
         }
+        return;
+      }
+    }
+
+    // Dashboard → Photos: public photos listeners reported. Only these are shown.
+    if (url.pathname === "/admin/api/photos" || url.pathname === "/admin/api/photos/decide") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!friends) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method === "GET" && url.pathname === "/admin/api/photos") {
+        sendJson(res, 200, {
+          items: friends.reported().map((r) => ({ ...r, image: profilePhotos.read(r.uid, r.id)?.toString("base64") || null })),
+        });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/admin/api/photos/decide") {
+        const body = await readBody(req, 2_000).catch(() => null);
+        const uid = String(body?.uid || ""), id = String(body?.id || "");
+        if (!["remove", "keep"].includes(body?.action) || !friends.isReported(uid, id)) {
+          sendJson(res, 400, { error: "bad_body" });
+          return;
+        }
+        try {
+          if (body.action === "remove") profilePhotos.remove(uid, id);
+        } catch (e) {
+          if (e.message !== "not_found") throw e; // its owner was faster
+        }
+        friends.settle(uid, id);
+        console.log(`[photos] admin: ${body.action} ${id} of ${uid}`);
+        sendJson(res, 200, { ok: true });
         return;
       }
     }

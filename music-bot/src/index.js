@@ -39,6 +39,7 @@ import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { updateFor } from "./app_channels.js";
+import { ProfilePhotos } from "./profile_photos.js";
 import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
@@ -1441,6 +1442,9 @@ if (sharedDocs) {
   revocations = new Revocations({ docs: sharedDocs });
   revocations.remote = fetched;
 }
+// Profile photos, home only; testers first (group Beta or Team).
+const profilePhotos = accounts && !HOME_URL ? new ProfilePhotos({ dir: joinPath(SHARES, "photos") }) : null;
+const photosOn = (uid) => Boolean(profilePhotos && uid && accounts.access(uid).group !== "everyone");
 const safety = new AccountSafety({
   sessionKey: SESSION_KEY,
   legacyKey: process.env.MUSIC_API_TOKEN || "",
@@ -1459,6 +1463,7 @@ const safety = new AccountSafety({
       for (const song of uploads?.list(uid).songs || []) await uploads.remove(uid, song.id);
     }],
     ["playlists", (uid) => publicPlaylists?.removeOwner(uid)],
+    ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["usage", (uid) => {
       delete usage.data[uid];
       usage.dirty = true;
@@ -5230,8 +5235,54 @@ const server = http.createServer(async (req, res) => {
           hasPassword: u ? u.hasPassword : false,
           createdAt: u?.createdAt || null,
           ...accounts.access(req.mpUser), // group and plan
+          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser) } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
+        return;
+      }
+      // The account's photo album. Only its owner sees any of it for now.
+      if (sub === "photos" || sub === "photo") {
+        if (!requireApiToken(req, res)) return;
+        const uid = req.mpUser;
+        if (!uid || !accounts.usernameOf(uid)) {
+          sendJson(res, 403, { error: "no_account" });
+          return;
+        }
+        if (!photosOn(uid)) {
+          sendJson(res, 403, { error: "not_enabled" });
+          return;
+        }
+        res.setHeader("Cache-Control", "private, no-store");
+        if (sub === "photo") {
+          const jpg = req.method === "GET" ? profilePhotos.read(uid, String(url.searchParams.get("id") || "")) : null;
+          if (!jpg) {
+            sendJson(res, 404, { error: "not_found" });
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": jpg.length, "X-Content-Type-Options": "nosniff" });
+          res.end(jpg);
+          return;
+        }
+        try {
+          let out;
+          if (req.method === "GET") out = profilePhotos.list(uid);
+          else if (req.method === "POST") {
+            const body = (await readBody(req, 600_000)) || {};
+            out = typeof body.image === "string"
+              ? profilePhotos.add(uid, Buffer.from(body.image, "base64"), { after: body.after })
+              : profilePhotos.set(uid, body);
+          } else if (req.method === "DELETE") out = profilePhotos.remove(uid, String(url.searchParams.get("id") || ""));
+          else {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          sendJson(res, 200, out);
+        } catch (e) {
+          const code = String(e.message);
+          const status = { not_found: 404, album_full: 409, too_many: 429, no_room: 507, bad_image: 400, bad_visibility: 400, body_too_large: 400 }[code];
+          if (!status) console.error("[photos]", e);
+          sendJson(res, status || 500, { error: status ? code : "failed" });
+        }
         return;
       }
       // The newest build for this account's group (testers get theirs first).

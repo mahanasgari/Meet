@@ -7,6 +7,8 @@ import { extractBearerOrHeader, corsAndPackedHeaders } from "./http_common.js";
 import { verifyAnyUserToken } from "./sessions.js";
 import { smartSearch } from "./smart_search.js";
 import { Recommender } from "./recommend.js";
+import { RecommenderV2, chooseRecommender } from "./recommend_v2.js";
+import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
 import { songRelated } from "./song_related.js";
 import {
   discoverParams,
@@ -79,7 +81,7 @@ function searchIndexCurrent(catalog) {
 
 const songId = (url) => String(url.searchParams.get("id") || "").replace(/^yt_/, "");
 
-export function createIranCatalog({ catalog, token, sessionKey = "", usersDir = null, blocked = () => false, revoked = () => false, log = console, now = Date.now }) {
+export function createIranCatalog({ catalog, token, sessionKey = "", usersDir = null, blocked = () => false, revoked = () => false, log = console, now = Date.now, recommenderVersion = process.env.RECOMMENDER }) {
   if (!token) throw new Error("MUSIC_API_TOKEN missing");
 
   /** index.js requireApiToken without the rate limit and usage count (home's). */
@@ -154,8 +156,13 @@ export function createIranCatalog({ catalog, token, sessionKey = "", usersDir = 
 
   // Suggestions, as home makes them: only with a copy of home's listener files
   // (skips, likes, links.json). A failed /recommend here is left to home.
+  // RECOMMENDER=v2 as at home: v2 on top of v1. The read-only copy may lack
+  // v2's rec_neighbors table (local, never synced): v2 then finds neighbours
+  // at request time ("light" mode), same answers' shape.
   if (usersDir) {
-    const recommender = new Recommender({ catalog, usersDir });
+    const base = new Recommender({ catalog, usersDir });
+    const recommender = chooseRecommender(base, recommenderVersion === "v2"
+      ? new RecommenderV2({ catalog, base, weights: weightsFromEnv(), ytWeight: ytWeightFromEnv(), log }) : null, recommenderVersion);
     const isMaster = (req) => extractBearerOrHeader(req) === token;
     const ownerUid = () => recommender.users()[0]?.uid || null; // index.js ownerUid
     Object.assign(routes, {

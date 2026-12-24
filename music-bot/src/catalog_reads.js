@@ -55,7 +55,11 @@ export function moodSongsAnswer(catalog, url) {
 
 const recommendLimit = (url) => Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 50);
 
-/** Like /charts/weekly's items, so the app parses them the same way. */
+/**
+ * Like /charts/weekly's items, so the app parses them the same way.
+ * [source] (recommender v2 only: "ours" | "youtube" | "both") is for
+ * debugging; the app ignores keys it doesn't know.
+ */
 const recommendItems = (list) => ({
   items: list.filter((x) => x.title).map((x) => ({
     id: `yt_${x.videoId}`,
@@ -63,6 +67,7 @@ const recommendItems = (list) => ({
     artist: x.artist || "",
     reason: (x.reasons || [])[0] || "",
     archived: Boolean(x.archived),
+    ...(x.source ? { source: x.source } : {}),
   })),
 });
 
@@ -89,7 +94,17 @@ export function recommendAnswer(recommender, url, { mpUser, isMaster, ownerUid }
     .map((s) => s.trim())
     .filter(Boolean)
     .slice(0, 12);
-  return recommendItems(recommender.forUser(uid, { limit, seedArtists }).items);
+  // The app's on-device choices (recommender v2 reads them; v1 ignores them):
+  // langs=fa,en  moods=chill,sad  discovery=0..1  disliked=<ids>  dislikedArtists=<names>
+  const p = (k) => url.searchParams.get(k);
+  const prefs = {
+    langs: p("langs") ?? p("languages") ?? "",
+    moods: p("moods") ?? "",
+    discovery: p("discovery") ?? undefined,
+    dislikedTracks: p("disliked") ?? "",
+    dislikedArtists: p("dislikedArtists") ?? "",
+  };
+  return recommendItems(recommender.forUser(uid, { limit, seedArtists, ...prefs }).items);
 }
 
 /** limit and lang of GET /discover/new and /discover/trending. */

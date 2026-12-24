@@ -45,6 +45,9 @@ import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
 import { Recommender } from "./recommend.js";
+import { RecommenderV2, chooseRecommender } from "./recommend_v2.js";
+import { RecBuilder } from "./rec_neighbors.js";
+import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
 import { LastfmClient, LastfmEnricher } from "./lastfm.js";
 import { MusicBrainzClient, ListenBrainzClient, MusicBrainzEnricher } from "./musicbrainz.js";
 import { PlayHistory } from "./play_history.js";
@@ -1509,6 +1512,34 @@ const platformPlaylists =
     : null;
 platformPlaylists?.start();
 const recommender = catalog ? new Recommender({ catalog, usersDir: joinPath(SHARES, "users") }) : null;
+// Recommender v2 (recommend_v2.js: our own signals first, YouTube's related
+// lists second). Always made, so /admin/api/recommend/explain can compare;
+// the app's routes use it only with RECOMMENDER=v2 (default v1).
+const recWeights = weightsFromEnv();
+const recommenderV2 = recommender
+  ? new RecommenderV2({ catalog, base: recommender, weights: recWeights, ytWeight: ytWeightFromEnv() })
+  : null;
+const activeRecommender = chooseRecommender(recommender, recommenderV2, process.env.RECOMMENDER);
+if (recommender) console.log(`[recommend] answering with ${activeRecommender === recommenderV2 ? "v2" : "v1"}`);
+// v2's precomputed neighbours (rec_neighbors table, local to this server):
+// on home when v2 is on (REC_BUILD=0 stops it), anywhere with REC_BUILD=1
+// (to fill the table before switching). Small timed steps with pauses.
+const recEnvNum = (k, d) => (Number.isFinite(Number(process.env[k])) && process.env[k] !== "" && process.env[k] != null ? Number(process.env[k]) : d);
+const recBuilder =
+  recommenderV2 && (process.env.REC_BUILD === "1" || (process.env.RECOMMENDER === "v2" && !HOME_URL && process.env.REC_BUILD !== "0"))
+    ? new RecBuilder({
+        catalog,
+        seeds: () => recommenderV2.seedsToBuild(),
+        weights: recWeights,
+        budgetMs: recEnvNum("REC_BUILD_BUDGET_MS", 40),
+        pauseMs: recEnvNum("REC_BUILD_PAUSE_MS", 1500),
+        maxSongs: recEnvNum("REC_MAX_SONGS", 40_000),
+        k: recEnvNum("REC_NEIGHBORS", 40),
+        rebuildDays: recEnvNum("REC_REBUILD_DAYS", 7),
+        startDelayMs: recEnvNum("REC_BUILD_DELAY_MS", 10 * 60_000),
+      })
+    : null;
+if (recBuilder?.start()) console.log("[rec-build] neighbour builder scheduled");
 // New songs of the artists a friend follows or plays (Home "New from your
 // artists"): YouTube newest-first search, confirmed on YouTube Music.
 const ytInnertube = (url, client, body) =>
@@ -1615,13 +1646,13 @@ if (recommender) {
     try {
       const want = new Set();
       for (const u of recommender.users()) {
-        for (const x of recommender.forUser(u.uid, { limit: 25 }).items) if (!x.archived) want.add(x.videoId);
+        for (const x of activeRecommender.forUser(u.uid, { limit: 25 }).items) if (!x.archived) want.add(x.videoId);
       }
       const top = catalog.db
         .prepare("SELECT video_id FROM plays WHERE at > ? GROUP BY video_id ORDER BY COUNT(*) DESC LIMIT 30")
         .all(Date.now() - 30 * 864e5);
       for (const { video_id } of top) {
-        for (const x of recommender.similarTo(video_id, { limit: 10 })) if (!x.archived) want.add(x.videoId);
+        for (const x of activeRecommender.similarTo(video_id, { limit: 10 })) if (!x.archived) want.add(x.videoId);
       }
       // Up next of every archived song: what autoplay picks after them. A
       // scan of every "next" edge (up to 100 s), so it runs on a worker
@@ -5742,13 +5773,55 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         if (url.pathname === "/recommend/similar") {
-          sendJson(res, 200, recommendSimilarAnswer(recommender, url));
+          sendJson(res, 200, recommendSimilarAnswer(activeRecommender, url));
           return;
         }
-        sendJson(res, 200, recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid }));
+        sendJson(res, 200, recommendAnswer(activeRecommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid }));
       } catch (e) {
         console.error("[recommend]", e.message);
         sendJson(res, 500, { error: "recommend_failed" });
+      }
+      return;
+    }
+    // Recommender v2, explained (master token): why each pick, with v1's list beside it.
+    //   ?id=<videoId>              songs like this one (parts, YouTube share)
+    //   ?uid=<uid>[&langs=&moods=&discovery=&seeds=]   one listener's picks
+    // /admin/api/recommend/builder: the neighbour builder's progress and table size.
+    if (req.method === "GET" && (url.pathname === "/admin/api/recommend/explain" || url.pathname === "/admin/api/recommend/builder")) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!recommenderV2) {
+        sendJson(res, 404, { error: "no_recommender" });
+        return;
+      }
+      try {
+        if (url.pathname === "/admin/api/recommend/builder") {
+          sendJson(res, 200, { active: activeRecommender === recommenderV2 ? "v2" : "v1", builder: recBuilder ? recBuilder.stats() : null });
+          return;
+        }
+        const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 25, 1), 100);
+        const id = String(url.searchParams.get("id") || "").replace(/^yt_/, "");
+        if (id) {
+          if (!/^[A-Za-z0-9_-]{11}$/.test(id)) {
+            sendJson(res, 400, { error: "invalid_id" });
+            return;
+          }
+          sendJson(res, 200, { ...recommenderV2.explainSimilar(id, { limit }), v1: recommender.similarTo(id, { limit }) });
+          return;
+        }
+        const p = (k) => url.searchParams.get(k);
+        const uid = String(p("uid") || ownerUid() || "");
+        sendJson(res, 200, recommenderV2.explainUser(uid, {
+          limit,
+          seedArtists: String(p("seeds") || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 12),
+          langs: p("langs") ?? "", moods: p("moods") ?? "", discovery: p("discovery") ?? undefined,
+          dislikedTracks: p("disliked") ?? "", dislikedArtists: p("dislikedArtists") ?? "",
+        }));
+      } catch (e) {
+        console.error("[recommend explain]", e.message);
+        sendJson(res, 500, { error: "explain_failed", message: String(e.message).slice(0, 200) });
       }
       return;
     }
@@ -6379,7 +6452,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const uid = req.mpUser || (isMasterToken(req) ? ownerUid() : null);
-      sendJson(res, 200, songRelated(catalog, recommender, url.searchParams.get("id"), uid));
+      sendJson(res, 200, songRelated(catalog, activeRecommender, url.searchParams.get("id"), uid));
       return;
     }
 

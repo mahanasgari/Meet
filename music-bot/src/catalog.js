@@ -513,6 +513,11 @@ export class Catalog {
     return this.#song(this.#sql("SELECT * FROM songs WHERE video_id=?").get(videoId));
   }
 
+  /** Whether this copy knows the song at all (home is thinned: catalog_prune.js). */
+  has(videoId) {
+    return Boolean(this.#sql("SELECT 1 FROM songs WHERE video_id=? UNION ALL SELECT 1 FROM tracks WHERE video_id=? LIMIT 1").get(videoId, videoId));
+  }
+
   /**
    * An archived copy of the same song, for one YouTube won't give (18+,
    * removed): same artist, same title once "(feat. ...)", "[Official ...]"

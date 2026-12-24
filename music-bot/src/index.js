@@ -40,6 +40,7 @@ import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { updateFor } from "./app_channels.js";
 import { ProfilePhotos } from "./profile_photos.js";
+import { StoreReads } from "./store_reads.js";
 import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
@@ -339,6 +340,7 @@ function serverStats() {
   }
   return {
     storePush: storePushStatus(),
+    storeReads: storeReads?.stats ?? null,
     usersPush: usersPush?.status() ?? null,
     server: {
       startedAt,
@@ -637,6 +639,10 @@ const catalogFeed = syncDb
 const storePush = catalogFeed && SYNC_ORIGIN === "home" ? startStorePush({ feed: catalogFeed, relayFile: joinPath(SHARES, "catalog", "store-relay.db") }) : null;
 // The listener files (skips, likes) too, for the recommender in Iran.
 const usersPush = storePush ? startUsersPush({ dir: joinPath(SHARES, "users") }) : null;
+// Songs home no longer keeps are read from the store's full copy (thinning).
+const storeReads = catalog && process.env.STORE_READ_URL && MUSIC_API_TOKEN
+  ? new StoreReads({ url: process.env.STORE_READ_URL, token: MUSIC_API_TOKEN })
+  : null;
 // A consistent copy for the nightly backup (the live file is in WAL mode).
 // VACUUM INTO takes minutes on home's disk: on a worker thread with its own
 // connection, so the server keeps answering meanwhile.
@@ -6354,6 +6360,13 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "invalid_id" });
         return;
       }
+      if (storeReads && !catalog.has(id)) {
+        const r = await storeReads.song("/song/info", id, { user: req.mpUser });
+        if (r?.status === 200) {
+          sendJson(res, 200, r.body);
+          return;
+        }
+      }
       sendJson(res, 200, songInfoAnswer(catalog, id, () => req.mpUser || (isMasterToken(req) ? ownerUid() : null)));
       return;
     }
@@ -7319,6 +7332,13 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const meta = songMetaWithIsrc(await archive.home.lookup(id).catch(() => null), catalog, id);
+      if (!meta && storeReads && catalog && !catalog.has(id)) {
+        const r = await storeReads.song("/song/meta", id, { user: req.mpUser });
+        if (r) {
+          sendJson(res, r.status, r.body);
+          return;
+        }
+      }
       sendJson(res, meta ? 200 : 404, meta || { error: "not_found" });
       return;
     }

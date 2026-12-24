@@ -17,7 +17,7 @@
 #                            (no full copy on Germany's disk); bl-store
 #                            unpacks and checks it
 #   data-<stamp>.tar.zst     accounts, users, invites, shared docs, explore,
-#                            uploaded-song list + covers,
+#                            uploaded-song list + covers, profile photos, friends,
 #                            song links, monitor alerts, usage/metrics
 #
 # Left out: the song cache (songs are in Telegram already), chords and HD
@@ -110,10 +110,11 @@ rm -rf "$W"; mkdir -p "$W"; chown 1000:1000 "$W"
 
 # 1. The small data files that exist.
 items=()
-for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor uploads; do
+for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor uploads photos friends; do
   [ -e "$V/$f" ] && items+=("$f")
 done
 # uploads/: listeners' song list (uploads.db) and covers; the songs are in Telegram.
+# photos/: profile photos; friends/: friend lists and requests.
 tar -C "$V" -cf "$W/data.tar" --exclude='monitor/*.tmp' --exclude='uploads/tmp' "${items[@]}"
 DATA=$W/data-$STAMP.tar.zst
 nice zstd -q -10 "$W/data.tar" -o "$DATA"

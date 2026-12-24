@@ -112,29 +112,35 @@ export async function prune(db, { check, batch = 100, pauseMs = 300, minFreeByte
   const trackRow = db.prepare("SELECT rowid r FROM tracks WHERE video_id = ?");
   const ftsDel = hasFts ? db.prepare("DELETE FROM search_fts WHERE rowid = ?") : null;
   const done = { songs: 0, batches: 0, stopped: null, waits: 0 };
-  // Every 20 steps: empty the WAL (it lives on the same tight disk) and make
-  // sure the bot is well; when it isn't, wait (up to 10 minutes), then stop.
+  // Every 20 steps: a PASSIVE checkpoint (never waits, never blocks the bot:
+  // TRUNCATE held the write lock while it waited for readers and the bot's
+  // writes failed, 2026-12-24) and make sure the bot is well, the WAL small
+  // and the disk free; when not, wait (up to 10 minutes), then stop.
   const settle = async () => {
     for (let tries = 0; ; tries++) {
-      const r = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-      const ok = (await healthy()) && walBytes() <= maxWalBytes && diskFree() >= minFreeBytes;
-      if (ok && !r?.busy) return true;
+      db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+      const bot = await healthy();
+      const wal = walBytes();
+      if (bot && wal <= maxWalBytes && diskFree() >= minFreeBytes) return true;
       if (tries >= 10) return false;
       done.waits++;
-      log.log?.(`[prune] waiting: bot ${ok ? "ok" : "not ok"}, checkpoint ${r?.busy ? "busy" : "done"}, wal ${walBytes()} B`);
+      log.log?.(`[prune] waiting: bot ${bot ? "ok" : "not ok"}, wal ${wal} B`);
       await sleepMs(60_000);
     }
   };
+  // Short write transactions: the bot waits at most 2 s for one.
+  let size = batch;
   for (const table of ["tracks", "songs"]) {
     let after = 0;
     for (;;) {
       if (stop()) return { ...done, stopped: "asked" };
       if (done.batches >= maxBatches) return { ...done, stopped: "max_batches" };
       if (diskFree() < minFreeBytes) return { ...done, stopped: "low_disk" };
-      const { ids, last } = coldBatch(db, table, after, batch);
+      const { ids, last } = coldBatch(db, table, after, size);
       if (last == null) break;
       after = last;
       if (ids.length) {
+        const t0 = Date.now();
         db.exec("BEGIN IMMEDIATE");
         try {
           for (const id of ids) {
@@ -148,6 +154,9 @@ export async function prune(db, { check, batch = 100, pauseMs = 300, minFreeByte
           throw e;
         }
         done.songs += ids.length;
+        const took = Date.now() - t0;
+        if (took > 500) size = Math.max(10, Math.floor(size / 2));
+        else if (took < 150 && size < batch) size = Math.min(batch, size * 2);
       }
       done.batches++;
       if (done.batches % 20 === 0 && !(await settle())) return { ...done, stopped: "bot_unwell" };

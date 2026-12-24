@@ -323,10 +323,15 @@ export function renderFriendPage(who, { base, code }) {
 ${who ? `<div class="face" aria-hidden="true">${esc([...(who.name || who.username)][0].toUpperCase())}</div>
 <h1>${name}</h1><p>@${esc(who.username)}</p>
 <a class="open" id="open" href="miniplayer://f/${c}">Add as a friend</a>
-<p>Opens the MiniPlayer app.</p>
+<p id="note">Opens the MiniPlayer app.</p>
 <script>
-  if (/Android/i.test(navigator.userAgent)) document.getElementById('open').href =
-    'intent://f/${c}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;end';
+  var open = document.getElementById('open'), ua = navigator.userAgent;
+  if (/Android/i.test(ua)) open.href = 'intent://f/${c}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;end';
+  // No friends in the web app yet (it will open /?f=<code>).
+  else if (/iPhone|iPad|iPod/.test(ua)) {
+    open.remove();
+    document.getElementById('note').textContent = 'Open this link on an Android phone or a PC with the MiniPlayer app.';
+  }
 </script>` : `<h1>${title}</h1><p>Ask your friend for a new one.</p>`}
 </main></body></html>`;
 }

@@ -99,6 +99,8 @@ services:
       YTDLP_PROXY: ${YTDLP_PROXY:-}
       # Admin bot + alerts (home server); MONITOR_SERVICES="Meet=https://host/api/health".
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      # Optional public support bot (a second bot; docs/support.md).
+      SUPPORT_BOT_TOKEN: ${SUPPORT_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       MONITOR_SERVICES: ${MONITOR_SERVICES:-}
       # Google sign-in (home server): allowed OAuth client ids, comma-separated;

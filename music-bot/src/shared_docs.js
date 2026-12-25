@@ -18,7 +18,7 @@ export class SharedDocs {
 
   /** Every record of [coll]: { id: value }. */
   all(coll) {
-    const out = {};
+    const out = Object.create(null); // ids may be names people typed
     for (const r of this.db.prepare("SELECT id, body FROM docs WHERE coll=?").iterate(coll)) {
       try {
         out[r.id] = JSON.parse(r.body);

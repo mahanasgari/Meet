@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
-import { activePlan, planLimits } from "../src/app_channels.js";
+import { activePlan } from "../src/app_channels.js";
 import { Payments, PayError, checkSignature, normalizeCode, signBody } from "../src/payments.js";
 import { DEFAULT_PRICES, launchWindow, loadPrices, parsePrices, quote } from "../src/pay_prices.js";
 import { isHomeOnlyPath, forwardHeaders } from "../src/home_routes.js";
@@ -162,7 +162,6 @@ test("accounts: 3 days of grace, then free; a refund takes the order's days back
   assert.throws(() => accounts.removePlanDays(u, { orderId: "nope", ms: 1 }), /not_applied/);
   // activePlan without grace is unchanged (other callers).
   assert.equal(activePlan({ id: "plus", until: new Date(end).toISOString() }, end + DAY).id, "free");
-  assert.deepEqual(planLimits({}), {});
 });
 
 test("accounts: family follows the owner; leaving gives a member's own time back", () => {
@@ -280,7 +279,7 @@ test("approve webhook: signed, fresh, idempotent; matches by amount and applies 
   assert.equal(webhook(pay, { id: "t2", amount: order.amount }).result, "unmatched");
   assert.equal(notes.review.length, 1);
   // Approving by hand once more does not add days either.
-  pay.approve(order.id);
+  assert.throws(() => pay.approve(order.id), /already_paid/);
   assert.equal(accounts.access(u, T0).plan.until, new Date(T0 + 90 * DAY).toISOString());
   assert.equal(pay.events(order.id).filter((e) => e.event === "applied").length, 1);
 });
@@ -316,7 +315,7 @@ test("manual decisions: reject, approve after reject, refund removes days and is
   const { order } = pay.createOrder(u, { plan: "plus", months: 1 });
   pay.claim(u, order.id, { ref: "12345" });
   assert.equal(pay.reject(order.id, "admin", "no money").status, "rejected");
-  assert.throws(() => pay.reject(order.id), /not_open/);
+  assert.throws(() => pay.reject(order.id), /already_rejected/);
   // The auto method doesn't override a rejection: review.
   assert.equal(webhook(pay, { id: "r1", amount: order.amount }).result, "unmatched");
   assert.equal(pay.approve(order.id).status, "paid");

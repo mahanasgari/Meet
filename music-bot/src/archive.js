@@ -7,8 +7,11 @@ import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
+import { youtubeId as videoIdFromUrl } from "./blocked_songs.js";
 import { wantedArchivedIds } from "./catalog_reads.js";
 import { DiskCache, parseRange, serveFile } from "./disk_cache.js";
+
+export { videoIdFromUrl };
 
 const ARCHIVE_FORMAT = "bestaudio[ext=m4a]/bestaudio";
 
@@ -61,21 +64,6 @@ export const PERMANENT_RE = /video unavailable|this video is not available|reque
 export const DEAD_MS = 30 * 864e5;
 const DEAD_MAX = 100_000;
 const SERVER_REFUSED_RE = /video unavailable|this video is unavailable|not available in your country|uploader has not made this video available/i;
-
-/** YouTube / YouTube Music page URL → 11-char video id, or null. */
-export function videoIdFromUrl(pageUrl) {
-  let u;
-  try {
-    u = new URL(pageUrl);
-  } catch {
-    return null;
-  }
-  const host = u.hostname.replace(/^(www|m|music)\./i, "");
-  let id = null;
-  if (host === "youtube.com") id = u.pathname === "/watch" ? u.searchParams.get("v") : (/^\/(shorts|embed|live)\/([^/]+)/.exec(u.pathname) || [])[2];
-  else if (host === "youtu.be") id = u.pathname.slice(1).split("/")[0];
-  return /^[A-Za-z0-9_-]{11}$/.test(id || "") ? id : null;
-}
 
 /**
  * Where a song comes from, for mapping videos to official tracks later:
@@ -559,6 +547,12 @@ export class Archive {
       c = await this.home.claim(id, this.serverId);
     } catch (e) {
       this.log.error("[archive] claim:", e.message);
+    }
+    // Taken down (this server's own list hadn't heard yet).
+    if (c?.action === "blocked") {
+      res.writeHead(451, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ error: "unavailable" }));
+      return true;
     }
     // YouTube won't give this one (18+, removed): home found another archived
     // copy of the same song (Catalog.standInFor), so that plays instead.

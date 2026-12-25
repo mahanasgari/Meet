@@ -70,8 +70,10 @@ button.chip{cursor:pointer}
 @media (max-width:760px){
   .app{display:block}
   .side{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;align-items:center;padding:8px 16px;gap:8px;border-right:0;border-bottom:1px solid var(--line)}
-  .brand{display:none}
-  .nav{flex-direction:row;overflow-x:auto;flex:1;scrollbar-width:none}
+  .side{flex-wrap:wrap;justify-content:space-between}
+  .brand{padding:4px 0}
+  /* Its own row: beside Sign out the last tab showed cut in half against it. */
+  .nav{order:3;flex:1 0 100%;min-width:0;flex-direction:row;overflow-x:auto;scrollbar-width:none}
   .nav::-webkit-scrollbar{display:none}
   .side .grow{display:none}
   .side .signout{align-self:auto}
@@ -247,7 +249,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["features", "Features"], ["payments", "Payments"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["support", "Support"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["features", "Features"], ["payments", "Payments"], ["alerts", "Alerts"], ["promos", "Promos"], ["hidden", "Hidden songs"]
 ];
 var charts = [], tables = {};
 
@@ -268,7 +270,7 @@ function api(path, opts) {
     cache: "no-store"
   }).then(function (r) {
     if (r.status === 401) { logout("Wrong token"); throw new Error("Unauthorized"); }
-    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { var e = new Error("HTTP " + r.status); e.code = j.error; throw e; });
     return opts.text ? r.text() : r.json();
   });
 }
@@ -282,6 +284,9 @@ function load(auto) {
     state.updated = new Date();
     render();
     loadSignups();
+    if (state.page === "support") { if (supState().want) supOpen(supState().want); else supLoad(); }
+    // A receipt came in or was decided in Telegram: show it (not while a decision is open here).
+    if (state.page === "payments" && state.pay && state.pay.sum && state.pay.sum.waiting !== state.data.payWaiting && !document.querySelector("#modalHost .modal")) payLoad();
   }).catch(function (e) {
     if (!state.token) return;
     state.err = "Could not load data (" + e.message + "). Showing the last data received.";
@@ -776,14 +781,56 @@ function pageUsers() {
   h += card("Daily active users", arr(d.usageByDay).length ? chart(function (w) {
     return lineChart(w, { h: 180, area: true, labels: keys.map(dayLabel), series: [{ name: "Active users", color: COL[0], values: keys.map(function (k) { return ua[k] ? ua[k].active : 0; }) }] });
   }) : empty());
-  h += '<div style="height:12px"></div><div class="card"><div class="toolbar"><button class="btn primary" data-act="invite">New invite</button><input type="search" id="userQ" placeholder="Search name or code" value="' + esc(state.userQ) + '"></div><div id="usersTbl">' + usersTable() + "</div></div>";
+  h += '<div style="height:12px"></div><div class="card"><div class="toolbar"><button class="btn primary" data-act="invite">New personal code (one person)</button><input type="search" id="userQ" placeholder="Search name or code" value="' + esc(state.userQ) + '"></div><div id="usersTbl">' + usersTable() + "</div></div>";
+  h += '<div style="height:12px"></div>' + card("Launch codes: one code for many people", '<div id="launchBox">' + launchBody() + "</div>");
+  if (!state.launch) setTimeout(loadLaunch, 0);
   return h;
+}
+function loadLaunch() {
+  api("launch-codes").then(function (r) {
+    state.launch = arr(r.codes);
+    var e = $("launchBox"); if (e) e.innerHTML = launchBody();
+  }).catch(function (e) { var x = $("launchBox"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function launchBody() {
+  var why = { code_paused: "Paused", code_ended: "Ended", code_full: "Full" };
+  return '<div class="muted" style="margin-bottom:10px">Everyone who uses it gets an account of their own, up to the number you set. A place without an account goes back after 30 days, and that device has to join again.</div>' +
+    '<div class="toolbar"><button class="btn primary" data-act="launchnew">New launch code (many people)</button></div>' +
+    (!state.launch ? empty("Loading…") : !state.launch.length ? empty("No launch codes yet") : state.launch.map(function (c) {
+      var b = function (how, label) { return ' <button class="btn sm" data-act="' + how + '" data-code="' + esc(c.code) + '">' + label + "</button>"; };
+      return '<div class="card" style="margin-bottom:10px"><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><div style="flex:1;min-width:0"><b>' + esc(c.label) + "</b> <code>" + esc(c.code) + '</code> <span class="badge ' + (c.refusal ? "bad" : "good") + '">' + (why[c.refusal] || "Open") + "</span>" +
+        '<div class="muted">' + fmt(c.joined) + " joined, " + fmt(c.used - c.joined) + " without an account yet, of " + fmt(c.max) + (c.endsAt ? " · ends " + esc(fullTime(c.endsAt)) : " · no end date") + "</div></div><div>" +
+        '<button class="btn sm" data-act="copycode" data-v="' + esc(c.code) + '">Copy</button>' + b("launchpause", c.paused ? "Resume" : "Pause") + b("launchedit", "Edit") + "</div></div>" +
+        (c.people.length ? '<details style="margin-top:8px"><summary>Who joined</summary>' + c.people.map(function (p) {
+          return '<div><a href="#users" data-act="openuser" data-uid="' + esc(p.uid) + '">' + esc(p.username ? "@" + p.username : "no account yet") + '</a> <span class="muted">' + esc(rel(p.at)) + (p.blocked ? " · blocked" : "") + "</span></div>";
+        }).join("") + "</details>" : "") + "</div>";
+    }).join(""));
+}
+function launchForm(c) {
+  var d = c && c.endsAt ? new Date(c.endsAt) : null;
+  modal("<h3>" + (c ? "Edit launch code" : "New launch code: one code for many people") + '</h3><input type="text" id="lcLabel" maxlength="60" placeholder="Label (e.g. Launch, January)" autocomplete="off" value="' + esc(c ? c.label : "") + '">' +
+    '<label class="muted">How many people at most<input type="number" id="lcMax" min="1" max="100000" value="' + esc(c ? c.max : "") + '"></label>' +
+    '<label class="muted">Last day (optional)<input type="date" id="lcEnd" value="' + (d ? d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) : "") + '"></label>' +
+    '<div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="launchsave" data-code="' + esc(c ? c.code : "") + '">' + (c ? "Save" : "Create") + "</button></div>");
+}
+function launchAct(act, a) {
+  var code = a.getAttribute("data-code"), c = arr(state.launch).filter(function (x) { return x.code === code; })[0];
+  var send = function (path, body, said) {
+    api(path, { body: body }).then(function () { closeModal(); toast(said); loadLaunch(); }).catch(function (e) { toast("Failed: " + e.message); });
+  };
+  if (act === "launchnew" || act === "launchedit") launchForm(act === "launchedit" ? c : null);
+  else if (act === "launchpause" && c) send("launch-codes/update", { code: code, patch: { paused: !c.paused } }, c.paused ? "Resumed" : "Paused");
+  else if (act === "launchsave") {
+    var end = $("lcEnd").value, f = { label: $("lcLabel").value.trim(), max: Number($("lcMax").value), endsAt: end ? new Date(end + "T23:59:59").toISOString() : null };
+    if (!f.label || !(f.max >= 1) || f.max % 1) { toast("A label and a number of people are needed"); return; }
+    if (code) send("launch-codes/update", { code: code, patch: f }, "Saved"); else send("launch-codes", f, "Launch code made");
+  }
 }
 function usersTable() {
   var keys = dayKeys(state.days);
   return table("users", [
     { k: "name", label: "Name", v: function (u) { return (u.name || "").toLowerCase(); }, h: function (u) { return u.uid ? '<a href="#users" data-act="openuser" data-uid="' + esc(u.uid) + '"><b>' + esc(u.name || "–") + "</b></a>" : "<b>" + esc(u.name || "–") + "</b>"; } },
-    { k: "code", label: "Code", v: function (u) { return u.code || ""; }, h: function (u) { return '<code>' + esc(u.code) + "</code>"; } },
+    { k: "code", label: "Code", v: function (u) { return u.code || ""; }, h: function (u) { return u.launch ? '<span class="muted">launch code ' + esc(u.launch) + "</span>" : '<code>' + esc(u.code) + "</code>" + (u.maxRedeems == null ? '<div class="muted" style="color:var(--warn,#b26a00)">Unlimited uses: everyone who uses it shares one account</div>' : ""); } },
     { k: "status", label: "Status", v: function (u) { return userStatus(u); }, h: function (u) { var s = userStatus(u); return '<span class="badge ' + (s === "Active" ? "good" : s === "Blocked" ? "bad" : "") + '">' + s + "</span>"; } },
     { k: "seen", label: "Last seen", v: function (u) { return u.lastSeen ? new Date(u.lastSeen).getTime() : null; }, h: function (u) { return '<span title="' + esc(fullTime(u.lastSeen)) + '">' + esc(u.lastSeen ? rel(u.lastSeen) : "never") + "</span>"; } },
     { k: "today", label: "Today", r: 1, v: function (u) { return u.today || 0; }, h: function (u) { return fmt(u.today); } },
@@ -1433,9 +1480,9 @@ function signupRow(s) {
   var btn = function (how, cls, label) { return ' <button class="btn sm ' + cls + '" data-act="sudo" data-a="' + how + '" data-id="' + esc(s.id) + '">' + label + "</button>"; };
   return '<div class="card" style="margin-bottom:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">' +
     (/^https:/.test(s.picture || "") ? '<img src="' + esc(s.picture) + '" alt="" width="40" height="40" style="border-radius:50%;flex:none">' : "") +
-    '<div style="flex:1;min-width:0"><div><b>' + esc(s.name || s.phone || (s.byEmail && s.email) || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
-    '<div class="muted">' + esc(s.email || s.phone || "–") + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
-    (s.status === "approved" ? "" : btn("approve", "primary", "Approve")) + (s.status === "pending" ? btn("reject", "", "Reject") : "") + "</div></div>";
+    '<div style="flex:1;min-width:0"><div><b>' + esc((s.byPassword ? "@" + s.username : s.name) || s.phone || (s.byEmail && s.email) || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
+    '<div class="muted">' + esc(s.email || s.phone || (s.byPassword ? "username and password" : "–")) + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
+    (s.status === "approved" || (s.byPassword && s.status !== "pending") ? "" : btn("approve", "primary", "Approve")) + (s.status === "pending" ? btn("reject", "", "Reject") : "") + "</div></div>";
 }
 function signupsBody() {
   if (!state.signups) return empty("Loading…");
@@ -1443,7 +1490,7 @@ function signupsBody() {
   var list = state.signups.slice().sort(function (a, b) { return (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1); });
   return '<div class="toolbar"><span class="muted">New sign-ups:</span>' + modes.map(function (m) {
     return '<button class="chip ' + (state.regMode === m[0] ? "on" : "") + '" data-act="regmode" data-v="' + m[0] + '">' + m[1] + "</button>";
-  }).join("") + '<span class="muted">' + fmt(pendingSignups()) + " pending</span></div>" +
+  }).join("") + '<span class="muted">' + fmt(pendingSignups()) + " pending</span>" + (pendingSignups() > 1 ? '<button class="btn sm primary" data-act="suall">Approve all</button>' : "") + "</div>" +
     (list.length ? list.map(signupRow).join("") : empty("No sign-up requests"));
 }
 function pageSignups() {
@@ -1631,6 +1678,108 @@ function ffAct(act, a) {
         out.innerHTML = (r.who && r.who.username ? "<b>@" + esc(r.who.username) + "</b> (" + esc(r.who.group) + ")" : "Signed out") + ": " +
           (on.length ? on.map(function (x) { return '<span class="badge good">' + esc(x) + "</span>"; }).join(" ") : "nothing on");
       }).catch(function (e) { out.textContent = e.message.indexOf("404") >= 0 ? "No such account" : "Failed: " + e.message; });
+  }
+}
+
+/* Promos: our own cards in the app's ad slots (promos.js). */
+var PM_GROUPS = ["everyone", "beta", "team"];
+function pmFind(id) { return arr(state.pm && state.pm.promos).filter(function (c) { return c.id === id; })[0] || null; }
+function pmWho(c) {
+  var a = c.audience || {}, w = [];
+  if (arr(a.groups).length) w.push(arr(a.groups).join(", "));
+  if (arr(a.platforms).length) w.push(arr(a.platforms).join(", "));
+  return w.length ? esc(w.join(" · ")) : '<span class="muted">every Free user</span>';
+}
+function pmRow(c) {
+  var ro = state.pm && !state.pm.home ? " disabled" : "";
+  return '<tr><td class="wrap"><b>' + esc(c.title) + '</b><div class="muted">' + esc(c.text || "") + "</div></td>" +
+    "<td>" + (c.enabled ? '<span class="badge good">On</span>' : '<span class="badge">Off</span>') + "</td>" +
+    "<td>" + pmWho(c) + "</td><td>" + esc(c.button || "–") + (c.link ? '<div class="muted">' + esc(c.link) + "</div>" : "") + "</td><td>" + esc(c.order) + "</td>" +
+    '<td class="r"><button class="btn sm" data-act="pmtoggle" data-id="' + esc(c.id) + '"' + ro + ">" + (c.enabled ? "Disable" : "Enable") + '</button> <button class="btn sm" data-act="pmedit" data-id="' + esc(c.id) + '">' + (ro ? "View" : "Edit") + "</button></td></tr>";
+}
+function pmList() {
+  if (!state.pm) return empty("Loading…");
+  var l = arr(state.pm.promos);
+  if (!l.length) return empty("No cards yet");
+  return '<div class="tw"><table><thead><tr><th>Card</th><th></th><th>Who</th><th>Button</th><th>Order</th><th></th></tr></thead><tbody>' + l.map(pmRow).join("") + "</tbody></table></div>";
+}
+function pmEvery() {
+  var ro = state.pm && !state.pm.home ? " disabled" : "";
+  return '<div class="toolbar"><label>A card every <input type="text" id="pmEvery" inputmode="numeric" style="max-width:70px" value="' + esc(state.pm ? state.pm.everySongs : 0) + '"' + ro + '> songs</label><button class="btn" data-act="pmevery"' + ro + ">Save</button></div>";
+}
+function pmPaint() {
+  var l = $("pmList"); if (l) l.innerHTML = pmList();
+  var e = $("pmEveryBox"); if (e) e.innerHTML = pmEvery();
+  var b = $("pmRo"); if (b) b.classList.toggle("hidden", !state.pm || state.pm.home !== false);
+}
+function loadPromos() {
+  api("api/promos").then(function (r) { state.pm = r || { promos: [], everySongs: 0 }; pmPaint(); })
+    .catch(function (e) { var x = $("pmList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function pagePromos() {
+  if (!state.pm) setTimeout(loadPromos, 0);
+  return '<div id="pmRo" class="banner' + (state.pm && state.pm.home === false ? "" : " hidden") + '">This is a mirror: cards are read only here. Change them on the home server\'s dashboard.</div>' +
+    '<div class="grid" style="margin-bottom:12px">' +
+    card("House cards", '<div id="pmList">' + pmList() + '</div><div class="note">Shown to Free and signed-out users while the switch house_promos (or ads) is on for them (Features tab). Plus, Family and Gift accounts never see cards. Lower order shows first.</div>',
+      '<span><button class="btn sm primary" data-act="pmnew">New card</button> <a href="#promos" data-act="pmreload">Reload</a></span>') +
+    card("Song break", '<div id="pmEveryBox">' + pmEvery() + '</div><div class="note">Only with the switch ads on. 0: never. Playback is never paused.</div>') +
+    "</div>";
+}
+function pmSave(body, okMsg) {
+  return api("api/promos", { body: body }).then(function () { toast(okMsg || "Saved"); loadPromos(); return true; })
+    .catch(function (e) { toast("Failed: " + e.message); return false; });
+}
+function pmEditor(c) {
+  var isNew = !c, ro = state.pm && !state.pm.home;
+  c = c || { title: "", text: "", image: "", button: "", link: "plus", order: 0, enabled: true, audience: {} };
+  var a = c.audience || {};
+  var boxes = function (name, all, on) {
+    return all.map(function (x) { return '<label class="chip" style="cursor:pointer"><input type="checkbox" name="' + name + '" value="' + x + '"' + (arr(on).indexOf(x) >= 0 ? " checked" : "") + "> " + x + "</label>"; }).join("");
+  };
+  var field = function (id, label, value, max, hint) {
+    return "<label>" + label + '<input type="text" id="' + id + '" maxlength="' + max + '" value="' + esc(value) + '" autocomplete="off">' + (hint ? '<span class="muted">' + hint + "</span>" : "") + "</label>";
+  };
+  var m = modal("<h3>" + (isNew ? "New card" : "Edit card") + "</h3>" +
+    '<div class="ffform">' +
+    field("pmTitle", "Title", c.title, 80) +
+    field("pmText", "Text", c.text, 240) +
+    field("pmImage", "Picture (https link, optional)", c.image, 500) +
+    field("pmButton", "Button", c.button, 30, "Empty: no button.") +
+    field("pmLink", "Opens", c.link, 500, "plus (the Plus page), invite (Invites page) or an https link.") +
+    field("pmOrder", "Order", c.order, 5) +
+    '<div><div class="sub-h">Only these groups (none ticked: all)</div><div class="pchips">' + boxes("pmGroup", PM_GROUPS, a.groups) + "</div></div>" +
+    '<div><div class="sub-h">Only these devices (none ticked: all)</div><div class="pchips">' + boxes("pmPlat", FF_PLAT, a.platforms) + "</div></div>" +
+    '<label class="chip" style="cursor:pointer;align-self:flex-start"><input type="checkbox" id="pmOn"' + (c.enabled ? " checked" : "") + "> Enabled</label>" +
+    "</div>" +
+    '<div class="row">' + (!isNew && !ro ? '<button class="btn danger" data-act="pmdel" data-id="' + esc(c.id) + '" style="margin-right:auto">Delete</button>' : "") +
+    '<button class="btn" data-act="close">' + (ro ? "Close" : "Cancel") + "</button>" + (ro ? "" : '<button class="btn primary" data-act="pmsave" data-id="' + esc(isNew ? "" : c.id) + '">Save</button>') + "</div>");
+  if (ro) m.querySelectorAll("input").forEach(function (i) { i.disabled = true; });
+  setTimeout(function () { var i = $("pmTitle"); if (i) i.focus(); }, 30);
+}
+function pmChecked(name) {
+  return Array.prototype.map.call(document.querySelectorAll('input[name="' + name + '"]:checked'), function (i) { return i.value; });
+}
+function pmAct(act, a) {
+  var id = a.getAttribute("data-id");
+  if (act === "pmreload") { state.pm = null; pmPaint(); loadPromos(); }
+  else if (act === "pmnew") pmEditor(null);
+  else if (act === "pmedit") pmEditor(pmFind(id));
+  else if (act === "pmtoggle") {
+    var c = pmFind(id); if (!c) return;
+    pmSave({ id: id, enabled: !c.enabled }, c.enabled ? "Card off" : "Card on");
+  } else if (act === "pmsave") {
+    pmSave({
+      id: id, create: !id, title: $("pmTitle").value, text: $("pmText").value, image: $("pmImage").value,
+      button: $("pmButton").value, link: $("pmLink").value, order: +$("pmOrder").value || 0, enabled: $("pmOn").checked,
+      audience: { plans: [], groups: pmChecked("pmGroup"), platforms: pmChecked("pmPlat") }
+    }).then(function (ok) { if (ok) closeModal(); });
+  } else if (act === "pmdel") {
+    if (!confirm("Delete this card?")) return;
+    api("api/promos/delete", { body: { id: id } }).then(function () { closeModal(); toast("Deleted"); loadPromos(); })
+      .catch(function (e) { toast("Failed: " + e.message); });
+  } else if (act === "pmevery") {
+    api("api/promos/settings", { body: { everySongs: +$("pmEvery").value || 0 } }).then(function () { toast("Saved"); loadPromos(); })
+      .catch(function (e) { toast("Failed: " + e.message); });
   }
 }
 
@@ -1972,23 +2121,79 @@ function payLoad() {
   var P = state.pay || (state.pay = { st: "claimed", q: "" });
   Promise.all([
     api("api/pay/summary"), api("api/pay/orders?status=" + encodeURIComponent(P.st) + "&q=" + encodeURIComponent(P.q)),
-    api("api/pay/deposits"), api("api/pay/coupons"), api("api/pay/codes")
+    api("api/pay/deposits"), api("api/pay/coupons"), api("api/pay/codes"), api("api/pay/waiting")
   ]).then(function (r) {
+    P.wait = arr(r[5].orders); if (state.data) state.data.payWaiting = r[0].waiting;
     P.sum = r[0]; P.orders = arr(r[1].orders); P.counts = r[1].counts || {}; P.deps = arr(r[2].deposits); P.coupons = arr(r[3].coupons); P.codes = arr(r[4].codes); P.err = "";
-    if (state.page === "payments") render(true);
+    if (state.page === "payments") { render(true); payPics(); }
+    else renderChrome();
   }).catch(function (e) { P.err = e.message; if (state.page === "payments") render(true); });
 }
+/* Receipts: each waiting order as a card with its picture. Pictures are kept
+   in memory by receipt id (they never change). */
+var PAY_WHY = { already_paid: "it was approved already", already_rejected: "it was rejected already", cancelled: "the listener cancelled it", refunded: "it was refunded",
+  receipt_changed: "the listener sent a newer picture. Look at that one", no_account: "the account was deleted. Send the money back by card", need_reason: "write a reason" };
+var payImg = {}, payImgWait = {};
+function payPic(id) {
+  if (payImg[id]) return Promise.resolve(payImg[id]);
+  return payImgWait[id] || (payImgWait[id] = api("api/pay/receipt?id=" + encodeURIComponent(id)).then(function (r) {
+    delete payImgWait[id];
+    return payImg[id] = "data:" + r.type + ";base64," + r.data;
+  }, function (e) { delete payImgWait[id]; throw e; }));
+}
+function payPics() {
+  Array.prototype.forEach.call(document.querySelectorAll("img[data-receipt]"), function (i) {
+    if (i.getAttribute("src")) return;
+    payPic(i.getAttribute("data-receipt")).then(function (src) { i.src = src; }, function () { i.alt = "Picture not loaded"; });
+  });
+}
+function payPlan(o) { return (o.plan === "family" ? "Family" : "Plus") + " " + o.months + (o.months === 1 ? " month" : " months"); }
+function payWarn(o) {
+  return arr(o.warnings).map(function (w) {
+    return '<div style="margin-top:6px"><span class="badge bad" style="white-space:normal">' + (w.kind === "picture" ? "Same picture used before" : "Same tracking number used before") + ": " +
+      w.orders.map(function (x) { return x.same ? "this order, rejected before" : "@" + esc(x.username || "deleted account") + " (" + esc(x.status) + ")"; }).join(", ") + "</span></div>";
+  }).join("");
+}
+function payEarlier(o) {
+  var e = o.earlier; if (!e) return "";
+  var last = arr(e.last).map(function (x) { return esc(payPlan(x)) + " " + toman(x.amount) + " " + esc(x.status) + " " + esc(rel(x.createdAt)); });
+  return "Earlier orders: " + (e.paid + e.rejected + e.refunded ? fmt(e.paid) + " paid, " + fmt(e.rejected) + " rejected, " + fmt(e.refunded) + " refunded" : "none") + (last.length ? '<div class="muted">' + last.join("<br>") + "</div>" : "");
+}
+function payDecide(o) {
+  var b = function (a, label, cls) { return '<button class="btn ' + cls + '" data-act="paydo" data-a="' + a + '" data-id="' + esc(o.id) + '" data-r="' + esc((o.receipt || {}).id || "") + '">' + label + "</button>"; };
+  return '<div class="toolbar" style="margin-top:10px">' + b("approve", "Money arrived: approve", "primary") + " " + b("reject", "Reject", "danger") + "</div>";
+}
+function payWaitCard(o) {
+  var r = o.receipt, c = o.claim || {};
+  return '<div class="card" style="margin-bottom:12px;display:flex;gap:16px;flex-wrap:wrap">' +
+    (r && r.hasPicture ? '<button data-act="payview" data-id="' + esc(o.id) + '" aria-label="Open the receipt" style="border:0;padding:0;background:var(--panel2);border-radius:10px;width:150px;height:200px;overflow:hidden;cursor:zoom-in;flex:none"><img data-receipt="' + esc(r.id) + '" alt="Receipt"' + (payImg[r.id] ? ' src="' + payImg[r.id] + '"' : "") + ' style="width:100%;height:100%;object-fit:cover;display:block"></button>'
+      : '<div class="muted" style="width:150px;flex:none">No picture: only what they typed</div>') +
+    '<div style="flex:1;min-width:220px"><div style="font-size:22px;font-weight:700">' + toman(o.amount) + "</div>" +
+    "<div>" + esc(payPlan(o)) + ' · <a href="#users" data-act="openuser" data-uid="' + esc(o.uid) + '">@' + esc(o.username || o.uid) + "</a></div>" +
+    '<div class="muted">' + (r ? "Sent " : "Claimed ") + esc(fullTime(r ? r.uploadedAt : o.claimedAt)) + " (" + esc(rel(r ? r.uploadedAt : o.claimedAt)) + ")" + (r && r.uploads > 1 ? " · picture " + fmt(r.uploads) : "") + " · order made " + esc(fullTime(o.createdAt)) + "</div>" +
+    "<div>" + (c.ref ? "Tracking no. " + esc(c.ref) : "No tracking number") + (c.last4 ? " · card …" + esc(c.last4) : "") + "</div>" +
+    '<div style="margin-top:6px">' + payEarlier(o) + "</div>" + payWarn(o) + payDecide(o) + "</div></div>";
+}
+function payFind(id) { var P = state.pay || {}; return arr(P.wait).concat(arr(P.orders)).filter(function (o) { return o.id === id; })[0]; }
 function payOrderRow(o) {
-  var b = function (a, label, cls) { return ' <button class="btn sm ' + (cls || "") + '" data-act="paydo" data-a="' + a + '" data-id="' + esc(o.id) + '">' + label + "</button>"; };
-  var live = /^(open|claimed|expired|cancelled|rejected)$/.test(o.status);
+  var b = function (a, label, cls) { return ' <button class="btn sm ' + (cls || "") + '" data-act="paydo" data-a="' + a + '" data-id="' + esc(o.id) + '" data-r="' + esc((o.receipt || {}).id || "") + '">' + label + "</button>"; };
+  var live = /^(open|claimed|expired|rejected)$/.test(o.status);
   var c = o.claim || {};
   var cls = o.status === "paid" ? "good" : o.status === "claimed" ? "warn" : o.status === "refunded" || o.status === "rejected" ? "bad" : "";
   return "<tr><td>" + esc(fullTime(o.createdAt)) + '</td><td><a href="#users" data-act="openuser" data-uid="' + esc(o.uid) + '">@' + esc(o.username || o.uid) + "</a></td><td>" +
     esc((o.plan === "family" ? "Family" : "Plus") + " " + o.months + " mo") + (o.kind === "shop" ? ' <span class="badge">shop</span>' : "") + '</td><td class="r"><b>' + toman(o.amount) + '</b><div class="muted">list ' + toman(o.list) + "</div></td><td>" + payDisc(o.discount) +
-    '</td><td><span class="badge ' + cls + '">' + esc(o.status) + "</span>" + (o.status === "paid" && !o.appliedAt ? ' <span class="badge bad">not applied</span>' : "") + "</td><td>" +
-    (c.last4 ? "…" + esc(c.last4) : "") + (c.ref ? " ref " + esc(c.ref) : "") + (o.paidBy ? '<div class="muted">' + esc(o.paidBy) + "</div>" : "") + "</td><td>" +
+    '</td><td><span class="badge ' + cls + '">' + esc(o.status) + "</span>" + (o.status === "paid" && !o.appliedAt ? ' <span class="badge bad">not applied</span>' : "") + (o.reason ? '<div class="muted">' + esc(payReason(o.reason)) + "</div>" : "") + (arr(o.warnings).length ? '<div><span class="badge bad">used before</span></div>' : "") + "</td><td>" +
+    (c.last4 ? "…" + esc(c.last4) : "") + (c.ref ? " ref " + esc(c.ref) : "") + (o.paidBy ? '<div class="muted">' + esc(o.paidBy) + "</div>" : "") + "</td><td>" + (o.receipt && o.receipt.hasPicture ? '<button class="btn sm" data-act="payview" data-id="' + esc(o.id) + '">Receipt</button>' : "") +
     (live ? b("approve", "Approve", "primary") : "") + (/^(open|claimed|expired)$/.test(o.status) ? b("reject", "Reject") : "") +
     (o.status === "paid" ? (!o.appliedAt ? b("approve", "Apply again") : "") + b("refund", "Refund", "danger") : "") + b("events", "Timeline") + "</td></tr>";
+}
+function payReason(code) { return ((((state.pay || {}).sum || {}).rejectReasons) || {})[code] || code; }
+function payRejectModal(id, receipt) {
+  var R = ((state.pay || {}).sum || {}).rejectReasons || {};
+  modal('<h3>Reject this payment</h3><div class="muted" style="margin-bottom:10px">The listener sees the reason and can send another picture.</div><select id="rjWhy" style="width:100%">' +
+    Object.keys(R).map(function (k) { return '<option value="' + esc(k) + '">' + esc(R[k]) + "</option>"; }).join("") + '<option value="">Another reason (write it below)</option></select>' +
+    '<textarea id="rjText" rows="2" maxlength="200" placeholder="Or write a reason" style="width:100%;margin-top:8px"></textarea>' +
+    '<div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn danger" data-act="payreject" data-id="' + esc(id) + '" data-r="' + esc(receipt || "") + '">Reject</button></div>');
 }
 function pagePayments() {
   var P = state.pay;
@@ -2001,6 +2206,7 @@ function pagePayments() {
   h += kpi("Waiting", fmt(S.waiting), "claimed, not approved", S.waiting ? "warn" : "");
   h += kpi("To look at", fmt(S.review + S.unapplied), fmt(S.review) + " transfers · " + fmt(S.unapplied) + " not applied", S.review + S.unapplied ? "bad" : "");
   h += "</div>";
+  if (arr(P.wait).length) { h += '<div style="height:12px"></div>' + card("To check (" + fmt(P.wait.length) + ")", P.wait.map(payWaitCard).join(""), '<a href="#payments" data-act="payreload">Reload</a>'); setTimeout(payPics, 0); }
   var chips = PAY_ST.map(function (t) { return '<button class="chip' + (P.st === t[0] ? " on" : "") + '" data-act="paystatus" data-s="' + t[0] + '">' + t[1] + (t[0] && P.counts[t[0]] ? " (" + fmt(P.counts[t[0]]) + ")" : "") + "</button>"; }).join(" ");
   var rows = P.orders.length ? '<table><tr><th>Made</th><th>Account</th><th>Plan</th><th class="r">Amount</th><th>Discount</th><th>Status</th><th>Payer said</th><th></th></tr>' + P.orders.map(payOrderRow).join("") + "</table>" : empty("No orders here");
   h += '<div style="height:12px"></div>' + card("Orders", '<div class="toolbar">' + chips + ' <input type="search" id="payQ" placeholder="Username, amount, last 4, order id, coupon" value="' + esc(P.q) + '"><button class="btn" data-act="paysearch">Search</button></div>' + rows, '<a href="#payments" data-act="payreload">Reload</a>');
@@ -2032,7 +2238,7 @@ function pagePayments() {
 function payAct(act, a) {
   var P = state.pay || {};
   var done = function (msg) { return function () { if (msg) toast(msg); payLoad(); }; };
-  var bad = function (e) { toast("Failed: " + e.message); payLoad(); };
+  var bad = function (e) { toast("Not done: " + (PAY_WHY[e.code] || e.message)); payLoad(); };
   if (act === "payreload") payLoad();
   else if (act === "paystatus") { P.st = a.getAttribute("data-s"); payLoad(); }
   else if (act === "paysearch") { P.q = ($("payQ").value || "").trim(); payLoad(); }
@@ -2045,11 +2251,23 @@ function payAct(act, a) {
       return;
     }
     var body = {};
-    if (what === "reject") { var why = prompt("Why? (the listener sees: payment not received)", "not received"); if (why === null) return; body.reason = why; }
+    if (a.getAttribute("data-r")) body.receipt = a.getAttribute("data-r");
+    if (what === "reject") { payRejectModal(id, body.receipt); return; }
     if (what === "refund") { var note = prompt("Refund: the plan's days for this order are removed. Send the money back by card and note the bank reference here.", ""); if (note === null) return; body.note = note; }
-    if (what === "approve" && !confirm("Has the money arrived on the card? This adds the plan now.")) return;
-    a.disabled = true;
+    if (what === "approve" && !confirm((arr((payFind(id) || {}).warnings).length ? "Careful: this picture or tracking number was used before.\n\n" : "") + "Has the money arrived on the card? This adds the plan now.")) return;
+    a.disabled = true; closeModal();
     api("api/pay/orders/" + id + "/" + what, { body: body }).then(done(what === "approve" ? "Approved" : what === "reject" ? "Rejected" : "Refunded")).catch(bad);
+  } else if (act === "payreject") {
+    var said = ($("rjText").value || "").trim() || $("rjWhy").value;
+    if (!said) { $("rjText").focus(); return; }
+    a.disabled = true;
+    var rj = { reason: said }; if (a.getAttribute("data-r")) rj.receipt = a.getAttribute("data-r");
+    api("api/pay/orders/" + a.getAttribute("data-id") + "/reject", { body: rj }).then(function () { closeModal(); done("Rejected")(); }, function (e) { closeModal(); bad(e); });
+  } else if (act === "payview") {
+    var o = payFind(a.getAttribute("data-id")); if (!o || !o.receipt) return;
+    modal("<h3>" + toman(o.amount) + " · " + esc(payPlan(o)) + " · @" + esc(o.username || o.uid) + '</h3><img data-receipt="' + esc(o.receipt.id) + '" alt="Receipt" style="max-width:100%;max-height:65vh;object-fit:contain;display:block;margin:auto">' +
+      payWarn(o) + (o.status === "claimed" ? payDecide(o) : "") + '<div class="row"><button class="btn" data-act="close">Close</button></div>');
+    payPics();
   } else if (act === "paylink") {
     var oid = prompt("Order id (o_…) this transfer pays for:", ""); if (!oid) return;
     api("api/pay/deposits/link", { body: { deposit: a.getAttribute("data-id"), order: oid.trim() } }).then(done("Linked and approved")).catch(bad);
@@ -2076,10 +2294,13 @@ function payAct(act, a) {
 function handleAct(a) {
   var act = a.getAttribute("data-act");
   if (/^ff[a-z]+$/.test(act)) { ffAct(act, a); return; }
+  if (/^sup[a-z]+$/.test(act)) { supAct(act, a); return; }
+  if (/^pm[a-z]+$/.test(act)) { pmAct(act, a); return; }
+  if (/^launch/.test(act)) { launchAct(act, a); return; }
   if (/^pay/.test(act)) { payAct(act, a); return; }
   if (/^(openuser|userback|userrefresh|accesssave|uprange|upsess|upmoresess|upmoreplays)$/.test(act)) { upAct(act, a); return; }
   if (act === "invite") {
-    var m = modal('<h3>New invite</h3><input type="text" id="invName" placeholder="Name (e.g. Ali)" autocomplete="off"><div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="invitego">Create</button></div>');
+    var m = modal('<h3>New personal code: one person\'s code</h3><div class="muted">Everyone who uses it shares one account. For many people, make a launch code.</div><input type="text" id="invName" placeholder="Name (e.g. Ali)" autocomplete="off"><div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="invitego">Create</button></div>');
     setTimeout(function () { var i = $("invName"); if (i) i.focus(); }, 30);
   } else if (act === "invitego") {
     var name = ($("invName").value || "").trim(); if (!name) { $("invName").focus(); return; }
@@ -2094,6 +2315,15 @@ function handleAct(a) {
     a.disabled = true;
     api("signups/" + su, { body: { id: a.getAttribute("data-id") } })
       .then(function () { toast(su === "approve" ? "Approved" : "Rejected"); loadSignups(); })
+      .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
+  }
+  else if (act === "suall") {
+    // Exactly the ones on the page, not what came in since.
+    var suIds = arr(state.signups).filter(function (s) { return s.status === "pending"; }).map(function (s) { return s.id; });
+    if (!suIds.length || !confirm("Approve the " + suIds.length + " waiting requests shown here?")) return;
+    a.disabled = true;
+    api("signups/approve-all", { body: { ids: suIds } })
+      .then(function (r) { toast("Approved " + fmt(r.approved) + (r.failed ? ", " + fmt(r.failed) + " failed" : "")); loadSignups(); })
       .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
   }
   else if (act === "regmode") {
@@ -2136,6 +2366,23 @@ function handleAct(a) {
       .then(function () { loadExplore(); toast(a.getAttribute("data-h") === "1" ? "Hidden from Explore" : "Shown on Explore"); })
       .catch(function (e) { toast("Failed: " + e.message); });
   }
+  else if (act === "hsreload") { state.hidden = null; loadHidden(); }
+  else if (act === "hsblock") {
+    var hid = (state.hsId || "").trim(), why = (state.hsWhy || "").trim();
+    if (!hid || !why) { toast("A link or id, and a reason"); return; }
+    api("api/songs/block", { body: { id: hid, reason: why } }).then(function (r) {
+      state.hsId = ""; state.hsWhy = "";
+      ["hsId", "hsWhy"].forEach(function (k) { var i = $(k); if (i) i.value = ""; });
+      toast(r.known === false ? "Hidden. The catalog doesn't know " + r.id + ": check the id" : "Hidden: " + (r.title || r.id));
+      loadHidden();
+    }).catch(function (e) { toast(e.message === "HTTP 400" ? "Not a YouTube link or song id" : "Failed: " + e.message); });
+  }
+  else if (act === "hsunblock") {
+    a.disabled = true;
+    api("api/songs/unblock", { body: { id: a.getAttribute("data-id") } })
+      .then(function () { toast("Unblocked"); loadHidden(); })
+      .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
+  }
   else if (act === "close") closeModal();
   else if (act === "block") {
     var b = a.getAttribute("data-blocked") === "1";
@@ -2176,16 +2423,138 @@ function handleAct(a) {
 document.addEventListener("input", function (e) {
   if (e.target.id === "userQ") { state.userQ = e.target.value; var t = $("usersTbl"); if (t) t.innerHTML = usersTable(); }
   else if (e.target.id === "upQ") { var ud = state.userData[state.userUid]; if (ud) { state.up.q = e.target.value; state.up.playN = 100; var up = $("upPlays"); if (up) up.innerHTML = upPlaysHtml(ud); } }
+  else if (e.target.id === "hsId") state.hsId = e.target.value;
+  else if (e.target.id === "hsWhy") state.hsWhy = e.target.value;
   else if (e.target.id === "ffPct") { var pv = $("ffPctV"); if (pv) pv.textContent = e.target.value + "%"; }
   else if (e.target.id === "fbQ") { state.fbQ = e.target.value; var f = $("fbList"); if (f) f.innerHTML = fbList(); }
 });
 document.addEventListener("keydown", function (e) {
   if (e.key === "Escape") closeModal();
+  if (e.key === "Enter" && (e.target.id === "hsId" || e.target.id === "hsWhy")) handleAct(document.querySelector('[data-act="hsblock"]'));
   if (e.key === "Enter" && e.target.id === "invName") handleAct(document.querySelector('[data-act="invitego"]'));
 });
 
+/* ========================= support ========================= */
+/* Threads from the app's chat and the support bot. state.sup: { list, open, draft }. */
+function supState() { return state.sup || (state.sup = { list: null, bot: null, open: null, draft: "" }); }
+function supRow(t) {
+  var s = supState(), on = s.open && s.open.thread.id === t.id;
+  return '<div class="card" data-act="supopen" data-id="' + esc(t.id) + '" style="margin-bottom:8px;cursor:pointer' + (on ? ";border-color:var(--accent)" : "") + '">' +
+    "<div><b>" + esc(t.name || "Listener") + "</b> " + (t.source === "bot" ? '<span class="badge info">bot</span> ' : "") +
+    (t.unread ? '<span class="badge bad">' + fmt(t.unread) + " new</span> " : "") + (t.blocked ? '<span class="badge warn">blocked</span> ' : "") +
+    '<span class="muted">' + esc(rel(new Date(t.updated).toISOString())) + "</span></div>" +
+    '<div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (t.lastFrom === "support" ? "You: " : "") + esc(t.last || "(attachment)") + "</div></div>";
+}
+function supMessage(m) {
+  var mine = m.from === "support";
+  return '<div class="card fb" style="margin-bottom:8px;' + (mine ? "margin-left:32px;background:var(--panel2)" : "margin-right:32px") + '">' +
+    '<div class="meta"><b>' + (mine ? "You" : "Listener") + '</b><span class="muted" title="' + esc(fullTime(new Date(m.at).toISOString())) + '">' + esc(rel(new Date(m.at).toISOString())) + "</span>" +
+    (m.platform ? '<span class="muted">' + esc(m.platform + " " + m.version) + "</span>" : "") + "</div>" +
+    (m.text ? '<div class="txt">' + esc(m.text) + "</div>" : "") +
+    (m.hasImage ? '<div><button class="btn sm" data-act="supimage" data-id="' + esc(m.id) + '">Show screenshot</button></div>' : "") +
+    (m.hasLog ? '<div><button class="btn sm" data-act="suplog" data-id="' + esc(m.id) + '">Error log</button></div>' : "") + "</div>";
+}
+function supThread() {
+  var s = supState(), o = s.open;
+  if (!o) return card("Conversation", empty(s.want ? "Loading…" : "Pick a conversation"));
+  var t = o.thread;
+  return card(t.name || "Listener", o.messages.map(supMessage).join("") +
+    '<textarea id="supText" rows="3" maxlength="4000" placeholder="Your answer" style="width:100%">' + esc(s.draft) + "</textarea>" +
+    '<div class="toolbar" style="margin-top:8px"><button class="btn primary" data-act="supsend" data-id="' + esc(t.id) + '">Send</button>' +
+    '<button class="btn' + (t.blocked ? "" : " danger") + '" data-act="supblock" data-id="' + esc(t.id) + '" data-b="' + (t.blocked ? "0" : "1") + '">' + (t.blocked ? "Unblock" : "Block") + "</button></div>",
+    '<a href="#support" data-act="supreload">Reload</a>');
+}
+function supList() {
+  var s = supState();
+  if (!s.list) return empty("Loading…");
+  return s.list.length ? s.list.map(supRow).join("") : empty("No messages yet");
+}
+function supPaint() {
+  if (state.page !== "support") return;
+  if (state.data) state.data.supportWaiting = arr(supState().list).filter(function (t) { return t.unread; }).length;
+  render(true);
+}
+function supLoad() {
+  var s = supState();
+  return api("api/support").then(function (r) { s.list = arr(r.threads); s.bot = r.bot; supPaint(); })
+    .catch(function (e) { toast("Failed: " + e.message); });
+}
+/* s.want: the conversation picked last; an answer about another one, or an
+   older answer, is ignored. */
+function supOpen(id) {
+  var s = supState(), seq = s.seq = (s.seq || 0) + 1;
+  s.want = +id;
+  if (s.open && s.open.thread.id !== s.want) { s.open = null; s.draft = ""; supPaint(); }
+  return api("api/support/thread?id=" + encodeURIComponent(id)).then(function (r) {
+    if (seq !== s.seq || r.thread.id !== s.want) return;
+    s.open = r; return supLoad();
+  }).catch(function (e) { toast("Failed: " + e.message); });
+}
+function pageSupport() {
+  var s = supState();
+  if (!s.list) setTimeout(supLoad, 0);
+  return '<div class="muted" style="margin-bottom:10px">' + (s.bot ? "Public support bot: @" + esc(s.bot) : "Public support bot: off (SUPPORT_BOT_TOKEN)") + "</div>" +
+    '<div class="grid cols2"><div id="supList">' + supList() + "</div><div>" + supThread() + "</div></div>";
+}
+function supAct(act, a) {
+  var s = supState(), id = a.getAttribute("data-id");
+  if (act === "supopen") supOpen(id);
+  else if (act === "supreload") { if (s.want) supOpen(s.want); else supLoad(); }
+  else if (act === "supsend") {
+    var text = ($("supText").value || "").trim(); if (!text) { $("supText").focus(); return; }
+    a.disabled = true;
+    api("api/support/reply", { body: { id: +id, text: text } })
+      .then(function () {
+        toast("Sent");
+        if (s.want !== +id) return;
+        s.draft = ""; if ($("supText")) $("supText").value = "";
+        return supOpen(id);
+      })
+      .catch(function (e) { a.disabled = false; toast("Not sent: " + e.message); });
+  } else if (act === "supblock") {
+    var block = a.getAttribute("data-b") === "1";
+    if (block && !confirm("Block them? Their messages are refused until you unblock.")) return;
+    api("api/support/block", { body: { id: +id, blocked: block } })
+      .then(function () { return s.want === +id ? supOpen(id) : supLoad(); }).catch(function (e) { toast("Failed: " + e.message); });
+  } else if (act === "supimage") {
+    api("api/support/image?id=" + encodeURIComponent(id)).then(function (r) {
+      modal('<img alt="Screenshot" style="max-width:100%;max-height:70vh;object-fit:contain" src="data:' + esc(r.type) + ";base64," + esc(r.data) + '"><div class="row"><button class="btn primary" data-act="close">Close</button></div>');
+    }).catch(function (e) { toast("Failed: " + e.message); });
+  } else if (act === "suplog") {
+    api("api/support/log?id=" + encodeURIComponent(id)).then(function (r) {
+      modal('<h3>Error log</h3><pre style="max-height:60vh;overflow:auto">' + esc(r.log) + '</pre><div class="row"><button class="btn primary" data-act="close">Close</button></div>');
+    }).catch(function (e) { toast("Failed: " + e.message); });
+  }
+}
+document.addEventListener("input", function (e) { if (e.target && e.target.id === "supText") supState().draft = e.target.value; });
+
+/* ========================= hidden songs ========================= */
+function loadHidden() {
+  api("api/songs/blocked").then(function (r) {
+    state.hidden = arr(r && r.items);
+    var e = $("hsList"); if (e) e.innerHTML = hiddenList();
+  }).catch(function (e) { var x = $("hsList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function hiddenList() {
+  if (!state.hidden) return empty("Loading…");
+  if (!state.hidden.length) return empty("No hidden songs");
+  return "<table><tr><th>Song</th><th>Reason</th><th>Hidden</th><th></th></tr>" + state.hidden.map(function (s) {
+    return "<tr><td>" + (s.title ? "<b>" + esc(s.title) + "</b>" + (s.artist ? ' <span class="muted">' + esc(s.artist) + "</span>" : "") : '<span class="muted">Unknown title</span>') +
+      '<div class="muted">' + esc(s.id) + "</div></td><td>" + esc(s.reason) + (s.reportId ? ' <span class="muted">report ' + esc(s.reportId) + "</span>" : "") +
+      "</td><td>" + esc(s.blockedAt ? rel(new Date(s.blockedAt).toISOString()) : "") +
+      '</td><td><button class="btn sm" data-act="hsunblock" data-id="' + esc(s.id) + '">Unblock</button></td></tr>';
+  }).join("") + "</table>";
+}
+function pageHidden() {
+  setTimeout(loadHidden, 0);
+  return card("Hidden songs", '<div class="muted" style="margin-bottom:10px">A hidden song leaves search and suggestions and can no longer be played, on every server within about a minute.</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><input type="text" id="hsId" placeholder="YouTube link or song id" aria-label="YouTube link or song id" autocomplete="off" value="' + esc(state.hsId) + '">' +
+    '<input type="text" id="hsWhy" placeholder="Reason" aria-label="Reason" maxlength="500" autocomplete="off" value="' + esc(state.hsWhy) + '">' +
+    '<button class="btn primary" data-act="hsblock">Hide</button></div><div id="hsList">' + hiddenList() + "</div>", '<a href="#hidden" data-act="hsreload">Reload</a>');
+}
+
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, features: pageFeatures, payments: pagePayments, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, support: pageSupport, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, features: pageFeatures, payments: pagePayments, alerts: pageAlerts, promos: pagePromos, hidden: pageHidden };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";
@@ -2194,7 +2563,9 @@ function route() {
   window.scrollTo(0, 0);
 }
 function renderChrome() {
-  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + (p[0] === "signups" && pendingSignups() ? " (" + pendingSignups() + ")" : "") + "</a>"; }).join("");
+  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + (p[0] === "signups" && pendingSignups() ? " (" + pendingSignups() + ")" : "") + (p[0] === "support" && D().supportWaiting ? ' <span class="badge bad">' + fmt(D().supportWaiting) + "</span>" : "") + (p[0] === "payments" && D().payWaiting ? ' <span class="badge bad">' + fmt(D().payWaiting) + "</span>" : "") + "</a>"; }).join("");
+  var nav = $("nav"), on = nav.querySelector(".on");
+  if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - 40;
   $("title").textContent = (PAGES.filter(function (p) { return p[0] === state.page; })[0] || PAGES[0])[1];
   $("range").value = String(state.days);
   $("upd").textContent = state.updated ? "Updated " + pad2(state.updated.getHours()) + ":" + pad2(state.updated.getMinutes()) : "";
@@ -2202,7 +2573,7 @@ function renderChrome() {
 }
 function render(keepScroll) {
   if (!state.token) return;
-  var y = window.scrollY, a = document.activeElement, focusId = a && a.id && /^(userQ|fbQ|upQ)$/.test(a.id) ? a.id : null;
+  var y = window.scrollY, a = document.activeElement, focusId = a && a.id && /^(userQ|fbQ|upQ|supText|hsId|hsWhy)$/.test(a.id) ? a.id : null;
   renderChrome();
   charts = []; tables = {};
   var pg = $("page");

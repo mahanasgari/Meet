@@ -1,13 +1,17 @@
 # Paid plans: card-to-card payments
 
 MiniPlayer Plus and Family are sold by card-to-card transfer to the owner's
-card. There is no payment gateway yet. An order becomes paid in one of three ways:
+card. There is no payment gateway yet. The listener sends a picture of the
+receipt, and an order becomes paid in one of three ways:
 
-1. The owner's own method reports the transfer (`POST /pay/approve`, signed).
-2. The admin approves it on the dashboard (**Payments** tab).
-3. The admin presses **Approve** under the Telegram message.
+1. The admin approves it on the dashboard (**Payments** tab).
+2. The admin presses **Approve** under the picture in the admin Telegram bot.
+3. Later, and only with `PAY_APPROVE_KEY` set: the owner's own method reports
+   the transfer (`POST /pay/approve`, signed).
 
-Code: `src/payments.js` (logic and storage), `src/pay_prices.js` (prices and
+Payments need only `PAY_CARD_NUMBER` and `PAY_CARD_HOLDER`.
+
+Code: `src/payments.js` (logic and storage), `src/pay_receipts.js` (receipt pictures), `src/pay_prices.js` (prices and
 discounts), `src/pay_routes.js` (HTTP), and `accounts.js` (`extendPlan`,
 `removePlanDays`, family).
 
@@ -100,13 +104,20 @@ warning once (the owner's launch price wins).
    - An account has one live order. Asking again for the same choice returns
      the same order. A different choice cancels the open order and makes a new
      one. A claimed order blocks new ones (`409 pending_claim`).
-2. The listener transfers **exactly** that amount. Then they tap "I paid" and
-   send `POST /pay/orders/:id/claim {last4?, ref?, paidAt?}`. At least the
-   last 4 digits of their card or the bank's tracking number is needed. A
-   claim waits up to 72 hours for approval, then the order expires. The admin
-   can still approve an expired order.
-3. The admin gets a Telegram message with **Approve** and **Reject** buttons.
-4. Approval:
+2. The listener transfers **exactly** that amount, taps "I've paid" and sends
+   a picture of the receipt: `POST /pay/orders/:id/receipt`, see below. The
+   order is now `claimed` and waits for the admin: it does not expire and
+   keeps its unique amount.
+   - Older apps send `POST /pay/orders/:id/claim {last4?, ref?, paidAt?}`
+     instead (no picture). Such a claim expires after 72 hours. The admin can
+     still approve it.
+3. The admin gets the picture on Telegram with **Approve** and **Reject**
+   buttons, and it shows first in the Payments tab.
+   - **Reject** needs a reason, which the listener sees. For 7 days they can
+     send another picture for the same order; it keeps its amount that long.
+4. Approval is refused if the order was already paid, cancelled or refunded,
+   if the listener sent a newer picture than the one being decided, or if the
+   account was deleted. Otherwise:
    - The order turns `paid` with one row update. That update is the lock: an
      order applies exactly once.
    - The days go onto the account through `accounts.extendPlan`, which is
@@ -118,7 +129,39 @@ warning once (the owner's launch price wins).
 
 Order states: `open → claimed → paid → refunded`, or `rejected`, `expired`
 or `cancelled`. A transfer that arrives for an expired or cancelled order is
-still approved automatically: the money came. A rejected order needs the admin.
+still approved automatically by the webhook: the money came. A rejected order
+needs the admin. A cancelled order can't be approved by hand: give a gift code.
+
+## Receipts
+
+`POST /pay/orders/:id/receipt`: the body is the picture itself. The optional
+header `X-MP-Pay-Ref` is the bank's tracking number. The answer is `{order}`,
+where `order.receipt` is `{uploadedAt, status}` and `order.canUpload` says
+whether a picture may be sent now.
+
+- JPEG, PNG or WebP, told by the bytes (never by name or type), 3,000,000
+  bytes at most. Errors: `bad_image`, `image_too_big`, `card_number` (a whole
+  card number was typed as the tracking number; it is refused, not stored),
+  `not_open`, `other_order`, `slow_down`, `not_found` (also for someone
+  else's order).
+- The same picture sent again (a retry) changes nothing. Another one replaces
+  it; the replaced file is deleted at once. Limits: 15 tries an hour, 40 a day.
+- **Where**: files in `SHARES/pay-receipts/` on home only (folder 0700, files
+  0600). They are never synced and nothing serves the folder. Only the admin
+  API (`/admin/api/pay/receipt?id=`) and the admin bot read them. Mirrors pass
+  uploads on and keep nothing.
+- **How long**: a picture is deleted 90 days after the decision. The row (time,
+  size, a hash of the picture, tracking number, outcome) stays with the
+  payment records. The copy sent to the admin's Telegram chat is not deleted
+  by the server.
+- **Account deletion**: payment records are kept (orders, events), and receipts
+  the same way: the picture goes 90 days after its decision. A receipt still
+  waiting can only be rejected then (`no_account`): send the money back.
+- **Warnings**: the admin is told when the same picture (byte for byte) or the
+  same tracking number was used on another order, or was rejected on this one.
+  A cropped or re-saved copy of a picture is not recognised.
+- nginx on home must allow 3 MB on `/extractor/` (`client_max_body_size 4m`).
+  The app shrinks pictures to at most 1.5 MB, so it also works with 2 MB.
 
 ## The auto-approve webhook: `POST /pay/approve`
 
@@ -237,6 +280,9 @@ shop's sale `ref`. The shop takes the money itself.
 
 - **Top tiles**: whether payments are on, whether auto-approve is on, today's
   and 30-day totals, waiting claims, and items to look at.
+- **To check**: waiting orders, the longest wait first, each with its picture,
+  exact amount, plan, username, time, earlier orders and warnings. The menu
+  shows how many wait. The bot's `/payments` lists them too.
 - **Orders**: filter by state; search by username, amount, card's last 4,
   order id or coupon. Actions: Approve, Reject, Refund, and Timeline (the
   append-only event log). "Apply again" shows on a paid order whose days could
@@ -262,6 +308,7 @@ shop's sale `ref`. The shop takes the money itself.
 - Rate limits (per account, in memory):
   - orders: 8 an hour, 20 a day
   - claims: 10 an hour
+  - receipts: 15 an hour, 40 a day
   - quotes: 60 an hour
   - redeems: 10 an hour (and 30 per IP)
   - family invites: 20 a day
@@ -277,4 +324,6 @@ shop's sale `ref`. The shop takes the money itself.
 4. Press "Give Team and Beta 90 days".
 5. When the auto-approve method is ready, set `PAY_APPROVE_KEY` and point the
    method at `/pay/approve`. Until then, approve from Telegram or the dashboard.
-6. The nightly backup (`deploy/mp-backup.sh`) already includes `SHARES/pay/`.
+6. Backups: the nightly home backup (`deploy/home-backup/mp-home-backup.sh`)
+   includes the payment records (`SHARES/pay/`). Receipt pictures are left out
+   unless the operator sets `MP_BACKUP_RECEIPTS_MAX_MB`.

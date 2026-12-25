@@ -40,7 +40,7 @@ DB = "/var/lib/mp-bale/map.db"
 QUICK_S = 3.0  # Germany's sound within this: use Germany
 GERMANY_MAX_S = 12.0  # then the US (new songs come from YouTube)
 CHUNK = 64 * 1024
-VID = re.compile(r"(?:v%3D|v=|youtu\.be%2F|youtu\.be/)([A-Za-z0-9_-]{11})")
+VID = re.compile(r"[A-Za-z0-9_-]{11}")
 PASS = ("Content-Type", "Content-Length", "Accept-Ranges", "X-MP-Source", "Content-Disposition")
 
 TOKEN = open("/etc/mp-bale-token").read().strip()
@@ -191,8 +191,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path != "/audio":
             return self.answer(404, b'{"error":"not_found"}')
         args = urllib.parse.parse_qs(u.query)
-        m = VID.search(urllib.parse.unquote(args.get("url", [""])[0]) or "") or VID.search(u.query)
-        vid = m.group(1) if m else None
+        # Named by nginx (mp-ids.conf): only when the address clearly is that video.
+        named = self.headers.get("X-MP-Vid") or ""
+        vid = named if VID.fullmatch(named) else None
         low = args.get("q", [""])[0] == "low"
         ref = bale_ref(vid) if vid and not low else None
         t0 = time.time()

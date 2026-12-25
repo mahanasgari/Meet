@@ -54,10 +54,40 @@ export function activePlan(plan, now = Date.now(), { graceMs = 0 } = {}) {
 }
 
 /**
- * What an account may not do on its plan, e.g. { keepOffline: 100 }. Empty =
- * no limits. Every server check and the app read the numbers from here; none
- * are decided yet, so it is empty for every plan (PLAN_LIMITS_ON is for later).
+ * The numbers of each plan, and the only place they are written: every server
+ * check reads them here and the app gets them from /account/me, so changing
+ * one needs no new app. A missing number = no limit.
+ *   keepOffline   songs kept offline that the listener chose. Counted by the
+ *                 app alone, on each device: the server can't see what a
+ *                 device holds, so a changed app could go past it.
+ *   uploadsSongs  uploaded songs (home refuses more: uploads.js)
+ *   jamListeners  guests in a Listen Together room, without its host (home
+ *                 refuses more: jam_seats.js)
  */
-export function planLimits(/* access */) {
-  return {};
+const PAID = { uploadsSongs: 1000, jamListeners: 10 };
+export const PLAN_LIMITS = {
+  free: { keepOffline: 100, uploadsSongs: 200, jamListeners: 2 },
+  plus: PAID,
+  family: PAID,
+  gift: PAID,
+};
+
+/** The numbers of [access]'s plan (accounts.access()); no plan = Free's. */
+export function planLimits(access) {
+  return { ...(PLAN_LIMITS[access?.plan?.id] || PLAN_LIMITS.free) };
+}
+
+/**
+ * The limits [uid] is held to now: {} while the switch free_limits is off for
+ * them. An account without a username is Free. [plan]: that plan's numbers
+ * instead of their own. A switch with a minimum build or a platform needs
+ * [build] and [platform], which only /account/me knows: uploads and rooms are
+ * then not limited.
+ */
+export function limitsFor(uid, { accounts, flags, build, platform, plan } = {}) {
+  if (!uid || !accounts || !flags) return {};
+  const access = accounts.access(uid);
+  const on = flags.evaluate({ uid, username: accounts.usernameOf(uid) || null, group: access.group, build, platform });
+  if (!on.free_limits) return {};
+  return planLimits(plan ? { plan: { id: plan } } : access);
 }

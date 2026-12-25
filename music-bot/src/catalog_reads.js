@@ -11,6 +11,13 @@ export function wantedArchivedIds(ids) {
   return [...new Set(ids)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 200);
 }
 
+/** POST /archived: the archived ones; blocked songs asked about are named (the app marks them). */
+export function archivedAnswer(catalog, archived, asked) {
+  const blocked = catalog ? asked.filter((id) => catalog.blocked.has(id)) : [];
+  if (!blocked.length) return { ids: archived };
+  return { ids: archived.filter((id) => !blocked.includes(id)), blocked };
+}
+
 /** GET /song/meta: null when the song is unknown. */
 export function songMetaWithIsrc(song, catalog, id) {
   const meta = songMeta(song);

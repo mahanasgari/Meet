@@ -7,17 +7,19 @@
 //   - the owner's own method reports the transfer (POST /pay/approve, HMAC
 //     signed, see docs/payments.md) and it matches by amount (and the payer's
 //     card's last 4 digits when both are known), or
-//   - the admin approves it on the dashboard or in Telegram.
+//   - the admin approves it on the dashboard or in Telegram, after looking at
+//     the picture of the receipt the listener sent (pay_receipts.js).
 // A paid order adds its days to the account exactly once (orders.applied_at
 // + accounts.appliedOrders). Gift codes, coupons, Family seats and the shop
 // site's codes live here too. Own SQLite file (pay/payments.db): never synced
 // to mirrors. Every change is written to the append-only events table.
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { GRACE_MS, activePlan } from "./app_channels.js";
 import { PERIODS, PLAN_IDS, daysFor, familyRatio, launchWindow, quote as priceQuote } from "./pay_prices.js";
+import { MAX_RECEIPT, REJECT_REASONS, ReceiptFiles, cleanRef, looksLikeCard, pictureInfo, refKey } from "./pay_receipts.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -33,6 +35,12 @@ const MATCH_MS = 48 * HOUR;
  * can't use up all 999 amounts of a price for two days.
  */
 const UNCLAIMED_HOLD_MS = 6 * HOUR;
+/** "I paid" and the receipt are still taken this long after the 30 minutes ran out. */
+const LATE_CLAIM_MS = 2 * HOUR;
+/** A rejected order takes a new receipt (and keeps its amount) this long. */
+const RESEND_MS = 7 * DAY;
+/** A receipt's picture is deleted this long after the decision; its row stays. */
+const RECEIPT_KEEP_MS = 90 * DAY;
 const INVITE_MS = 7 * DAY;
 const SIG_SKEW_S = 300;
 // No 0/O/1/I/L: codes are read out and typed by hand.
@@ -40,6 +48,7 @@ const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const LIVE = ["open", "claimed"];
 
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
+const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
 
 function randomCode(groups) {
@@ -60,6 +69,16 @@ export function normalizeCode(c) {
 /** A coupon name: 3-24 letters, digits, - or _. */
 const cleanCoupon = (c) => String(c || "").trim().toUpperCase();
 const couponOk = (c) => /^[A-Z0-9_-]{3,24}$/.test(c);
+
+/** Days after activation in which a barely used plan is refunded; the refund policy page shows the same number. */
+export const REFUND_DAYS = 3;
+export function refundDays(env = process.env, log = console) {
+  const set = String(env.LEGAL_REFUND_DAYS || "").trim();
+  if (!set || set === String(REFUND_DAYS)) return REFUND_DAYS;
+  const days = /^[1-9][0-9]{0,2}$/.test(set) ? Number(set) : REFUND_DAYS;
+  log.warn(`[payments] LEGAL_REFUND_DAYS=${set}: the refund window is ${days} days (usual: ${REFUND_DAYS}; docs/payments.md says 72 h)`);
+  return days;
+}
 
 /** Simple sliding-window counter per key (in memory). */
 export class Limiter {
@@ -140,6 +159,24 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE INDEX IF NOT EXISTS orders_uid ON orders(uid, created_at);
 CREATE INDEX IF NOT EXISTS orders_status ON orders(status, created_at);
 CREATE INDEX IF NOT EXISTS orders_amount ON orders(amount, created_at);
+CREATE TABLE IF NOT EXISTS receipts (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL,
+  uid TEXT NOT NULL,
+  sha TEXT NOT NULL,               -- sha256 of the picture: the same one used twice
+  type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  file TEXT,                       -- in SHARES/pay-receipts; null once deleted
+  ref TEXT,                        -- the tracking number typed with it
+  ref_key TEXT,
+  status TEXT NOT NULL,            -- waiting | approved | rejected | replaced
+  uploaded_at INTEGER NOT NULL,
+  decided_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS receipts_waiting ON receipts(order_id) WHERE status = 'waiting';
+CREATE INDEX IF NOT EXISTS receipts_order ON receipts(order_id, uploaded_at);
+CREATE INDEX IF NOT EXISTS receipts_sha ON receipts(sha);
+CREATE INDEX IF NOT EXISTS receipts_ref ON receipts(ref_key);
 CREATE TABLE IF NOT EXISTS deposits (
   id TEXT PRIMARY KEY,             -- the sender's id for the transfer (idempotency)
   amount INTEGER NOT NULL,
@@ -231,6 +268,7 @@ export class Payments {
   /**
    * @param {object} o
    * @param {string} o.file            payments.db
+   * @param {string} [o.receiptsDir]   where receipt pictures are kept (default: pay-receipts beside its folder)
    * @param {import("./accounts.js").AccountStore} o.accounts
    * @param {() => object} o.prices    the price table (pay_prices.js parsePrices)
    * @param {{number?: string, holder?: string}} [o.card]  PAY_CARD_NUMBER / PAY_CARD_HOLDER
@@ -239,11 +277,13 @@ export class Payments {
    * @param {object} [o.notify]        { claim(view), paid(view), review(text) } (Telegram)
    * @param {() => number} [o.now]
    */
-  constructor({ file, accounts, prices, card = {}, approveKey = "", shopKey = "", notify = {}, now = () => Date.now(), log = console }) {
+  constructor({ file, receiptsDir = join(dirname(file), "..", "pay-receipts"), accounts, prices, card = {}, approveKey = "", shopKey = "", notify = {}, now = () => Date.now(), log = console, refundWindowDays = refundDays(process.env, log) }) {
+    this.refundHours = refundWindowDays * 24;
     mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
     this.db.exec(SCHEMA);
+    this.files = new ReceiptFiles(receiptsDir);
     this.accounts = accounts;
     this.pricesFn = typeof prices === "function" ? prices : () => prices;
     const number = String(card.number || "").replace(/\D/g, "");
@@ -257,6 +297,8 @@ export class Payments {
       order: new Limiter(8, HOUR),
       orderDay: new Limiter(20, DAY),
       claim: new Limiter(10, HOUR),
+      receipt: new Limiter(15, HOUR),
+      receiptDay: new Limiter(40, DAY),
       redeemUser: new Limiter(10, HOUR),
       redeemIp: new Limiter(30, HOUR),
       quote: new Limiter(60, HOUR),
@@ -367,7 +409,7 @@ export class Payments {
       on: this.on,
       currency: "IRT",
       orderMinutes: ORDER_MINUTES,
-      refundHours: 72,
+      refundHours: this.refundHours,
       launch: win && now >= win.start && now < win.end ? { until: iso(win.end) } : null,
       plans: PLAN_IDS.map((id) => {
         const monthly1 = P.plans[id].periods[1].list;
@@ -398,6 +440,7 @@ export class Payments {
   view(o) {
     if (!o) return null;
     const live = LIVE.includes(o.status);
+    const receipt = this.#receipt(o.id);
     return {
       id: o.id,
       kind: o.kind,
@@ -416,6 +459,8 @@ export class Payments {
       claim: o.claim ? JSON.parse(o.claim) : null,
       untilAfter: o.until_after || null,
       reason: o.reason || null,
+      receipt: receipt ? { uploadedAt: iso(receipt.uploaded_at), status: receipt.status } : null,
+      canUpload: this.#canUpload(o),
       ...(live && this.card ? { card: { number: groupCard(this.card.number), holder: this.card.holder } } : {}),
     };
   }
@@ -424,6 +469,23 @@ export class Payments {
   adminView(o) {
     const v = this.view(o);
     delete v.card;
+    const r = this.#receipt(o.id);
+    if (r) {
+      v.receipt = {
+        id: r.id,
+        status: r.status,
+        uploadedAt: iso(r.uploaded_at),
+        type: r.type,
+        size: r.size,
+        ref: r.ref,
+        hasPicture: Boolean(r.file),
+        uploads: this.db.prepare("SELECT COUNT(*) n FROM receipts WHERE order_id = ?").get(o.id).n,
+      };
+    }
+    if (r || o.status === "claimed") {
+      v.warnings = this.#warnings(o, r);
+      v.earlier = this.#earlier(o);
+    }
     return { ...v, uid: o.uid, username: this.accounts.usernameOf(o.uid), paidBy: o.paid_by, depositId: o.deposit_id, appliedAt: iso(o.applied_at), coupon: o.coupon, ip: o.ip };
   }
 
@@ -439,7 +501,8 @@ export class Payments {
 
   /**
    * Picks 1-999 so price + extra is not the amount of a live order or of one
-   * made in the last 48 h (6 h for one nobody claimed or paid).
+   * made in the last 48 h (6 h for one nobody claimed or paid), or of a
+   * rejected one that can still get a new receipt.
    */
   #uniqueExtra(price) {
     const now = this.now();
@@ -448,10 +511,11 @@ export class Payments {
         .prepare(
           `SELECT amount FROM orders WHERE kind = 'card' AND amount BETWEEN ? AND ? AND (
              status IN ('open','claimed')
+             OR (status = 'rejected' AND updated_at > ?)
              OR (created_at > ? AND (claimed_at IS NOT NULL OR status NOT IN ('expired','cancelled')))
              OR created_at > ?)`,
         )
-        .all(price + 1, price + 999, now - MATCH_MS, now - UNCLAIMED_HOLD_MS)
+        .all(price + 1, price + 999, now - RESEND_MS, now - MATCH_MS, now - UNCLAIMED_HOLD_MS)
         .map((r) => r.amount - price),
     );
     if (taken.size >= 999) throw new PayError("busy", 503);
@@ -520,7 +584,8 @@ export class Payments {
     if (!o || o.uid !== uid) throw new PayError("not_found", 404);
     const l4 = String(last4 || "").replace(/\D/g, "");
     if (l4 && l4.length !== 4) throw new PayError("bad_last4");
-    const r = String(ref || "").replace(/[^\w-]/g, "").slice(0, 40);
+    const r = cleanRef(ref);
+    if (looksLikeCard(r)) throw new PayError("card_number");
     const at = paidAt ? Date.parse(paidAt) : NaN;
     const claim = { last4: l4 || null, ref: r || null, paidAt: Number.isFinite(at) ? iso(at) : null };
     if (!claim.last4 && !claim.ref) throw new PayError("need_last4_or_ref");
@@ -528,7 +593,7 @@ export class Payments {
     // A claim may also come just after the 30 minutes ran out.
     const ch = this.db
       .prepare("UPDATE orders SET status = 'claimed', claim = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND (status IN ('open','claimed') OR (status = 'expired' AND claimed_at IS NULL AND expires_at > ?))")
-      .run(JSON.stringify(claim), now, now, o.id, now - 2 * HOUR);
+      .run(JSON.stringify(claim), now, now, o.id, now - LATE_CLAIM_MS);
     if (ch.changes !== 1) throw new PayError("not_open", 409, { order: this.view(this.#row(o.id)) });
     this.#event("user", "claimed", { orderId: o.id, uid, detail: claim });
     // The transfer may have been reported before the claim.
@@ -536,6 +601,153 @@ export class Payments {
     const after = this.#row(o.id);
     if (after.status === "claimed") Promise.resolve(this.notify.claim?.(this.adminView(after))).catch(() => {});
     return this.view(after);
+  }
+
+  // -------------------------------------------------------------- receipts
+
+  /** The order's latest receipt (one that was replaced only counts as history). */
+  #receipt(orderId) {
+    return this.db.prepare("SELECT * FROM receipts WHERE order_id = ? AND status != 'replaced' ORDER BY uploaded_at DESC, rowid DESC LIMIT 1").get(orderId) || null;
+  }
+
+  /** May the payer send (or replace) a receipt for this order now? */
+  #canUpload(o) {
+    if (o.kind !== "card") return false;
+    const now = this.now();
+    if (LIVE.includes(o.status)) return true;
+    if (o.status === "expired") return o.claimed_at == null && o.expires_at > now - LATE_CLAIM_MS;
+    return o.status === "rejected" && o.updated_at > now - RESEND_MS;
+  }
+
+  #uploadable(uid, id) {
+    this.expire();
+    const o = this.#row(id);
+    if (!o || o.uid !== uid) throw new PayError("not_found", 404);
+    if (!this.#canUpload(o)) throw new PayError("not_open", 409, { order: this.view(o) });
+    if (!LIVE.includes(o.status)) {
+      // One live order per account: this one would become live again.
+      const other = this.liveOrder(uid);
+      if (other) throw new PayError("other_order", 409, { order: this.view(other) });
+    }
+    return o;
+  }
+
+  /** Asked before the picture is read: whose order, is it open, not too many tries. */
+  checkReceipt(uid, id) {
+    this.#uploadable(uid, id);
+    if (!this.limits.receipt.hit(uid, this.now()) || !this.limits.receiptDay.hit(uid, this.now())) throw new PayError("slow_down", 429);
+  }
+
+  /**
+   * The payer's picture of the receipt ([data]: its bytes): the order now
+   * waits for the admin, however long that takes. Sending again replaces the
+   * picture; the very same one again (a retry whose answer got lost) changes
+   * nothing.
+   */
+  uploadReceipt(uid, id, { data, ref = "" } = {}) {
+    if (!data?.length) throw new PayError("bad_image");
+    if (data.length > MAX_RECEIPT) throw new PayError("image_too_big", 413);
+    const info = pictureInfo(data);
+    if (!info) throw new PayError("bad_image");
+    const r = cleanRef(ref);
+    if (looksLikeCard(r)) throw new PayError("card_number");
+    const o = this.#uploadable(uid, id); // again: it may have been decided while the picture came in
+    const hash = sha256(data);
+    const old = this.#receipt(o.id);
+    const waiting = old?.status === "waiting" ? old : null;
+    if (waiting && waiting.sha === hash && (!r || r === waiting.ref)) return this.view(o);
+
+    const now = this.now();
+    const rid = `r_${randomBytes(8).toString("hex")}`;
+    const file = `${rid}.${info.ext}`;
+    const said = o.claim ? JSON.parse(o.claim) : {};
+    const claim = { last4: said.last4 || null, ref: r || said.ref || null, paidAt: said.paidAt || null };
+    this.files.save(file, data);
+    try {
+      this.#tx(() => {
+        const ch = this.db
+          .prepare("UPDATE orders SET status = 'claimed', claim = ?, claimed_at = ?, reason = NULL, updated_at = ? WHERE id = ? AND status = ?")
+          .run(JSON.stringify(claim), waiting ? o.claimed_at : now, now, o.id, o.status);
+        if (ch.changes !== 1) throw new PayError("not_open", 409);
+        if (waiting) this.db.prepare("UPDATE receipts SET status = 'replaced', decided_at = ?, file = NULL WHERE id = ?").run(now, waiting.id);
+        this.db
+          .prepare("INSERT INTO receipts (id, order_id, uid, sha, type, size, file, ref, ref_key, status, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?)")
+          .run(rid, o.id, uid, hash, info.type, data.length, file, claim.ref, refKey(claim.ref), now);
+        this.#event("user", "receipt", { orderId: o.id, uid, detail: { receipt: rid, type: info.type, size: data.length, ref: claim.ref, from: o.status, replaced: waiting?.id || null } });
+      });
+    } catch (e) {
+      this.files.remove(file);
+      throw e;
+    }
+    if (waiting?.file) this.#removeFile(waiting.file);
+    // The transfer may have been reported already (the auto-approve webhook).
+    this.#matchWaitingDeposit(this.#row(o.id));
+    const after = this.#row(o.id);
+    if (after.status === "claimed") Promise.resolve(this.notify.claim?.(this.adminView(after))).catch(() => {});
+    return this.view(after);
+  }
+
+  #removeFile(name) {
+    try {
+      this.files.remove(name);
+      return true;
+    } catch (e) {
+      this.log.error?.(`[pay] receipt picture not deleted: ${e.message}`);
+      return false;
+    }
+  }
+
+  /** { type, data } of a receipt's picture, for the admin only. */
+  receiptPicture(id) {
+    const r = this.db.prepare("SELECT type, file FROM receipts WHERE id = ?").get(String(id || ""));
+    const data = r?.file ? this.files.read(r.file) : null;
+    return data ? { type: r.type, data } : null;
+  }
+
+  /** What the admin should look at twice: the same picture or tracking number seen before. */
+  #warnings(o, r) {
+    const out = [];
+    const orders = (ids) =>
+      [...new Set(ids)].slice(0, 5).flatMap((id) => {
+        const x = this.#row(id);
+        return x ? [{ id, username: this.accounts.usernameOf(x.uid), status: x.status, same: id === o.id }] : [];
+      });
+    if (r) {
+      const same = this.db.prepare("SELECT order_id FROM receipts WHERE sha = ? AND id != ? AND (order_id != ? OR status = 'rejected') ORDER BY uploaded_at").all(r.sha, r.id, o.id);
+      if (same.length) out.push({ kind: "picture", orders: orders(same.map((x) => x.order_id)) });
+    }
+    const key = refKey(r?.ref || (o.claim ? JSON.parse(o.claim).ref : ""));
+    if (key) {
+      const ids = this.db.prepare("SELECT order_id FROM receipts WHERE ref_key = ? AND order_id != ? ORDER BY uploaded_at").all(key, o.id).map((x) => x.order_id);
+      // Claims without a picture, and transfers the webhook linked.
+      const like = `%${key}%`;
+      for (const x of this.db.prepare("SELECT id, claim FROM orders WHERE claim LIKE ? AND id != ?").all(like, o.id)) if (refKey(JSON.parse(x.claim).ref) === key) ids.push(x.id);
+      for (const x of this.db.prepare("SELECT order_id, ref FROM deposits WHERE ref LIKE ? AND order_id IS NOT NULL AND order_id != ?").all(like, o.id)) if (refKey(x.ref) === key) ids.push(x.order_id);
+      if (ids.length) out.push({ kind: "ref", orders: orders(ids) });
+    }
+    return out;
+  }
+
+  /** The account's other orders, in numbers and the latest few. */
+  #earlier(o) {
+    const n = Object.fromEntries(this.db.prepare("SELECT status, COUNT(*) n FROM orders WHERE uid = ? AND id != ? GROUP BY status").all(o.uid, o.id).map((x) => [x.status, x.n]));
+    const last = this.db
+      .prepare("SELECT id, plan, months, amount, status, created_at FROM orders WHERE uid = ? AND id != ? AND status IN ('paid','rejected','refunded') ORDER BY created_at DESC LIMIT 3")
+      .all(o.uid, o.id)
+      .map((x) => ({ id: x.id, plan: x.plan, months: x.months, amount: x.amount, status: x.status, createdAt: iso(x.created_at) }));
+    return { paid: n.paid || 0, rejected: n.rejected || 0, refunded: n.refunded || 0, last };
+  }
+
+  /** Pictures go 90 days after the decision; files no row knows go too. */
+  pruneReceipts() {
+    const old = this.db.prepare("SELECT id, order_id, uid, file FROM receipts WHERE file IS NOT NULL AND decided_at IS NOT NULL AND decided_at <= ?").all(this.now() - RECEIPT_KEEP_MS);
+    for (const r of old) {
+      if (!this.#removeFile(r.file)) continue;
+      this.db.prepare("UPDATE receipts SET file = NULL WHERE id = ?").run(r.id);
+      this.#event("job", "receipt_deleted", { orderId: r.order_id, uid: r.uid, detail: { receipt: r.id } });
+    }
+    this.files.sweep(new Set(this.db.prepare("SELECT file FROM receipts WHERE file IS NOT NULL").all().map((r) => r.file)));
+    return old.length;
   }
 
   /** The payer drops an open order. */
@@ -550,11 +762,14 @@ export class Payments {
     return this.view(this.#row(o.id));
   }
 
-  /** Open orders past 30 minutes and claims unanswered for 72 h expire (both can still be approved). */
+  /**
+   * Open orders past 30 minutes and claims unanswered for 72 h expire (both
+   * can still be approved). A claim with a receipt waits for its decision.
+   */
   expire() {
     const now = this.now();
     const gone = this.db
-      .prepare("SELECT id, uid, status FROM orders WHERE (status = 'open' AND expires_at <= ?) OR (status = 'claimed' AND claimed_at <= ?)")
+      .prepare("SELECT id, uid, status FROM orders WHERE (status = 'open' AND expires_at <= ?) OR (status = 'claimed' AND claimed_at <= ? AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.order_id = orders.id AND r.status = 'waiting'))")
       .all(now, now - CLAIM_WAIT_MS);
     for (const o of gone) {
       if (this.db.prepare("UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ? AND status = ?").run(now, o.id, o.status).changes) {
@@ -574,12 +789,17 @@ export class Payments {
   #markPaid(id, actor, { depositId = null, from = ["open", "claimed", "expired", "cancelled"] } = {}) {
     const now = this.now();
     const marks = from.map(() => "?").join(",");
-    const ch = this.db
-      .prepare(`UPDATE orders SET status = 'paid', paid_at = ?, paid_by = ?, deposit_id = COALESCE(?, deposit_id), updated_at = ? WHERE id = ? AND status IN (${marks})`)
-      .run(now, actor, depositId, now, id, ...from);
-    if (ch.changes !== 1) return false;
-    const o = this.#row(id);
-    this.#event(actor, "paid", { orderId: id, uid: o.uid, detail: { amount: o.amount, depositId } });
+    const done = this.#tx(() => {
+      const ch = this.db
+        .prepare(`UPDATE orders SET status = 'paid', paid_at = ?, paid_by = ?, deposit_id = COALESCE(?, deposit_id), reason = NULL, updated_at = ? WHERE id = ? AND status IN (${marks})`)
+        .run(now, actor, depositId, now, id, ...from);
+      if (ch.changes !== 1) return false;
+      this.db.prepare("UPDATE receipts SET status = 'approved', decided_at = ? WHERE order_id = ? AND status = 'waiting'").run(now, id);
+      const o = this.#row(id);
+      this.#event(actor, "paid", { orderId: id, uid: o.uid, detail: { amount: o.amount, depositId, receipt: this.#receipt(id)?.id || null } });
+      return true;
+    });
+    if (!done) return false;
     this.#apply(id);
     Promise.resolve(this.notify.paid?.(this.adminView(this.#row(id)))).catch(() => {});
     return true;
@@ -633,27 +853,52 @@ export class Payments {
     this.db.prepare("UPDATE price_locks SET until = ? WHERE uid = ? AND until + ? >= ? AND until < ?").run(end, uid, GRACE_MS, this.now(), end);
   }
 
-  /** Dashboard / Telegram: approve by hand. */
-  approve(id, actor = "admin") {
+  /** Why a decision can't be made on [o] any more. */
+  #decided(o) {
+    const code = { paid: "already_paid", rejected: "already_rejected", cancelled: "cancelled", refunded: "refunded" }[o.status] || "not_open";
+    return new PayError(code, 409, { order: this.adminView(o) });
+  }
+
+  /** The admin decided about picture [receipt]; the payer may have sent another since. */
+  #sameReceipt(o, receipt) {
+    if (receipt && this.#receipt(o.id)?.id !== String(receipt)) throw new PayError("receipt_changed", 409, { order: this.adminView(o) });
+  }
+
+  /**
+   * Dashboard / Telegram: approve by hand. The order's one row update is the
+   * lock, so a second click (or one in the other place) gets already_paid.
+   * [receipt]: the picture the admin was looking at.
+   */
+  approve(id, actor = "admin", { receipt = null } = {}) {
     const o = this.#row(id);
     if (!o) throw new PayError("not_found", 404);
-    if (o.status === "paid") {
+    if (o.status === "paid" && !o.applied_at) {
       this.#apply(id); // a failed apply can be retried this way
       return this.adminView(this.#row(id));
     }
-    if (!this.#markPaid(id, actor, { from: ["open", "claimed", "expired", "cancelled", "rejected"] })) throw new PayError("not_open", 409);
+    if (["paid", "cancelled", "refunded"].includes(o.status)) throw this.#decided(o);
+    this.#sameReceipt(o, receipt);
+    // Nobody to give the plan to: the money goes back by hand.
+    if (!this.accounts.usernameOf(o.uid)) throw new PayError("no_account", 409);
+    if (!this.#markPaid(id, actor, { from: ["open", "claimed", "expired", "rejected"] })) throw this.#decided(this.#row(id));
     return this.adminView(this.#row(id));
   }
 
-  reject(id, actor = "admin", reason = "") {
+  /** [reason]: a REJECT_REASONS code or the admin's own words; the payer sees it. */
+  reject(id, actor = "admin", reason = "", { receipt = null } = {}) {
     const o = this.#row(id);
     if (!o) throw new PayError("not_found", 404);
+    if (!["open", "claimed", "expired"].includes(o.status)) throw this.#decided(o);
+    this.#sameReceipt(o, receipt);
+    const why = String(reason ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!why) throw new PayError("need_reason");
     const now = this.now();
-    const why = String(reason || "").slice(0, 200) || "not_received";
-    if (this.db.prepare("UPDATE orders SET status = 'rejected', reason = ?, updated_at = ? WHERE id = ? AND status IN ('open','claimed','expired')").run(why, now, id).changes !== 1) {
-      throw new PayError("not_open", 409);
-    }
-    this.#event(actor, "rejected", { orderId: id, uid: o.uid, detail: { reason: why } });
+    this.#tx(() => {
+      const ch = this.db.prepare("UPDATE orders SET status = 'rejected', reason = ?, updated_at = ? WHERE id = ? AND status = ?").run(why, now, id, o.status);
+      if (ch.changes !== 1) throw new PayError("not_open", 409);
+      this.db.prepare("UPDATE receipts SET status = 'rejected', decided_at = ? WHERE order_id = ? AND status = 'waiting'").run(now, id);
+      this.#event(actor, "rejected", { orderId: id, uid: o.uid, detail: { reason: why, receipt: this.#receipt(id)?.id || null } });
+    });
     return this.adminView(this.#row(id));
   }
 
@@ -786,6 +1031,10 @@ export class Payments {
   /** Background: expire, and retry paid orders whose days were not added yet. */
   tick() {
     this.expire();
+    if (this.now() - (this.lastPrune || 0) >= HOUR) {
+      this.lastPrune = this.now();
+      this.pruneReceipts();
+    }
     for (const o of this.db.prepare("SELECT id FROM orders WHERE status = 'paid' AND applied_at IS NULL LIMIT 20").all()) this.#apply(o.id);
   }
 
@@ -1053,10 +1302,23 @@ export class Payments {
 
   // ----------------------------------------------------------- one page
 
+  /**
+   * The order whose outcome the app still shows: any closed in the past hour;
+   * for a week one with a receipt that was decided, so someone who comes back
+   * days later sees it; and one that can still get a receipt.
+   */
+  #lastDecided(uid) {
+    const now = this.now();
+    const recent = this.db.prepare("SELECT * FROM orders WHERE uid = ? AND kind = 'card' AND updated_at > ? ORDER BY updated_at DESC LIMIT 10").all(uid, now - RESEND_MS);
+    const shown = recent.filter((o) => o.updated_at > now - HOUR || this.#canUpload(o) || (["paid", "rejected"].includes(o.status) && this.#receipt(o.id)));
+    // A dropped order doesn't hide the outcome of the one before it.
+    return shown.find((o) => o.status !== "cancelled") || shown[0] || null;
+  }
+
   /** Everything the plan page needs in one call (GET /pay/me). */
   me(uid) {
     const live = this.liveOrder(uid);
-    const last = live || this.db.prepare("SELECT * FROM orders WHERE uid = ? AND kind = 'card' AND updated_at > ? ORDER BY updated_at DESC LIMIT 1").get(uid, this.now() - HOUR);
+    const last = live || this.#lastDecided(uid);
     const history = this.db
       .prepare("SELECT * FROM orders WHERE uid = ? AND status IN ('paid','refunded') ORDER BY created_at DESC LIMIT 30")
       .all(uid)
@@ -1109,9 +1371,19 @@ export class Payments {
       where.push("(id = ? OR uid = ? OR uid = ? OR claim LIKE ? OR deposit_id = ? OR amount = ? OR coupon = ?)");
       args.push(term, term, uid || "-", `%${term.replace(/[%_]/g, "")}%`, term, Number.isFinite(num) ? num : -1, term.toUpperCase());
     }
-    const rows = this.db.prepare(`SELECT * FROM orders ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`).all(...args, Math.min(1000, Number(limit) || 200));
+    const rows = this.db.prepare(`SELECT * FROM orders ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY status = 'claimed' DESC, CASE WHEN status = 'claimed' THEN claimed_at END, created_at DESC LIMIT ?`).all(...args, Math.min(1000, Number(limit) || 200));
     const counts = Object.fromEntries(this.db.prepare("SELECT status, COUNT(*) n FROM orders GROUP BY status").all().map((r) => [r.status, r.n]));
     return { orders: rows.map((o) => this.adminView(o)), counts };
+  }
+
+  /** Orders waiting for the admin, the longest wait first. */
+  waitingList() {
+    this.expire();
+    return this.db.prepare("SELECT * FROM orders WHERE status = 'claimed' ORDER BY claimed_at LIMIT 100").all().map((o) => this.adminView(o));
+  }
+
+  waiting() {
+    return this.db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'claimed'").get().n;
   }
 
   deposits({ limit = 100 } = {}) {
@@ -1144,7 +1416,8 @@ export class Payments {
       shop: this.shopKey.length >= 16,
       today: sum(dayStart),
       days30: sum(now - 30 * DAY),
-      waiting: this.db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'claimed'").get().n,
+      waiting: this.waiting(),
+      rejectReasons: REJECT_REASONS,
       unapplied: this.db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'paid' AND applied_at IS NULL").get().n,
       review: this.db.prepare("SELECT COUNT(*) n FROM deposits WHERE result IN ('review','unmatched')").get().n,
       byDiscount,

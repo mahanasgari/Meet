@@ -1,0 +1,10 @@
+[Unit]
+Description=MiniPlayer: update the blocked-songs map every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

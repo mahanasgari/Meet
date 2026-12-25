@@ -25,6 +25,12 @@ export const KNOWN_FLAGS = {
   premium_settings: "The new Settings pages (branch premium-settings)",
   invite_rewards: "Rewards for inviting friends",
   recommender_v2_params: "Picks for you sends languages, moods and familiar/new to /recommend v2",
+  support_chat: "Help & support chat in the app",
+  ads: "Ad slots for Free users (Home, Now Playing, a card every N songs); no ad network, they show house cards",
+  house_promos: "House cards (Promos tab) on Home and Now Playing for Free users",
+  upsell: "A short Plus sheet when a Free user reaches a limit (at most one a day)",
+  signup_queue: "Username sign-up without an invite code waits for approval (registration mode Approval). People signing up have no account: only audience Everyone at 100% reaches them",
+  free_limits: "Plan limits: offline songs, uploads, Listen Together guests (numbers: PLAN_LIMITS in app_channels.js). Off = nothing is limited",
 };
 
 // How wide each group is: an account in a narrower group than the flag's

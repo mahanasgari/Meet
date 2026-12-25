@@ -56,7 +56,7 @@ export const RESERVED_USERNAMES = new Set([
 /** Why [name] can't be a new username ("bad_username", "reserved"), or null. */
 export function usernameShapeProblem(name) {
   const n = cleanName(name);
-  if (!USERNAME_RE.test(n)) return "bad_username";
+  if (!USERNAME_RE.test(n) || n === "__proto__") return "bad_username";
   if (RESERVED_USERNAMES.has(n) || RESERVED_USERNAMES.has(n.replace(/[._]/g, ""))) return "reserved";
   return null;
 }
@@ -78,10 +78,10 @@ export class AccountStore {
     this.data = { users: {} };
     try {
       this.data = JSON.parse(readFileSync(this.file, "utf8"));
-      this.data.users ||= {};
     } catch {
       // first run
     }
+    this.data.users = Object.assign(Object.create(null), this.data.users);
     this.backend = backend;
     if (backend) {
       this.data.users = backend.load();
@@ -112,6 +112,11 @@ export class AccountStore {
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.data, null, 1));
     renameSync(tmp, this.file);
+  }
+
+  /** Every account's uid. */
+  uids() {
+    return new Set(Object.values(this.data.users).map((u) => u.uid));
   }
 
   usernameOf(uid) {
@@ -148,9 +153,9 @@ export class AccountStore {
     return this.#entry(username)?.uid || null;
   }
 
-  /** No account has [name], nor had it within the alias window. */
+  /** No account has [name], nor had it within the alias window, nor waits to. */
   #nameFree(name) {
-    return !this.#keyOf(name);
+    return !this.#keyOf(name) && !this.heldName?.(name);
   }
 
   /**
@@ -166,6 +171,8 @@ export class AccountStore {
     const holder = this.#keyOf(n);
     // Their own old name (still held for them) may be taken back.
     if (holder && holder !== mine) return { ok: false, error: "taken" };
+    // Asked for by a sign-up still waiting for the admin.
+    if (!holder && this.heldName?.(n)) return { ok: false, error: "taken" };
     return { ok: true };
   }
 
@@ -531,16 +538,75 @@ export class AccountStore {
     };
   }
 
-  /** [system]: a name the server picked (user1234), not typed by someone. */
-  signup({ username, password, uid, system = false }) {
+  /**
+   * Why a new account can't have these (bad_username, bad_password, reserved,
+   * taken), or null. [overPending]: a name only a waiting sign-up asked for
+   * counts as free.
+   */
+  newAccountProblem(username, password, { overPending = false } = {}) {
     const name = cleanName(username);
-    if (!USERNAME_RE.test(name)) throw new Error("bad_username");
+    const shape = usernameShapeProblem(name);
+    if (shape === "bad_username") return shape;
     const pw = String(password ?? "");
-    if (pw.length < 8 || pw.length > 200) throw new Error("bad_password");
+    if (pw.length < 8 || pw.length > 200) return "bad_password";
+    if (shape) return shape;
+    return (overPending ? this.#keyOf(name) : !this.#nameFree(name)) ? "taken" : null;
+  }
+
+  /** A new recovery code and what gets stored of it. */
+  newRecovery() {
+    const recoveryCode = newRecoveryCode();
+    const recoverySalt = randomBytes(16).toString("hex");
+    return { recoveryCode, stored: { recoverySalt, recoveryHash: hashSecret(recoveryCode, Buffer.from(recoverySalt, "hex")) } };
+  }
+
+  /** A changed password ends what else could still sign in (set by SignupStore). */
+  #passwordChanged(uid) {
+    this.onPasswordChange?.(uid);
+  }
+
+  /**
+   * The hashes an account keeps, made before the account is (a sign-up that
+   * waits for the admin never stores the password). The recovery code is
+   * returned once, apart from what gets stored.
+   */
+  newCredentials(password) {
+    const salt = randomBytes(16).toString("hex");
+    const { recoveryCode, stored } = this.newRecovery();
+    return { recoveryCode, credentials: { salt, hash: hashSecret(String(password), Buffer.from(salt, "hex")), ...stored } };
+  }
+
+  checkCredentials(credentials, password) {
+    return matches(String(password ?? "").slice(0, 200), credentials?.salt, credentials?.hash || "00");
+  }
+
+  /**
+   * An approved username sign-up. Its name was held for it; should it be
+   * taken anyway (somebody with an invite code took it), it gets a number.
+   * Returns { uid, username }.
+   */
+  createFromCredentials({ username, uid, credentials }) {
+    const base = cleanName(username);
+    let name = base;
+    for (let n = 1; this.#keyOf(name) && n < 100; n++) {
+      const next = `${base.slice(0, 22)}${n}`;
+      if (this.#nameFree(next)) name = next;
+    }
+    if (this.#keyOf(name)) throw new Error("taken");
+    const { salt, hash, recoverySalt, recoveryHash } = credentials;
+    this.data.users[name] = { uid, salt, hash, recoverySalt, recoveryHash, noPassword: false, createdAt: new Date().toISOString(), lastLoginAt: null };
+    this.#save();
+    return { uid, username: name };
+  }
+
+  /** [system]: a name the server picked (user1234), not typed by someone. */
+  signup({ username, password, uid, system = false, overPending = false }) {
+    const name = cleanName(username);
+    const pw = String(password ?? "");
     if (this.usernameOf(uid)) throw new Error("has_account");
-    // A name someone just left is still theirs for a while.
-    if (!this.#nameFree(name)) throw new Error("taken");
-    if (!system && RESERVED_USERNAMES.has(name)) throw new Error("reserved");
+    // A name someone just left is still theirs for a while ("taken").
+    const problem = this.newAccountProblem(name, pw, { overPending });
+    if (problem && !(system && problem === "reserved")) throw new Error(problem);
     const recoveryCode = newRecoveryCode();
     const salt = randomBytes(16).toString("hex");
     const recoverySalt = randomBytes(16).toString("hex");
@@ -579,13 +645,14 @@ export class AccountStore {
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
     u.noPassword = false;
     this.#save();
+    this.#passwordChanged(u.uid);
     return u.uid;
   }
 
   /** Open registration: brand-new uid + username/password (no invite). */
-  registerOpen({ username, password }) {
+  registerOpen({ username, password, overPending = false }) {
     const uid = randomBytes(6).toString("hex");
-    const { recoveryCode } = this.signup({ username, password, uid });
+    const { recoveryCode } = this.signup({ username, password, uid, overPending });
     return { uid, recoveryCode };
   }
 
@@ -603,6 +670,7 @@ export class AccountStore {
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
     u.noPassword = false;
     this.#save();
+    this.#passwordChanged(u.uid);
     return true;
   }
 
@@ -620,6 +688,7 @@ export class AccountStore {
     u.hash = hashSecret(pw, Buffer.from(salt, "hex"));
     u.noPassword = false;
     this.#save();
+    this.#passwordChanged(u.uid);
     return true;
   }
 
@@ -683,11 +752,12 @@ export class AccountStore {
     if (base.length < 3) base = `g_${base}`;
     let name = base.slice(0, 20);
     let n = 0;
-    while ((!this.#nameFree(name) || RESERVED_USERNAMES.has(name)) && n < 50) {
+    const usable = () => this.#nameFree(name) && !usernameShapeProblem(name);
+    while (!usable() && n < 50) {
       n++;
       name = `${base.slice(0, 18)}${n}`;
     }
-    if (!this.#nameFree(name)) throw new Error("taken");
+    if (!usable()) throw new Error("taken");
     const salt = randomBytes(16).toString("hex");
     const recoveryCode = newRecoveryCode();
     const recoverySalt = randomBytes(16).toString("hex");

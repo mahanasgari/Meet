@@ -5,9 +5,27 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { REJECT_REASONS } from "./pay_receipts.js";
 
 export const escHtml = (s) =>
   String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+
+/**
+ * [s] escaped, in at most [max] characters: cut between characters, so an
+ * entity is never split (Telegram refuses the whole message then).
+ */
+export function escClip(s, max) {
+  const text = String(s ?? "");
+  const all = escHtml(text);
+  if (all.length <= max) return all;
+  let out = "";
+  for (const ch of text) {
+    const e = escHtml(ch);
+    if (out.length + e.length > max - 1) break;
+    out += e;
+  }
+  return `${out}…`;
+}
 
 /** "2h" / "30m" / "1d" → milliseconds, or null. */
 export function parseDuration(s) {
@@ -29,7 +47,7 @@ const TEHRAN_MS = 3.5 * 3600_000;
 /** A sign-up request as a message. */
 export function signupText(r) {
   const at = new Date(Date.parse(r.createdAt) + TEHRAN_MS).toISOString().slice(5, 16).replace("T", " ");
-  const who = r.phone ? `📱 ${escHtml(r.phone)}` : r.byEmail ? `✉️ ${escHtml(r.email)}` : `${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}`;
+  const who = r.byPassword ? `👤 @${escHtml(r.username)}` : r.phone ? `📱 ${escHtml(r.phone)}` : r.byEmail ? `✉️ ${escHtml(r.email)}` : `${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}`;
   return `🙋 <b>Sign-up request</b>\n${who}\n${at} (Tehran)`;
 }
 
@@ -44,9 +62,15 @@ const signupButtons = (id) => ({
 
 const toman = (n) => `${Number(n || 0).toLocaleString("en-US")} T`;
 
-/** A card-to-card order (adminView of payments.js) as a message. */
+const tehranTime = (iso) => new Date(Date.parse(iso) + TEHRAN_MS).toISOString().slice(5, 16).replace("T", " ");
+
+/**
+ * A card-to-card order (adminView of payments.js) as a message; also a
+ * photo's caption, so it stays well under Telegram's 1024 characters.
+ */
 export function paymentText(o, what = "claim") {
-  const head = what === "paid" ? "💳 <b>Payment approved</b>" : "🧾 <b>Payment to check</b>";
+  const again = o.receipt?.uploads > 1;
+  const head = what === "paid" ? "💳 <b>Payment approved</b>" : `🧾 <b>Payment to check</b>${again ? " (new picture)" : ""}`;
   const c = o.claim || {};
   const lines = [
     head,
@@ -54,20 +78,81 @@ export function paymentText(o, what = "claim") {
     `@${escHtml(o.username || o.uid)}`,
   ];
   if (o.discount) lines.push(`Discount: ${escHtml(o.discount.kind)}${o.discount.code ? ` ${escHtml(o.discount.code)}` : ""}`);
-  if (c.last4 || c.ref) lines.push(`Card …${escHtml(c.last4 || "????")}${c.ref ? ` · ref ${escHtml(c.ref)}` : ""}`);
+  if (c.last4) lines.push(`Card …${escHtml(c.last4)}`);
+  if (c.ref) lines.push(`Tracking no. ${escHtml(c.ref)}`);
+  if (o.receipt && what !== "paid") lines.push(`Sent ${tehranTime(o.receipt.uploadedAt)} (Tehran)`);
+  if (o.earlier && what !== "paid") {
+    const e = o.earlier;
+    const n = [e.paid && `${e.paid} paid`, e.rejected && `${e.rejected} rejected`, e.refunded && `${e.refunded} refunded`].filter(Boolean);
+    lines.push(`Earlier orders: ${n.join(", ") || "none"}`);
+  }
+  for (const w of what === "paid" ? [] : o.warnings || []) {
+    const first = w.orders[0];
+    const where = first ? `: ${first.same ? "this order, rejected before" : `@${escHtml(first.username || "deleted account")}, ${escHtml(first.status)}`}${w.orders.length > 1 ? ` and ${w.orders.length - 1} more` : ""}` : "";
+    lines.push(`⚠️ <b>${w.kind === "picture" ? "Same picture used before" : "Same tracking number used before"}</b>${where}`);
+  }
   if (what === "paid" && o.paidBy) lines.push(`By ${escHtml(o.paidBy.startsWith("auto:") ? "auto-approve" : o.paidBy)}`);
   lines.push(`<code>${escHtml(o.id)}</code>`);
   return lines.join("\n");
 }
 
-const paymentButtons = (id) => ({
+/** Every button names the picture it is about: a newer one is never decided unseen. */
+const payTail = (id, receipt) => (receipt ? `${id}:${receipt}` : id);
+
+const paymentButtons = (id, receipt = null) => ({
   reply_markup: {
     inline_keyboard: [[
-      { text: "Money arrived: approve", callback_data: `pay:a:${id}` },
-      { text: "Reject", callback_data: `pay:r:${id}` },
+      { text: "Money arrived: approve", callback_data: `pay:a:${payTail(id, receipt)}` },
+      { text: "Reject", callback_data: `pay:r:${payTail(id, receipt)}` },
     ]],
   },
 });
+
+/** A support message (support.js thread and message) for the admin. */
+export function supportText(thread, m) {
+  const where = thread.source === "bot" ? "support bot" : [m.platform, m.version].filter(Boolean).join(" ");
+  const extras = [m.hasImage ? "screenshot" : null, m.hasLog ? "error log (on the dashboard)" : null].filter(Boolean);
+  return [
+    `🛟 <b>${escClip(thread.name || "Listener", 200)}</b>${where ? ` · ${escHtml(where)}` : ""}`,
+    escClip(m.text || "(no text)", 3200),
+    ...(extras.length ? [`<i>Attached: ${extras.join(", ")}</i>`] : []),
+    "<i>Reply to this message to answer.</i>",
+  ].join("\n");
+}
+
+const supportButtons = (thread) => ({
+  reply_markup: {
+    inline_keyboard: [[
+      { text: "Reply", callback_data: `sp:r:${thread.id}` },
+      thread.blocked ? { text: "Unblock", callback_data: `sp:u:${thread.id}` } : { text: "Block", callback_data: `sp:b:${thread.id}` },
+    ]],
+  },
+});
+
+const REASONS = Object.entries(REJECT_REASONS);
+/** Pressing Reject asks why first. */
+const reasonButtons = (id, receipt = null) => ({
+  reply_markup: {
+    inline_keyboard: [
+      ...REASONS.map(([, text], i) => [{ text, callback_data: `pay:${i}:${payTail(id, receipt)}` }]),
+      [
+        { text: "Write a reason", callback_data: `pay:w:${payTail(id, receipt)}` },
+        { text: "Back", callback_data: `pay:b:${payTail(id, receipt)}` },
+      ],
+    ],
+  },
+});
+
+const WHY = "Why is this payment rejected?";
+const PAY_ERRORS = {
+  already_paid: "Already approved",
+  already_rejected: "Already rejected",
+  cancelled: "The order was cancelled",
+  refunded: "Already refunded",
+  receipt_changed: "They sent a newer picture: use that message",
+  no_account: "The account was deleted: send the money back",
+  not_found: "Order not found",
+};
 
 /** Which scheduled reports are due at `nowMs` (Tehran = UTC+3:30, no DST). */
 export function dueReports(nowMs, state = {}) {
@@ -96,6 +181,7 @@ export class TelegramBot {
   constructor({ token, dir, dashboardUrl, commands, chatIds = [], signups = null, payments = null }) {
     this.signups = signups; // a SignupStore (home server)
     this.payments = payments; // payments.js (home server)
+    this.support = null; // support.js (home server)
     this.api = `https://api.telegram.org/bot${token}`;
     this.dir = dir;
     this.file = join(dir, "telegram.json");
@@ -199,7 +285,7 @@ export class TelegramBot {
   /** Monitor alerts: to every linked chat unless muted. */
   async notify(text, { force = false } = {}) {
     if (!this.linked || (!force && Date.now() < this.state.muteUntil)) return false;
-    const results = await Promise.allSettled(this.state.chats.map((c) => this.send(c, escHtml(text), this.dashButton())));
+    const results = await Promise.allSettled(this.state.chats.map((c) => this.send(c, escClip(text, 4000), this.dashButton())));
     return results.some((r) => r.status === "fulfilled");
   }
 
@@ -211,31 +297,156 @@ export class TelegramBot {
     return results.some((r) => r.status === "fulfilled");
   }
 
-  /** A payment claim (with Approve / Reject) or an approved payment, to every linked chat. */
+  /** A payment claim (with its picture and Approve / Reject) or an approved payment, to every linked chat. */
   async notifyPayment(order, what = "claim") {
-    const extra = what === "claim" ? paymentButtons(order.id) : this.dashButton();
-    const results = await Promise.allSettled(this.state.chats.map((c) => this.send(c, paymentText(order, what), extra)));
+    const extra = what === "claim" ? paymentButtons(order.id, order.receipt?.id) : this.dashButton();
+    const pic = what === "claim" && order.receipt ? this.payments?.receiptPicture(order.receipt.id) : null;
+    const results = await Promise.allSettled(
+      this.state.chats.map(async (c) => {
+        const text = paymentText(order, what);
+        if (!pic) return this.send(c, text, extra);
+        try {
+          return await this.sendPicture(c, pic, text, extra);
+        } catch (e) {
+          console.error("[telegram] receipt picture not sent:", e.message);
+          return this.send(c, `${text}\n<i>The picture is on the dashboard.</i>`, extra);
+        }
+      }),
+    );
     return results.some((r) => r.status === "fulfilled");
   }
 
-  /** Approve / Reject pressed under a payment. */
-  async #paymentCallback(cq, chat, m) {
-    const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, text });
-    const who = cq.from.first_name || cq.from.username || "admin";
-    let o;
-    try {
-      o = m[1] === "a" ? this.payments.approve(m[2], `telegram:${who}`) : this.payments.reject(m[2], `telegram:${who}`, "not_received");
-    } catch (e) {
-      await answer(e.code === "not_open" ? "Already decided" : e.code === "not_found" ? "Order not found" : "Failed, try the dashboard").catch(() => undefined);
+  /** A listener's support message, to every linked chat (never muted). */
+  async notifySupport(thread, message) {
+    const results = await Promise.allSettled(
+      this.state.chats.map(async (c) => {
+        const sent = await this.send(c, supportText(thread, message), supportButtons(thread));
+        this.support?.linkTelegram(c, sent.message_id, thread.id);
+        if (!message.hasImage) return;
+        const img = this.support?.image(message.id);
+        if (!img) return;
+        const photo = await this.sendImage(c, img);
+        this.support.linkTelegram(c, photo.message_id, thread.id);
+      }),
+    );
+    return results.some((r) => r.status === "fulfilled");
+  }
+
+  async sendImage(chatId, { data, type }) {
+    const form = new FormData();
+    form.set("chat_id", String(chatId));
+    form.set("photo", new Blob([data], { type }), type === "image/png" ? "screenshot.png" : "screenshot.jpg");
+    const r = await fetch(`${this.api}/sendPhoto`, { method: "POST", body: form, signal: AbortSignal.timeout(30_000) });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw new Error(j.description || `HTTP ${r.status}`);
+    return j.result;
+  }
+
+  /** Reply / Block pressed under a support message. */
+  async #supportCallback(cq, chat, m) {
+    const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, ...(text ? { text } : {}) });
+    const thread = this.support.byId(m[2]);
+    if (!thread) {
+      await answer("Conversation not found");
       return;
     }
-    await answer(m[1] === "a" ? "Approved" : "Rejected").catch(() => undefined);
-    await this.call("editMessageText", {
-      chat_id: chat.id,
-      message_id: cq.message.message_id,
-      text: `${paymentText(o, "claim")}\n\n${m[1] === "a" ? `✅ Approved by ${escHtml(who)}` : `⛔ Rejected by ${escHtml(who)}`}`,
-      parse_mode: "HTML",
-    });
+    if (m[1] === "r") {
+      await answer().catch(() => undefined);
+      const sent = await this.send(String(chat.id), `Your answer to <b>${escHtml(thread.name || "Listener")}</b>:`, {
+        reply_markup: { force_reply: true },
+      });
+      this.support.linkTelegram(chat.id, sent.message_id, thread.id);
+      return;
+    }
+    const now = this.support.setBlocked(thread.id, m[1] === "b");
+    await answer(now.blocked ? "Blocked" : "Unblocked").catch(() => undefined);
+    await this.call("editMessageReplyMarkup", { chat_id: chat.id, message_id: cq.message.message_id, ...supportButtons(now) });
+  }
+
+  /** A Telegram reply to a support message answers the listener. */
+  async #supportReply(chat, msg, thread) {
+    if (!msg.text) {
+      await this.send(chat, "Only text reaches the listener. Nothing was sent.");
+      return;
+    }
+    try {
+      await this.support.reply(thread.id, msg.text);
+    } catch (e) {
+      await this.send(chat, e.code === "not_delivered" ? "Not delivered: the support bot couldn't reach them." : "Failed, try the dashboard.");
+      return;
+    }
+    await this.send(chat, `✅ Sent to ${escHtml(thread.name || "the listener")}.`);
+  }
+
+  /** A picture with a caption; as a file when Telegram won't take it as a photo. */
+  async sendPicture(chatId, { type, data }, caption, extra = {}) {
+    const send = async (method, field) => {
+      const form = new FormData();
+      form.set("chat_id", String(chatId));
+      form.set("caption", caption);
+      form.set("parse_mode", "HTML");
+      if (extra.reply_markup) form.set("reply_markup", JSON.stringify(extra.reply_markup));
+      form.set(field, new Blob([data], { type }), `receipt.${type.split("/")[1].replace("jpeg", "jpg")}`);
+      const r = await fetch(`${this.api}/${method}`, { method: "POST", body: form, signal: AbortSignal.timeout(60_000) });
+      const j = await r.json().catch(() => ({}));
+      if (!j.ok) throw Object.assign(new Error(j.description || `HTTP ${r.status}`), { refused: r.status === 400 });
+      return j.result;
+    };
+    try {
+      return await send("sendPhoto", "photo");
+    } catch (e) {
+      if (!e.refused) throw e;
+      return send("sendDocument", "document");
+    }
+  }
+
+  /** A button pressed under a payment. */
+  async #paymentCallback(cq, chat, [, act, id, receipt = null]) {
+    const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, ...(text ? { text } : {}) }).catch(() => undefined);
+    const at = { chat_id: chat.id, message_id: cq.message.message_id };
+    if (act === "r" || act === "b") {
+      await answer();
+      await this.call("editMessageReplyMarkup", { ...at, ...(act === "r" ? reasonButtons : paymentButtons)(id, receipt) });
+      return;
+    }
+    if (act === "w") {
+      await answer();
+      await this.send(String(chat.id), `${WHY} Reply with the reason: the listener sees it.\n<code>${payTail(id, receipt)}</code>`, { reply_markup: { force_reply: true } });
+      return;
+    }
+    const who = cq.from.first_name || cq.from.username || "admin";
+    const actor = `telegram:${who}`;
+    let o;
+    try {
+      o = act === "a" ? this.payments.approve(id, actor, { receipt }) : this.payments.reject(id, actor, REASONS[Number(act)]?.[0], { receipt });
+    } catch (e) {
+      await answer(PAY_ERRORS[e.code] || "Failed, try the dashboard");
+      // Decided elsewhere: these buttons have nothing left to do.
+      if (e.status === 409) await this.call("editMessageReplyMarkup", { ...at, reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+      return;
+    }
+    const applied = act !== "a" || o.appliedAt !== null;
+    await answer(act !== "a" ? "Rejected" : applied ? "Approved" : "Approved, but the plan isn't on yet: see the dashboard");
+    const outcome = act !== "a" ? `⛔ Rejected by ${escHtml(who)}: ${REASONS[Number(act)][1]}` : `✅ Approved by ${escHtml(who)}${applied ? "" : "\n⚠️ The plan isn't on yet: see the dashboard"}`;
+    const text = `${paymentText(o, "claim")}\n\n${outcome}`;
+    const media = cq.message.photo || cq.message.document;
+    await this.call(media ? "editMessageCaption" : "editMessageText", { ...at, [media ? "caption" : "text"]: text, parse_mode: "HTML" });
+  }
+
+  /** The admin's own words for a rejection, as a reply to the bot's question. True when it was one. */
+  async #rejectReply(chat, msg) {
+    const q = msg.reply_to_message;
+    if (!this.payments || !q?.from?.is_bot || !String(q.text || "").startsWith(WHY)) return false;
+    const m = /(o_[a-f0-9]{16})(?::(r_[a-f0-9]{16}))?/.exec(q.text);
+    if (!m) return false;
+    const who = msg.from?.first_name || msg.from?.username || "admin";
+    try {
+      const o = this.payments.reject(m[1], `telegram:${who}`, msg.text, { receipt: m[2] || null });
+      await this.send(chat, `⛔ Rejected: @${escHtml(o.username || o.uid)}, ${toman(o.amount)}\n${escHtml(o.reason)}`);
+    } catch (e) {
+      await this.send(chat, e.code === "need_reason" ? "Write the reason as text. Nothing was changed." : PAY_ERRORS[e.code] || "Failed, try the dashboard");
+    }
+    return true;
   }
 
   /** Approve / Reject pressed under a sign-up request or a payment. */
@@ -243,7 +454,12 @@ export class TelegramBot {
     const chat = cq?.message?.chat;
     // Only the linked admin, pressing in their own private chat.
     if (chat?.type !== "private" || !this.state.chats.includes(String(chat.id)) || String(cq.from?.id) !== String(chat.id)) return;
-    const pm = /^pay:([ar]):(o_[a-f0-9]{16})$/.exec(String(cq.data || ""));
+    const sp = /^sp:([rbu]):(\d{1,12})$/.exec(String(cq.data || ""));
+    if (sp) {
+      if (this.support) await this.#supportCallback(cq, chat, sp);
+      return;
+    }
+    const pm = /^pay:([arwb0-9]):(o_[a-f0-9]{16})(?::(r_[a-f0-9]{16}))?$/.exec(String(cq.data || ""));
     if (pm) {
       if (this.payments) await this.#paymentCallback(cq, chat, pm);
       return;
@@ -326,6 +542,15 @@ export class TelegramBot {
       );
       return;
     }
+    const answered =
+      msg.reply_to_message && this.support && this.state.chats.includes(chat)
+        ? this.support.threadForTelegram(chat, msg.reply_to_message.message_id)
+        : null;
+    if (answered && !parseCommand(msg.text)) {
+      await this.#supportReply(chat, msg, answered);
+      return;
+    }
+    if (this.state.chats.includes(chat) && !parseCommand(msg.text) && (await this.#rejectReply(chat, msg))) return;
     if (!msg.text) return;
     const c = parseCommand(msg.text);
     if (c?.cmd === "start" && c.arg) {
@@ -354,12 +579,14 @@ export class TelegramBot {
           "/feedback — latest feedback",
           "/invite Name — new invite code",
           "/signups — sign-up requests waiting",
+          "/payments — receipts waiting",
           "/report — yesterday's digest now",
           "/week — weekly digest now",
           "/reports off · /reports on — daily and weekly digests",
           "/mute 2h · /mute off — pause alerts",
           "/features — feature switches",
           "/feature key team|beta|everyone|off|kill|unkill|25% — change one",
+          "/block songId reason · /unblock songId — take a song down",
           "/dashboard — open the dashboard",
           "/unlink — stop alerts in this chat",
         ].join("\n"),
@@ -371,6 +598,18 @@ export class TelegramBot {
       if (!list.length) await this.send(chat, "No sign-up requests waiting.");
       for (const r of list.slice(0, 10)) await this.send(chat, signupText(r), signupButtons(r.id));
       if (list.length > 10) await this.send(chat, `${list.length - 10} more on the dashboard.`, this.dashButton());
+      return;
+    }
+    if (c.cmd === "payments" && this.payments) {
+      const list = this.payments.waitingList();
+      if (!list.length) await this.send(chat, "No payments waiting.");
+      for (const o of list.slice(0, 5)) {
+        const pic = o.receipt ? this.payments.receiptPicture(o.receipt.id) : null;
+        const extra = paymentButtons(o.id, o.receipt?.id);
+        if (pic) await this.sendPicture(chat, pic, paymentText(o), extra);
+        else await this.send(chat, paymentText(o), extra);
+      }
+      if (list.length > 5) await this.send(chat, `${list.length - 5} more on the dashboard.`, this.dashButton());
       return;
     }
     if (c.cmd === "dashboard") {

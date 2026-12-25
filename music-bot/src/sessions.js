@@ -116,6 +116,12 @@ export function renewedToken({ sessionKey, signingKey = null, session, now = Dat
   return makeSessionToken({ key: sessionKey, uid: session.uid, sid: session.sid, now });
 }
 
+/** A new token for the same session, issued now; null without a signing key. */
+export function reissuedToken({ sessionKey, signingKey = null, uid, sid, now = Date.now() }) {
+  if (signingKey) return makeSessionToken3({ signingKey, uid, sid, now });
+  return sessionKey ? makeSessionToken({ key: sessionKey, uid, sid, now }) : null;
+}
+
 /**
  * Signed-out sessions: single ones (sid -> exp) and "everything issued before"
  * per uid. Home writes them (in the synced store, [docs]); other servers get

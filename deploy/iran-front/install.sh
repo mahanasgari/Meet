@@ -2,7 +2,13 @@
 # Installs / updates the MiniPlayer Iran front door on the storage server (bl-store).
 set -euo pipefail
 cd "$(dirname "$0")"
+# Songs taken down: the id readings and the script that writes the list.
+scp -q mp-ids.conf bl-store:/etc/nginx/conf.d/mp-ids.conf
+scp -q mp-blocked-map.py bl-store:/usr/local/bin/mp-blocked-map
+scp -q mp-blocked-map.service mp-blocked-map.timer bl-store:/etc/systemd/system/
+ssh bl-store 'chmod 755 /usr/local/bin/mp-blocked-map && /usr/local/bin/mp-blocked-map --init'
 scp -q mp-iran.conf bl-store:/etc/nginx/conf.d/mp-iran.conf
+scp -q mp-client-ip.conf bl-store:/etc/nginx/conf.d/mp-client-ip.conf
 scp -q mp-iran-ranges.conf bl-store:/etc/nginx/mp-iran-ranges.conf
 scp -q mp-backup-headers.conf bl-store:/etc/nginx/mp-backup-headers.conf
 scp -q mp-home-headers.conf bl-store:/etc/nginx/mp-home-headers.conf
@@ -22,15 +28,22 @@ ssh bl-store 'set -e
   nginx -t
   # A reload is refused at runtime when a cache path changed (nginx -t passes): restart then.
   : > /tmp/mp-reload.mark; systemctl reload nginx; sleep 2
-  if [ /var/log/nginx/error.log -nt /tmp/mp-reload.mark ] && tail -3 /var/log/nginx/error.log | grep -q emerg; then systemctl restart nginx; echo "storage: nginx restarted"; else echo "storage: nginx reloaded"; fi'
+  if [ /var/log/nginx/error.log -nt /tmp/mp-reload.mark ] && tail -3 /var/log/nginx/error.log | grep -q emerg; then systemctl restart nginx; echo "storage: nginx restarted"; else echo "storage: nginx reloaded"; fi
+  systemctl daemon-reload
+  systemctl enable --now mp-blocked-map.timer >/dev/null 2>&1
+  systemctl start mp-blocked-map.service'
 
 # The 4 GB Iran server: the door (https://miniplayer.ir, 80/443) + the API
 # layer the storage server uses (9443). The VPN relay (docker ir-relay) keeps
 # its other ports; 80/443 were taken off it on 2026-11-29.
-for i in 1 2 3 4; do scp -q mp-edge-stats.py mp-iran-api.conf mp-iran-door.conf mp-iran-cached.conf mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf bl-iran:/tmp/ && break; sleep 4; done
+for i in 1 2 3 4; do scp -q mp-edge-stats.py mp-client-ip.conf mp-iran-api.conf mp-iran-door.conf mp-iran-cached.conf mp-home-headers.conf mp-backup-headers.conf mp-store-headers.conf mp-iran-ranges.conf mp-ids.conf mp-blocked-map.py mp-blocked-map.service mp-blocked-map.timer bl-iran:/tmp/ && break; sleep 4; done
 for i in 1 2 3 4; do ssh bl-iran 'set -e
   cd /tmp
-  mv mp-iran-api.conf mp-iran-door.conf /etc/nginx/conf.d/
+  mv mp-blocked-map.py /usr/local/bin/mp-blocked-map; chmod 755 /usr/local/bin/mp-blocked-map
+  mv mp-blocked-map.service mp-blocked-map.timer /etc/systemd/system/
+  mv mp-ids.conf /etc/nginx/conf.d/
+  /usr/local/bin/mp-blocked-map --init
+  mv mp-client-ip.conf mp-iran-api.conf mp-iran-door.conf /etc/nginx/conf.d/
   mv mp-edge-stats.py /usr/local/bin/mp-edge-stats; chmod 755 /usr/local/bin/mp-edge-stats
   echo "* * * * * root /usr/local/bin/mp-edge-stats door" > /etc/cron.d/mp-edge-stats
   /usr/local/bin/mp-edge-stats door
@@ -46,6 +59,9 @@ for i in 1 2 3 4; do ssh bl-iran 'set -e
   nginx -t
   systemctl enable nginx >/dev/null 2>&1
   systemctl restart nginx
+  systemctl daemon-reload
+  systemctl enable --now mp-blocked-map.timer >/dev/null 2>&1
+  systemctl start mp-blocked-map.service
   docker ps --format "{{.Names}} {{.Status}}" | grep ir-relay
   ss -ltn | grep -E ":(80|443|9443) " | awk "{print \$4}" | tr "\n" " "; echo
   echo "iran: door + API layer up"' && break; sleep 4; done

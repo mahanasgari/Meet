@@ -1,7 +1,9 @@
 // Mirrors have no catalog or accounts: requests only the home server can
 // answer are forwarded there, so phones that can't reach home's domain
 // still work through any mirror.
+import { isIP } from "node:net";
 import { Readable } from "node:stream";
+import { PROOF_HEADER } from "./client_ip.js";
 
 const HOME_ONLY = [
   /^\/invite\/redeem$/,
@@ -27,6 +29,7 @@ const HOME_ONLY = [
   /^\/share$/,
   /^\/share\/[A-Za-z0-9]{6}$/,
   /^\/feedback$/,
+  /^\/support\//, // the support chat (only home has support.db)
   /^\/charts\/weekly$/,
   /^\/discover\/(new|trending)$/,
   /^\/invite\/status$/,
@@ -40,11 +43,16 @@ const HOME_ONLY = [
   // Paid plans: only home has payments.db. Never answered by a mirror itself
   // (not in index.js's LOCAL_WHEN_HOME_DOWN).
   /^\/pay(\/|$)/,
+  // Legal pages and the content report form: the settings and the log are on home.
+  /^(\/web)?\/(privacy|terms|refunds|report)$/,
 ];
+
+/** A receipt picture (3 MB) from a slow phone: [proxyToHome] waits longer for it. */
+export const isReceiptUpload = (pathname) => /^\/pay\/orders\/[^/]+\/receipt\/?$/.test(String(pathname || ""));
 
 export const isHomeOnlyPath = (pathname) => HOME_ONLY.some((re) => re.test(String(pathname || "")));
 
-const COPY_REQ = ["authorization", "content-type", "content-encoding", "range", "x-mp-context", "x-mp-pay-time", "x-mp-pay-signature"];
+const COPY_REQ = ["authorization", "content-type", "content-encoding", "range", "x-mp-context", "x-mp-pay-time", "x-mp-pay-signature", "x-mp-pay-ref"];
 const COPY_RES = [
   "content-type",
   "content-length",
@@ -52,15 +60,23 @@ const COPY_RES = [
   "accept-ranges",
   "cache-control",
   "content-disposition",
+  "content-security-policy",
   "x-mp-new-token",
+  "location",
 ];
 
-/** Headers to send home; X-MP-User only counts when the master token was used. */
-export function forwardHeaders(req, { isMaster, ip }) {
+/**
+ * Headers to send home; X-MP-User only counts when the master token was used.
+ * [ip] the listener's address, with this server's own key as [proof] of it
+ * (client_ip.js). The proof goes even without an address, so home doesn't
+ * count this server itself as the listener.
+ */
+export function forwardHeaders(req, { isMaster, ip, proof = "" }) {
   const h = {};
   for (const k of COPY_REQ) if (req.headers[k]) h[k] = String(req.headers[k]);
   if (isMaster && req.headers["x-mp-user"]) h["x-mp-user"] = String(req.headers["x-mp-user"]);
-  if (ip) h["x-forwarded-for"] = ip;
+  if (isIP(ip || "")) h["x-forwarded-for"] = ip;
+  if (proof) h[PROOF_HEADER] = proof;
   return h;
 }
 
@@ -68,7 +84,7 @@ export function forwardHeaders(req, { isMaster, ip }) {
  * Proxy [req] to homeUrl + path + query. Always answers [res]; resolves true.
  * 502 {error:"home_unreachable"} when home doesn't answer or the body is too big.
  */
-export async function proxyToHome({ fetchImpl = fetch, homeUrl, req, res, url, isMaster, ip, bodyLimit = 3_000_000, timeoutMs = 30_000, fallback = false }) {
+export async function proxyToHome({ fetchImpl = fetch, homeUrl, req, res, url, isMaster, ip, proof, bodyLimit = 3_000_000, timeoutMs = 30_000, fallback = false }) {
   // [fallback]: this server can answer itself. When home doesn't answer (or
   // answers 5xx), nothing is sent: resolves false, with the request body kept
   // in req.mpBody for the local handler.
@@ -88,7 +104,8 @@ export async function proxyToHome({ fetchImpl = fetch, homeUrl, req, res, url, i
   try {
     const init = {
       method: req.method,
-      headers: forwardHeaders(req, { isMaster, ip }),
+      redirect: "manual", // the key and the login never follow a redirect elsewhere
+      headers: forwardHeaders(req, { isMaster, ip, proof }),
       signal: AbortSignal.timeout(timeoutMs),
     };
     if (req.method !== "GET" && req.method !== "HEAD") {

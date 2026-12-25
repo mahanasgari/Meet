@@ -10,6 +10,7 @@
 // Codes live in memory (a restart forgets them and the send counts), are
 // stored hashed, and are never logged.
 import { changedMailHtml, codeMailHtml } from "./mail_design.js";
+import { heldInvite, inviteRefusal, refusalStatus, takeInvite } from "./signups.js";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -19,7 +20,8 @@ export const CODE_TTL_MS = 10 * 60_000;
 export const MAX_TRIES = 5;
 export const COOLDOWN_MS = 60_000;
 export const TARGET_PER_DAY = 5;
-export const IP_PER_HOUR = 10;
+/** Many people share one address in Iran; targets and SMS have their own caps. */
+export const IP_PER_HOUR = 60;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 
@@ -56,8 +58,8 @@ const hashCode = (salt, code) => createHash("sha256").update(salt).update(code).
 
 /** Codes and the send limits. */
 export class CodeStore {
-  constructor({ now = Date.now, smsDailyCap = 100 } = {}) {
-    Object.assign(this, { now, smsDailyCap, codes: new Map(), targets: new Map(), ips: new Map(), sms: [] });
+  constructor({ now = Date.now, smsDailyCap = 100, ipPerHour = IP_PER_HOUR } = {}) {
+    Object.assign(this, { now, smsDailyCap, ipPerHour, codes: new Map(), targets: new Map(), ips: new Map(), sms: [] });
   }
 
   #recent(map, key, windowMs) {
@@ -86,7 +88,7 @@ export class CodeStore {
       refused: { status, body: { error, ...(until ? { retryAfter: Math.max(1, Math.ceil((until - now) / 1000)) } : {}) } },
     });
     const byIp = ip ? this.#recent(this.ips, ip, HOUR) : [];
-    if (ip && byIp.length >= IP_PER_HOUR) return no(429, "too_many_attempts", byIp[0] + HOUR);
+    if (ip && byIp.length >= this.ipPerHour) return no(429, "too_many_attempts", byIp[0] + HOUR);
     const sent = this.#recent(this.targets, target, DAY);
     if (sent.length && now - sent.at(-1) < COOLDOWN_MS) return no(429, "too_soon", sent.at(-1) + COOLDOWN_MS);
     if (sent.length >= TARGET_PER_DAY) return no(429, "too_many_codes", sent[0] + DAY);
@@ -121,8 +123,8 @@ export class CodeStore {
     };
   }
 
-  /** "ok" (the code is used up), "wrong", "locked" (that was the last try) or "expired". */
-  check(key, input) {
+  /** "ok" (the code is used up, unless [keep]), "wrong", "locked" (that was the last try) or "expired". */
+  check(key, input, { keep = false } = {}) {
     const c = this.codes.get(key);
     if (!c || c.expires <= this.now()) {
       this.codes.delete(key);
@@ -130,7 +132,7 @@ export class CodeStore {
     }
     const got = hashCode(c.salt, asciiDigits(input).trim().slice(0, 20));
     if (timingSafeEqual(got, c.hash)) {
-      this.codes.delete(key);
+      if (!keep) this.codes.delete(key);
       return "ok";
     }
     if (++c.tries < MAX_TRIES) return "wrong";
@@ -265,11 +267,12 @@ const SENT = () => reply(200, { sent: true });
 export class VerifyService {
   /**
    * [safety] AccountSafety (tokens, wrong-code limit, sign-out everywhere);
-   * [alert](text) tells the admin, resolving false when it couldn't.
+   * [alert](text) tells the admin, resolving false when it couldn't;
+   * [codeLimiter] counts tries per invite code.
    */
-  constructor({ accounts, invites, signups, safety, isBlocked, notify, sms = false, email = false, smsDailyCap = 100, creditAlert = 20_000, alert = null, log = console, now = Date.now }) {
-    Object.assign(this, { accounts, invites, signups, safety, isBlocked, notify, sms, email, creditAlert, alert, log, now });
-    this.codes = new CodeStore({ now, smsDailyCap });
+  constructor({ accounts, invites, signups, safety, isBlocked, notify, sms = false, email = false, smsDailyCap = 100, ipPerHour = IP_PER_HOUR, codeLimiter = null, creditAlert = 20_000, alert = null, log = console, now = Date.now }) {
+    Object.assign(this, { accounts, invites, signups, safety, isBlocked, notify, sms, email, creditAlert, alert, log, now, codeLimiter });
+    this.codes = new CodeStore({ now, smsDailyCap, ipPerHour });
     this.creditCheckedAt = -Infinity;
     this.creditAlertedAt = -Infinity;
     this.background = new Set();
@@ -330,15 +333,15 @@ export class VerifyService {
     return (await this.#deliver(channel, to, key, r)) ? SENT() : fail(502, "send_failed");
   }
 
-  /** null when [code] is right. */
-  #wrong(key, code) {
-    const r = this.codes.check(key, code);
+  /** null when [code] is right (and then used up, unless [keep]). */
+  #wrong(key, code, { keep = false } = {}) {
+    const r = this.codes.check(key, code, { keep });
     if (r === "ok") return null;
     if (r === "wrong") return fail(400, "wrong_code");
     return r === "locked" ? fail(429, "too_many_tries") : fail(400, "code_expired");
   }
 
-  async route(sub, { body = {}, uid = null, session = null, ip = "" }) {
+  async route(sub, { body = {}, uid = null, session = null, ip = "", guesses = null }) {
     body ||= {};
     if (sub.startsWith("phone/") || sub.startsWith("sms/")) {
       if (!this.sms) return fail(503, "sms_off");
@@ -354,10 +357,10 @@ export class VerifyService {
     if (!to) return fail(400, channel === "email" ? "bad_email" : "bad_phone");
 
     if (sub === "sms/start") return this.#start("sms", to, `signin:${to}`, ip);
-    if (sub === "sms/verify") return this.#signInVerify("phone", to, body.code);
+    if (sub === "sms/verify") return this.#signInVerify("phone", to, body, uid, guesses);
     // Sign-in by a code sent to the email.
     if (sub === "mail/start") return this.#start("email", to, `signin:${to}`, ip);
-    if (sub === "mail/verify") return this.#signInVerify("email", to, body.code);
+    if (sub === "mail/verify") return this.#signInVerify("email", to, body, uid, guesses);
 
     // Linking to the signed-in account.
     if (!uid) return fail(400, "no_user");
@@ -385,25 +388,41 @@ export class VerifyService {
   }
 
   /** A sign-in code for [to] (a phone or an email) was entered. */
-  #signInVerify(field, to, code) {
-    const wrong = this.#wrong(`signin:${to}`, code);
+  #signInVerify(field, to, body, holderUid, guesses) {
+    const key = `signin:${to}`;
+    // Looked at first and used up last: a mistyped invite code must not cost
+    // the code that was sent.
+    const wrong = this.#wrong(key, body.code, { keep: true });
     if (wrong) return wrong;
     const byEmail = field === "email";
     let uid = null;
     if (!(byEmail ? this.accounts.findByEmail(to) : this.accounts.findByPhone(to))) {
       const mode = this.invites.registrationMode();
       if (mode === "disabled") return fail(403, "registration_disabled");
-      if (mode === "approval") {
-        const { token } = byEmail ? this.signups.requestEmail(to) : this.signups.requestPhone(to);
+      // Invited people (this device's invite, or a code sent along) get in now.
+      if (heldInvite(this.invites, this.accounts, holderUid) && !this.isBlocked(holderUid)) uid = holderUid;
+      else if (mode === "open") uid = randomBytes(6).toString("hex");
+      else if (body.inviteCode) {
+        const inviteCode = String(body.inviteCode);
+        const refused = inviteRefusal(this.invites, this.accounts, inviteCode, { holderUid, codeLimiter: this.codeLimiter, guesses });
+        if (refused) return fail(refusalStatus(refused), refused);
+        uid = takeInvite(this.invites, inviteCode, { holderUid });
+        if (!uid) return fail(403, "invalid_code");
+      } else if (mode === "approval") {
+        const { error, token } = byEmail ? this.signups.requestEmail(to) : this.signups.requestPhone(to);
+        if (error) return fail(429, error);
+        this.#wrong(key, body.code);
         return reply(202, { pending: true, request: token, [field]: to });
-      }
-      if (mode !== "open") return fail(403, "invite_required");
-      uid = randomBytes(6).toString("hex");
+      } else return fail(403, "invite_required");
     }
+    this.#wrong(key, body.code);
     const r = byEmail
       ? this.accounts.loginOrRegisterEmail({ email: to, uid })
       : this.accounts.loginOrRegisterPhone({ phone: to, uid });
-    if (r.created) this.invites.member({ uid: r.uid, name: r.username, source: field });
+    if (r.created) {
+      this.signups?.settle(`${field}:${to}`); // no longer waiting
+      this.invites.member({ uid: r.uid, name: r.username, source: field });
+    }
     if (this.isBlocked(r.uid)) return fail(403, "blocked");
     const token = this.safety.issue(r.uid);
     this.safety.noteGoogleLogin(token); // a fresh proof of who this is

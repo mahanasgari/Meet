@@ -17,12 +17,14 @@ import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
 import { discoverNew } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
+import { clientIpStatus, configureClientIp, isUnknown } from "./client_ip.js";
 import { clientIp, corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
-import { discoverParams, lyricsSongBody, moodSongsAnswer, recommendAnswer, recommendSimilarAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
+import { archivedAnswer, discoverParams, lyricsSongBody, moodSongsAnswer, recommendAnswer, recommendSimilarAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
 import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
 import { clipParams, makeClip } from "./clip.js";
 import { renderDownloadPage } from "./download_page.js";
+import { ContentReports, handleLegal, legalConfig } from "./legal_pages.js";
 import { Metrics, routeKey } from "./metrics.js";
 import { appStats, listeningStats, playedIds, trafficStats, userStats } from "./analytics.js";
 import { mergeActivity } from "./user_activity.js";
@@ -31,15 +33,22 @@ import { TelegramBot, escHtml } from "./telegram_bot.js";
 import { updateYtdlp } from "./ytdlp_update.js";
 import { dailyReport, weeklyReport } from "./reports.js";
 import { ReportStore } from "./error_reports.js";
+import { Support } from "./support.js";
+import { handleSupport, handleSupportAdmin } from "./support_routes.js";
+import { SupportBot } from "./support_bot.js";
+import { renderFaq } from "./faq.js";
 import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
+import { BlockList, NO_BLOCKS, contentIds, handleBlockedAdmin, handleBlockedSync, playableUrl, pullBlocked, telegramBlock, telegramUnblock } from "./blocked_songs.js";
 import { start as startStorePush, storePushStatus } from "./store_push.js";
 import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { FeatureFlags, describeFlag, handleFeatureRoutes, telegramFeature } from "./feature_flags.js";
-import { planLimits, updateFor } from "./app_channels.js";
+import { Promos, handlePromoRoutes } from "./promos.js";
+import { limitsFor, updateFor } from "./app_channels.js";
+import { leaveSeat, refusal, restoreSeats, sit } from "./jam_seats.js";
 import { ProfilePhotos } from "./profile_photos.js";
 import { StoreReads } from "./store_reads.js";
 import { SongGraph } from "./song_graph.js";
@@ -59,14 +68,17 @@ import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
+import { DeviceSessions, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
 import { ServerAuth, outgoingServerToken, serverCaller } from "./server_keys.js";
 import { imgProxyAllowed, imgProxyType, isPublicHttpUrl } from "./url_guard.js";
 import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
-import { SignupStore, googleSignIn, pollSignup } from "./signups.js";
+import { DAILY_SIGNUP_CAP, SignupPow, SignupStore, googleSignIn, passwordSignUp, pendingLogin, pollSignup } from "./signups.js";
+import { LaunchCodes, PLACE_KEEP_MS } from "./launch_codes.js";
+import { signupLimits } from "./signup_limits.js";
 import { CODE_ROUTES, VerifyService } from "./verify_codes.js";
 import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js";
-import { isHomeOnlyPath, proxyToHome } from "./home_routes.js";
+import { isHomeOnlyPath, isReceiptUpload, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
 import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
 import { smartSearch, toSearchResults, searchWithFallback } from "./smart_search.js";
@@ -235,16 +247,32 @@ const userLimiter = new RateLimiter(
   Number(process.env.USER_REQUESTS_PER_10MIN) || 3000,
   10 * 60_000,
 );
-const redeemLimiter = new RateLimiter(10, 10 * 60_000);
-const accountLimiter = new RateLimiter(10, 10 * 60_000);
-// Its own, larger allowance: a waiting app asks every few seconds.
-const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
-// Asking for and typing SMS / email codes (sends have their own limits).
-const codeLimiter = new RateLimiter(40, 10 * 60_000);
+// Signing in and up (the numbers and why: signup_limits.js).
+const TEN_MIN = 10 * 60_000;
+const ONE_DAY = 24 * 60 * 60_000;
+const LIMITS = signupLimits();
+const redeemFailLimiter = new RateLimiter(LIMITS.redeemFails, TEN_MIN);
+const guessesOf = (ip) => ({ full: () => redeemFailLimiter.full(ip), miss: () => redeemFailLimiter.hit(ip) });
+const launchPlaceLimiter = new RateLimiter(LIMITS.launchPlaces, ONE_DAY);
+const loginFailLimiter = new RateLimiter(LIMITS.loginFails, TEN_MIN);
+const googleLimiter = new RateLimiter(LIMITS.google, TEN_MIN);
+const registerLimiter = new RateLimiter(LIMITS.register, TEN_MIN);
+const signupDayLimiter = new RateLimiter(LIMITS.requestsPerDay, ONE_DAY);
+const signupCodeLimiter = new RateLimiter(LIMITS.triesPerCode, ONE_DAY);
+const challengeLimiter = new RateLimiter(LIMITS.challenges, TEN_MIN);
+const signupPow = new SignupPow({ bits: LIMITS.powBits, hardBits: LIMITS.powHardBits });
+const pollTokenLimiter = new RateLimiter(LIMITS.pollPerToken, TEN_MIN);
+const pollIpLimiter = new RateLimiter(LIMITS.pollPerIp, TEN_MIN);
+const codeLimiter = new RateLimiter(LIMITS.codeRoutes, TEN_MIN);
+// What a signed-in account may do to itself (password, deletion, invites), per account.
+const accountLimiter = new RateLimiter(10, TEN_MIN);
 const friendPageLimiter = new RateLimiter(120, 10 * 60_000);
 // Changing the username: availability checks while typing, and the change.
 const usernameCheckLimiter = new RateLimiter(120, 10 * 60_000);
 const usernameChangeLimiter = new RateLimiter(5, 60 * 60_000);
+// "Your devices", per account: looking at the list, and signing devices out.
+const deviceListLimiter = new RateLimiter(60, 10 * 60_000);
+const deviceSignOutLimiter = new RateLimiter(30, 10 * 60_000);
 // The reward for inviting friends (a week of Plus per active friend): shown
 // as "coming soon" until INVITE_REWARDS=1; nothing gives a plan yet.
 const INVITE_REWARDS = process.env.INVITE_REWARDS === "1";
@@ -264,6 +292,7 @@ const LEGACY_USER_KEY = process.env.LEGACY_USER_KEY || process.env.MUSIC_API_TOK
 const LEGACY_TOKENS_OFF = process.env.LEGACY_TOKENS === "0";
 // Who may call this server as a server, and for what (server_keys.js).
 const serverAuth = ServerAuth.fromEnv(process.env);
+configureClientIp({ env: process.env, serverAuth });
 // The key this server sends to the others (SERVER_KEY, else MUSIC_API_TOKEN).
 const SERVER_TOKEN = outgoingServerToken(process.env);
 // Listeners still on u1 tokens (when it reaches 0, LEGACY_TOKENS=0 is safe): uid -> last seen.
@@ -387,6 +416,7 @@ function serverStats() {
       u3Signing: Boolean(SESSION_SIGNING_KEY),
       legacyOff: LEGACY_TOKENS_OFF,
     },
+    clientIp: clientIpStatus(),
     server: {
       startedAt,
       uptimeS: Math.round(process.uptime()),
@@ -452,6 +482,12 @@ const botCommands = {
   },
   feature(arg) {
     return escHtml(telegramFeature(featureFlags, arg, { isHome: !HOME_URL }));
+  },
+  block(arg) {
+    return telegramBlock(catalog?.blocked, arg); // already escaped
+  },
+  unblock(arg) {
+    return escHtml(telegramUnblock(catalog?.blocked, arg));
   },
   status() {
     const d = dashboardData(7);
@@ -669,6 +705,16 @@ const replicaFile = joinPath(SHARES, "catalog", "catalog.db");
 const replica = ARCHIVE_ON && HOME_URL && process.env.CATALOG_REPLICA !== "0" && existsSync(replicaFile) ? new Catalog(replicaFile) : null;
 const SYNC_ORIGIN = (process.env.ARCHIVE_SERVER_ID || (HOME_URL ? "worker" : "home")).toLowerCase().replace(/[^a-z0-9-]/g, "-");
 const syncDb = catalog || replica;
+// Songs taken down (blocked_songs.js): home's list, copies get it by sync. A
+// mirror also pulls the whole list from home, so one without a copy (or whose
+// copy missed a row) blocks them too.
+const blocks = syncDb?.blocked ?? (HOME_URL ? new BlockList(null) : NO_BLOCKS);
+if (HOME_URL && SERVER_TOKEN) {
+  blocks.follow(joinPath(SHARES, "catalog", "blocked-home.json"));
+  const pull = () => pullBlocked(blocks, { homeUrl: HOME_URL, token: SERVER_TOKEN });
+  void pull();
+  setInterval(pull, 60_000).unref();
+}
 // Every server syncs with every other one (each pulls the others' changes).
 const ALL_PEERS = parsePeers(process.env.SYNC_PEERS, [
   { origin: "home", url: "https://music.cloudproducts.ir/extractor" },
@@ -1497,13 +1543,36 @@ const signups = accounts
       invites,
       backend: docsBackend(sharedDocs, "signup_requests"),
       onNew: (r) => tgBot?.notifySignup(r),
+      dailyCap: Number(process.env.SIGNUP_DAILY_CAP) || DAILY_SIGNUP_CAP,
+      maxPending: LIMITS.maxPending,
+      readOnly: Boolean(HOME_URL),
+      onCap: (n) => notifyTelegram(`${n} sign-up requests today. They are still taken, without a message each: see the dashboard.`),
     })
   : null;
 if (tgBot && !HOME_URL) tgBot.signups = signups;
+const launchCodes = accounts ? new LaunchCodes({ invites, accounts, backend: docsBackend(sharedDocs, "launch_codes"), readOnly: Boolean(HOME_URL) }) : null;
+if (launchCodes && !HOME_URL) setInterval(() => launchCodes.sweep(), 60 * 60_000).unref();
+if (signups && !HOME_URL) setInterval(() => signups.prune(), 60 * 60_000).unref();
 // Feature switches (docs/feature-flags.md): synced, so mirrors answer the
 // same; only home changes them and makes the known ones (off) once.
 const featureFlags = new FeatureFlags({ docs: sharedDocs });
 if (!HOME_URL) featureFlags.seed();
+/** The plan limits [uid] is held to ({} = none): see app_channels.js. */
+const limitsOf = (uid, opts = {}) => limitsFor(uid, { ...opts, accounts, flags: featureFlags });
+// House cards for the app's ad slots (promos.js): synced like the switches.
+const promos = new Promos({ docs: sharedDocs });
+/**
+ * May this caller ask for a username account without a code? Approval mode and
+ * the switch "signup_queue" for them: most have no account yet, so only an
+ * "everyone" switch reaches them; [build] and [platform] are what the app says.
+ */
+function signupQueueOn(req, { build, platform } = {}) {
+  if (!signups || invites.registrationMode() !== "approval") return false;
+  const uid = optionalUser(req);
+  const username = uid ? accounts.usernameOf(uid) : null;
+  const group = username ? accounts.access(uid).group : "everyone";
+  return featureFlags.evaluate({ uid, username, group, build, platform }).signup_queue === true;
+}
 /** Who asks for /features: anonymous without a token, null when a bad one was answered. */
 function featureCaller(req, res) {
   if (!extractBearerOrHeader(req)) return { uid: null, username: null, group: "everyone" };
@@ -1527,6 +1596,28 @@ const friends = profilePhotos
       photos: (uid) => (photosOn(uid) ? profilePhotos.list(uid) : null),
     })
   : null;
+// Support chat (home only, own database): the app's threads and, with
+// SUPPORT_BOT_TOKEN, the public support bot's (docs/support.md).
+const support = HOME_URL
+  ? null
+  : new Support({ file: joinPath(SHARES, "support", "support.db"), onUserMessage: (t, m) => tgBot?.notifySupport(t, m) });
+let supportBot = null;
+if (support) {
+  if (tgBot) tgBot.support = support;
+  setInterval(() => support.prune(), 6 * 3600_000).unref();
+  const token = process.env.SUPPORT_BOT_TOKEN || "";
+  if (token && token === process.env.TELEGRAM_BOT_TOKEN) {
+    console.error("[support] SUPPORT_BOT_TOKEN must be a different bot from the admin bot; support bot off");
+  } else if (token) {
+    supportBot = new SupportBot({ token, support, faqUrl: `${PUBLIC_URL}/faq` });
+    support.sendToChat = (chat, text) => supportBot.send(chat, text);
+    void supportBot.start();
+  }
+}
+// Where each account is signed in (home only, never synced).
+const deviceSessions = accounts && !HOME_URL
+  ? new DeviceSessions({ file: joinPath(SHARES, "sessions", "sessions.db"), revocations })
+  : null;
 const safety = new AccountSafety({
   sessionKey: SESSION_KEY,
   legacyKey: LEGACY_USER_KEY,
@@ -1537,6 +1628,7 @@ const safety = new AccountSafety({
   invites,
   signups,
   revocations,
+  devices: deviceSessions,
   dataDir: SHARES,
   isMirror: Boolean(HOME_URL),
   // uploads, publicPlaylists and playHistory are made further down.
@@ -1550,6 +1642,7 @@ const safety = new AccountSafety({
     ["playlists", (uid) => publicPlaylists?.removeOwner(uid)],
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["friends", (uid) => friends?.removeAll(uid)],
+    ["support", (uid) => support?.removeAll(uid)],
     ["usage", (uid) => {
       delete usage.data[uid];
       usage.dirty = true;
@@ -1565,6 +1658,7 @@ let payPrices = loadPrices(PAY_PRICES_FILE);
 const payments = accounts && !HOME_URL && process.env.PAYMENTS !== "0"
   ? new Payments({
       file: joinPath(SHARES, "pay", "payments.db"),
+      receiptsDir: joinPath(SHARES, "pay-receipts"),
       accounts,
       prices: () => payPrices,
       card: { number: process.env.PAY_CARD_NUMBER, holder: process.env.PAY_CARD_HOLDER },
@@ -1592,7 +1686,7 @@ if (payments) {
 }
 // SMS / email codes, sent by the relay on the Iran server (verify_codes.js).
 const verify = accounts && !HOME_URL
-  ? VerifyService.fromEnv({ accounts, invites, signups, safety, isBlocked, alert: notifyTelegram, log: console })
+  ? VerifyService.fromEnv({ accounts, invites, signups, safety, isBlocked, ipPerHour: LIMITS.codeSends, codeLimiter: signupCodeLimiter, alert: notifyTelegram, log: console })
   : null;
 // Explore: public playlists (home only, own small database).
 // On every server (synced from home); only home answers /explore for now.
@@ -2506,6 +2600,25 @@ function isMasterToken(req) {
   return serverHas(req, "admin");
 }
 
+/**
+ * Whose token came along on a route that needs none (signing in), or null.
+ * An old, signed-out or blocked one counts as none: it must not stop anybody
+ * from signing in.
+ */
+function optionalUser(req) {
+  const token = extractBearerOrHeader(req);
+  if (!token) return null;
+  const session = verifyAnyUserToken({
+    sessionKey: SESSION_KEY,
+    legacyKey: LEGACY_USER_KEY,
+    verifyKey: SESSION_VERIFY_KEY,
+    legacyOff: LEGACY_TOKENS_OFF,
+    token,
+  });
+  if (!session || isBlocked(session.uid)) return null;
+  return revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) }) ? null : session.uid;
+}
+
 const RENEW_PATHS = /^(?:\/extractor)?\/(account\/(me|data|history|invites)|sync\/(events|user)|connect\/(poll|send)|reports)$/;
 
 /**
@@ -2537,7 +2650,8 @@ function requireApiToken(req, res, { optional = false } = {}) {
       return false;
     }
     if (revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) })) {
-      sendJson(res, 401, { error: "unauthorized" });
+      // signedOut: the app goes back to the first screen.
+      sendJson(res, 401, { error: "unauthorized", signedOut: true });
       return false;
     }
     if (!userLimiter.hit(uid)) {
@@ -2551,6 +2665,15 @@ function requireApiToken(req, res, { optional = false } = {}) {
     }
     req.mpUser = uid;
     req.mpSession = session;
+    if (deviceSessions) {
+      try {
+        const at = new URL(req.url || "/", "http://local");
+        const says = /^(?:\/extractor)?\/(account\/(me|devices)|features)$/.test(at.pathname);
+        deviceSessions.seen(session, says ? deviceDetails(at.searchParams) : {});
+      } catch (e) {
+        console.error("[devices]", e.message); // never refuses a request
+      }
+    }
     // Sliding renewal. Only home (a mirror may not have heard of a sign-out
     // yet) and only where no shared cache keeps the answer (the Iran front
     // caches many reads for everyone, headers included).
@@ -2564,6 +2687,11 @@ function requireApiToken(req, res, { optional = false } = {}) {
   return false;
 }
 
+
+// /privacy, /terms, /refunds, /report (home only; off until LEGAL_PAGES=1 and
+// the LEGAL_* values are set, see legal_pages.js).
+const legalVars = HOME_URL ? null : legalConfig();
+const contentReports = legalVars ? new ContentReports({ file: joinPath(SHARES, "legal", "reports.db") }) : null;
 
 /** Hosts that need yt-dlp (page URLs, not raw media files). */
 const EXTRACTOR_HOST_RE =
@@ -4097,8 +4225,8 @@ function publicJamStatus(session) {
     roomId: session.roomId,
     status: session.status,
     index: session.index,
-    current,
-    queue: session.queue,
+    current: current && blocks.flag([current])[0],
+    queue: blocks.flag(session.queue),
     positionMs: jamPositionMs(session),
     serverTime: Date.now(),
     messages: (session.messages || []).slice(-JAM_MAX_MESSAGES),
@@ -4155,6 +4283,7 @@ function loadJamRooms() {
   try {
     for (const s of JSON.parse(readFileSync(JAM_FILE, "utf8"))) {
       if (s && isValidRoomId(s.roomId) && Date.now() - s.updatedAt < JAM_IDLE_TTL_MS) {
+        restoreSeats(s, s.updatedAt);
         jamSessions.set(s.roomId, { ...s, seen: new Map() });
       }
     }
@@ -4165,12 +4294,13 @@ function loadJamRooms() {
 }
 loadJamRooms();
 
-function createJamSession() {
+function createJamSession(host = null) {
   let roomId = randomRoomId(8);
   while (jamSessions.has(roomId)) roomId = randomRoomId(8);
   /** @type {JamSession} */
   const session = {
     roomId,
+    host, // whose plan decides the seats (jam_seats.js); never sent out
     queue: [],
     index: -1,
     status: "idle",
@@ -4731,6 +4861,12 @@ const server = http.createServer(async (req, res) => {
     trackRequest(req, res, url);
     if (corsAndPackedHeaders(req, res, url)) return;
 
+    // A blocked song's audio, video, cover and lyrics: 451 on every server.
+    if (blocks.any(contentIds(req.method, url))) {
+      sendJson(res, 451, { error: "unavailable" });
+      return;
+    }
+
     // Mirrors hand home-only requests to home, so phones that can't reach its
     // domain still work; with home down, a mirror with a copy answers itself.
     // A song link this server already has (they sync to every server) is
@@ -4747,10 +4883,13 @@ const server = http.createServer(async (req, res) => {
         // X-MP-User is passed on only for a server key allowed to say it.
         isMaster: serverHas(req, "user"),
         ip: clientIp(req),
+        proof: SERVER_TOKEN,
         fallback: local,
-        timeoutMs: local ? 12_000 : url.pathname === "/uploads" ? 300_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
+        timeoutMs: local ? 12_000 : url.pathname === "/uploads" || isReceiptUpload(url.pathname) ? 300_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
         // A song upload (60 MB at most) is passed on whole.
         ...(url.pathname === "/uploads" && req.method === "POST" ? { bodyLimit: 64 * 1024 * 1024 } : {}),
+        // Over its 3 MB limit home says so itself (else: "home unreachable").
+        ...(isReceiptUpload(url.pathname) ? { bodyLimit: 8_000_000 } : {}),
       });
       if (sent) return;
       catalog = replica;
@@ -4776,6 +4915,24 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // House cards: /promos (the app) and /admin/api/promos* (dashboard).
+    if (url.pathname === "/promos" || url.pathname.startsWith("/admin/api/promos")) {
+      const done = await handlePromoRoutes({
+        req,
+        res,
+        url,
+        promos,
+        flags: featureFlags,
+        sendJson,
+        readBody,
+        caller: featureCaller,
+        admin: (r) => (isMasterToken(r) ? { id: serverAuth.identify(extractBearerOrHeader(r))?.id || "admin" } : null),
+        planOf: (uid) => accounts?.access(uid).plan.id || "free",
+        isHome: !HOME_URL,
+      });
+      if (done) return;
+    }
+
     // Feature switches: /features (the app) and /admin/api/features* (dashboard).
     if (url.pathname === "/features" || url.pathname.startsWith("/admin/api/features")) {
       const done = await handleFeatureRoutes({
@@ -4794,6 +4951,39 @@ const server = http.createServer(async (req, res) => {
         },
         isHome: !HOME_URL,
       });
+      if (done) return;
+    }
+
+    if (await handleLegal({ req, res, url, vars: legalVars, reports: contentReports, ip: clientIp(req), notify: notifyTelegram })) return;
+
+    // The content reports: list them, and write down what was done.
+    if (url.pathname === "/admin/api/content-reports") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!contentReports) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method === "GET") {
+        // ?offset=&limit=&order=oldest (open ones always come first).
+        const q = url.searchParams;
+        const page = { offset: q.get("offset"), limit: q.get("limit"), oldest: q.get("order") === "oldest" };
+        sendJson(res, 200, { items: contentReports.list(page), ...contentReports.counts() });
+        return;
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req, 2_000).catch(() => null);
+        const ok = contentReports.close(body?.id, body?.note);
+        sendJson(res, ok ? 200 : 400, ok ? { ok: true } : { error: "bad_body" });
+        return;
+      }
+      }
+
+    if (url.pathname.startsWith("/admin/api/songs/")) {
+      const done = await handleBlockedAdmin({ req, res, url, blocks: homeCatalog?.blocked, isAdmin: isMasterToken, sendJson, readBody });
       if (done) return;
     }
 
@@ -4839,13 +5029,13 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/jam") {
       if (!requireApiToken(req, res)) return;
-      const session = createJamSession();
+      const session = createJamSession(req.mpUser || null);
       sendJson(res, 200, publicJamStatus(session));
       return;
     }
 
     const jamMatch = url.pathname.match(
-      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react))?$/,
+      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react|leave))?$/,
     );
     if (jamMatch) {
       if (!requireApiToken(req, res)) return;
@@ -4856,15 +5046,43 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // Everything below shows or steers the room: only for who has a seat.
+      const room = getJam(roomId);
+      // A server's own call without a listener is one guest.
+      const who = req.mpUser || (req.mpServer ? `server:${req.mpServer}` : null);
+      if (room && action === "leave" && req.method === "POST") {
+        if (who) leaveSeat(room, who);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (room) {
+        const seat = sit(room, who, { limitOf: (host) => limitsOf(host).jamListeners });
+        if (!seat.ok) {
+          const r = refusal({
+            limit: seat.limit,
+            knowsSeats: url.searchParams.get("seats") === "1",
+            polling: action === "status" && url.searchParams.has("name"),
+          });
+          if (r.json) sendJson(res, r.status, r.json);
+          else res.writeHead(r.status, { "Content-Type": "text/plain; charset=utf-8" }).end(r.text);
+          return;
+        }
+        if (seat.added) saveJamSoon();
+      }
+
       if (action === "status" && req.method === "GET") {
-        const existing = getJam(roomId);
+        const existing = room;
         if (!existing) {
           sendJson(res, 404, { error: "room_not_found" });
           return;
         }
         existing.updatedAt = Date.now(); // a poll keeps the room, no save
         jamSeen(existing, url.searchParams.get("name"));
-        sendJson(res, 200, publicJamStatus(existing));
+        sendJson(res, 200, {
+          ...publicJamStatus(existing),
+          // The host's app says that a friend didn't fit.
+          ...(existing.refusedAt && req.mpUser === existing.host ? { refusedAt: existing.refusedAt } : {}),
+        });
         return;
       }
 
@@ -5087,12 +5305,12 @@ const server = http.createServer(async (req, res) => {
       if (!requireApiToken(req, res)) return;
       const body = await readBody(req, 8_000).catch(() => ({}));
       try {
-        sendJson(res, 200, await resolveLink(String(body?.url || body?.text || "").slice(0, 2000), {
+        sendJson(res, 200, blocks.flagMatches(await resolveLink(String(body?.url || body?.text || "").slice(0, 2000), {
           catalog,
           searchYtm: songSearchForMatch,
           ytdlpBin: YTDLP_BIN,
           ytdlpArgs: [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
-        }));
+        })));
       } catch (e) {
         sendJson(res, e?.status || 502, { error: e?.message || "resolve_failed" });
       }
@@ -5108,7 +5326,7 @@ const server = http.createServer(async (req, res) => {
           catalog,
           searchYtm: songSearchForMatch,
         });
-        sendJson(res, 200, result);
+        sendJson(res, 200, blocks.flagMatches(result));
       } catch (e) {
         sendJson(res, 502, { error: e?.message || "import_match_failed" });
       }
@@ -5117,12 +5335,12 @@ const server = http.createServer(async (req, res) => {
 
     // --- Invites: redeem a code (public, rate-limited per address).
     if (req.method === "GET" && url.pathname === "/invite/status") {
-      sendJson(res, 200, { ...invites.status(), ...(verify?.features() ?? { sms: false, email: false }) });
+      sendJson(res, 200, { ...invites.status(), ...(verify?.features() ?? { sms: false, email: false }), signupQueue: signupQueueOn(req, { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") }) });
       return;
     }
     if (req.method === "POST" && url.pathname === "/invite/redeem") {
       const ip = clientIp(req);
-      if (!redeemLimiter.hit(ip)) {
+      if (redeemFailLimiter.full(ip)) {
         sendJson(res, 429, { error: "too_many_attempts" });
         return;
       }
@@ -5130,17 +5348,43 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "registration_disabled" });
         return;
       }
-      const body = await readBody(req, 2_000).catch(() => ({}));
+      const body = (await readBody(req, 2_000).catch(() => null)) || {};
+      if (launchCodes?.get(body.code)) {
+        // One code, many people: a uid of their own for each. Only home may
+        // give places out, or two servers would go past the maximum.
+        if (HOME_URL) {
+          sendJson(res, 503, { error: "home_unreachable" });
+          return;
+        }
+        const holder = optionalUser(req);
+        const mine = launchCodes.placeOf(body.code, holder);
+        if (mine && accounts.usernameOf(holder)) {
+          sendJson(res, 409, { error: "has_account" });
+          return;
+        }
+        const refused = mine ? null : launchCodes.refusal(body.code);
+        if (refused || (!mine && launchPlaceLimiter.full(ip))) {
+          sendJson(res, refused ? 403 : 429, { error: refused || "too_many_today" });
+          return;
+        }
+        const uid = mine ? holder : launchCodes.claim(body.code);
+        if (!mine) launchPlaceLimiter.hit(ip);
+        const since = Date.parse(launchCodes.placeOf(body.code, uid).created);
+        sendJson(res, 200, { token: safety.issue(uid), name: null, accountBy: new Date(since + PLACE_KEEP_MS).toISOString() });
+        return;
+      }
       // An invite whose person has since made an account (username, Google,
       // phone) no longer logs in by itself: the code was a bearer key to the
       // account for anyone who ever saw it (admin invites never run out).
       // They sign in to the account instead. INVITE_REDEEM_ACCOUNTS=1: as before.
       const peeked = invites.peek(body.code);
       if (peeked && !peeked.disabled && accounts?.usernameOf(peeked.uid) && process.env.INVITE_REDEEM_ACCOUNTS !== "1") {
+        redeemFailLimiter.hit(ip);
         sendJson(res, 409, { error: "has_account" });
         return;
       }
       const entry = invites.redeem(body.code);
+      if (!entry || entry.disabled) redeemFailLimiter.hit(ip);
       if (!entry) {
         sendJson(res, 404, { error: "invalid_code" });
         return;
@@ -5179,16 +5423,39 @@ const server = http.createServer(async (req, res) => {
         }
         return;
       }
+      const devicePost = sub === "devices/signout" || sub === "devices/signout-others";
+      if ((req.method === "GET" && sub === "devices") || (req.method === "POST" && devicePost)) {
+        if (!requireApiToken(req, res)) return;
+        if (req.mpSession && !(devicePost ? deviceSignOutLimiter : deviceListLimiter).hit(req.mpUser)) {
+          sendJson(res, 429, { error: "slow_down" });
+          return;
+        }
+        const body = devicePost ? await readBody(req, 2_000).catch(() => ({})) : {};
+        const r = await safety.route(sub, { session: req.mpSession, token: extractBearerOrHeader(req), body });
+        res.setHeader("Cache-Control", "no-store");
+        sendJson(res, r.status, r.body);
+        return;
+      }
       if (req.method === "POST" && ["session/upgrade", "logout", "logout-all", "delete"].includes(sub)) {
-        if (sub === "delete" && !accountLimiter.hit(clientIp(req))) {
+        if (!requireApiToken(req, res)) return;
+        if (sub === "delete" && !accountLimiter.hit(req.mpUser || clientIp(req))) {
           sendJson(res, 429, { error: "too_many_attempts" });
           return;
         }
-        if (!requireApiToken(req, res)) return;
         const body = sub === "delete" ? await readBody(req, 8_000).catch(() => ({})) : {};
         const r = await safety.route(sub, { session: req.mpSession, token: extractBearerOrHeader(req), body });
         if (sub === "delete") dataCache.clear();
         sendJson(res, r.status, r.body);
+        return;
+      }
+      // The bot check's puzzle (username sign-up without an invite code).
+      if (req.method === "GET" && sub === "signup/challenge") {
+        if (!challengeLimiter.hit(clientIp(req))) {
+          sendJson(res, 429, { error: "too_many_attempts" });
+          return;
+        }
+        res.setHeader("Cache-Control", "no-store");
+        sendJson(res, 200, signupPow.issue({ hard: isUnknown(clientIp(req)) || signupDayLimiter.count(clientIp(req)) >= LIMITS.hardPowAfter }));
         return;
       }
       if (req.method === "POST" && CODE_ROUTES.includes(sub)) {
@@ -5202,35 +5469,52 @@ const server = http.createServer(async (req, res) => {
         }
         if ((sub.startsWith("phone/") || sub.startsWith("email/")) && !requireApiToken(req, res)) return;
         const body = await readBody(req, 8_000).catch(() => ({}));
-        const r = await verify.route(sub, { body, uid: req.mpUser, session: req.mpSession, ip: clientIp(req) });
+        const r = await verify.route(sub, { body, uid: req.mpUser || optionalUser(req), session: req.mpSession, ip: clientIp(req), guesses: guessesOf(clientIp(req)) });
         sendJson(res, r.status, r.body);
         return;
       }
       if (req.method === "POST" && ["signup", "login", "recover", "register", "password", "recovery/rotate", "google", "google/desktop", "google/poll", "signup/poll", "link/google"].includes(sub)) {
-        const limiter = sub === "google/poll" || sub === "signup/poll" ? signupPollLimiter : accountLimiter;
-        if (!limiter.hit(clientIp(req))) {
+        const ip = clientIp(req);
+        const polling = sub === "google/poll" || sub === "signup/poll";
+        const signingIn = sub === "login" || sub === "recover"; // only wrong ones count
+        const own = ["signup", "password", "recovery/rotate", "link/google"].includes(sub);
+        if (own && !requireApiToken(req, res)) return;
+        const allowed = polling
+          ? pollIpLimiter.hit(ip)
+          : signingIn
+            ? !loginFailLimiter.full(ip)
+            : own
+              ? accountLimiter.hit(req.mpUser || ip)
+              : (sub === "register" ? registerLimiter : googleLimiter).hit(ip);
+        if (!allowed) {
           sendJson(res, 429, { error: "too_many_attempts" });
           return;
         }
-        if ((sub === "signup" || sub === "password" || sub === "recovery/rotate" || sub === "link/google") && !requireApiToken(req, res)) return;
-        const body = await readBody(req, 8_000).catch(() => ({}));
+        const body = (await readBody(req, 8_000).catch(() => null)) || {};
+        if (polling && !pollTokenLimiter.hit(String(body.request || "").slice(0, 64))) {
+          sendJson(res, 429, { error: "too_many_attempts" });
+          return;
+        }
         if (sub === "register") {
-          if (invites.registrationMode() !== "open") {
-            sendJson(res, 403, { error: invites.registrationMode() === "disabled" ? "registration_disabled" : "invite_required" });
-            return;
-          }
-          try {
-            const { uid, recoveryCode } = accounts.registerOpen({ username: body.username, password: body.password });
-            sendJson(res, 200, {
-              token: safety.issue(uid),
-              username: accounts.usernameOf(uid),
-              uid,
-              recoveryCode,
-            });
-          } catch (e) {
-            const code = String(e.message);
-            sendJson(res, code === "taken" ? 409 : 400, { error: code });
-          }
+          const r = passwordSignUp({
+            body,
+            ip,
+            holderUid: optionalUser(req),
+            accounts,
+            invites,
+            signups,
+            safety,
+            pow: signupPow,
+            queueOn: signupQueueOn(req, body),
+            codeLimiter: signupCodeLimiter,
+            guesses: guessesOf(ip),
+            ipDaily: signupDayLimiter,
+            hardPowAfter: isUnknown(ip) ? 0 : LIMITS.hardPowAfter,
+            isBlocked,
+            isMirror: Boolean(HOME_URL),
+            makeToken: (uid) => safety.issue(uid),
+          });
+          sendJson(res, r.status, r.body);
           return;
         }
         if (sub === "signup") {
@@ -5240,6 +5524,7 @@ const server = http.createServer(async (req, res) => {
           }
           try {
             const { recoveryCode } = accounts.signup({ username: body.username, password: body.password, uid: req.mpUser });
+            invites.namePlace(req.mpUser, accounts.usernameOf(req.mpUser));
             sendJson(res, 200, {
               token: safety.issue(req.mpUser),
               username: accounts.usernameOf(req.mpUser),
@@ -5358,7 +5643,9 @@ const server = http.createServer(async (req, res) => {
           const r = googleSignIn({
             verified,
             inviteCode: body.inviteCode,
-            holderUid: req.mpUser || null,
+            holderUid: optionalUser(req),
+            codeLimiter: signupCodeLimiter,
+            guesses: guessesOf(ip),
             accounts,
             invites,
             signups,
@@ -5368,6 +5655,12 @@ const server = http.createServer(async (req, res) => {
           });
           if (r.status === 200) safety.noteGoogleLogin(r.body.token);
           sendJson(res, r.status, r.body);
+          return;
+        }
+        const waiting = sub === "login" ? pendingLogin({ body, accounts, signups, safety, isMirror: Boolean(HOME_URL) }) : null;
+        if (waiting) {
+          if (waiting.status === 401) loginFailLimiter.hit(ip);
+          sendJson(res, waiting.status, waiting.body);
           return;
         }
         const tried = safety.attempt(body.username, () =>
@@ -5381,6 +5674,7 @@ const server = http.createServer(async (req, res) => {
         }
         const { uid } = tried;
         if (!uid) {
+          loginFailLimiter.hit(ip);
           sendJson(res, 401, { error: sub === "login" ? "wrong_login" : "wrong_recovery" });
           return;
         }
@@ -5415,7 +5709,7 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (req.method === "POST") {
-          if (!accountLimiter.hit(clientIp(req))) {
+          if (!accountLimiter.hit(req.mpUser)) {
             sendJson(res, 429, { error: "too_many_attempts" });
             return;
           }
@@ -5491,6 +5785,7 @@ const server = http.createServer(async (req, res) => {
         if (!requireApiToken(req, res)) return;
         const username = req.mpUser ? accounts.usernameOf(req.mpUser) : null;
         const u = username ? accounts.profile(username) : null;
+        const asker = { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") };
         sendJson(res, 200, {
           username,
           googleEmail: u?.googleEmail || null,
@@ -5502,7 +5797,9 @@ const server = http.createServer(async (req, res) => {
           hasPassword: u ? u.hasPassword : false,
           createdAt: u?.createdAt || null,
           ...accounts.access(req.mpUser), // group and plan
-          limits: planLimits(accounts.access(req.mpUser)), // none yet
+          limits: limitsOf(req.mpUser, asker), // {} while free_limits is off
+          // What Plus would give, so the app never states a number of its own.
+          plusLimits: limitsOf(req.mpUser, { ...asker, plan: "plus" }),
           ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
           // Only the switches that are on (?build=&platform= from the app).
@@ -5772,7 +6069,8 @@ const server = http.createServer(async (req, res) => {
     // --- Listeners' own songs (home only; mirrors forward these).
     if (url.pathname === "/uploads" || url.pathname.startsWith("/uploads/")) {
       if (!requireApiToken(req, res)) return;
-      await handleUploads({ req, res, url, uploads, archive, uid: req.mpUser || null, readBody, sendJson });
+      const answer = url.pathname === "/uploads/public/search" ? (r, status, body) => sendJson(r, status, blocks.hide(body)) : sendJson;
+      await handleUploads({ req, res, url, uploads, archive, uid: req.mpUser || null, planSongs: limitsOf(req.mpUser).uploadsSongs, readBody, sendJson: answer });
       return;
     }
 
@@ -5831,6 +6129,8 @@ const server = http.createServer(async (req, res) => {
     }
     // --- Catalog sync between servers (master token only): this server's
     // own changes after ?since=, and where it stands.
+    // The blocked songs, for mirrors (pullBlocked).
+    if (handleBlockedSync({ req, res, url, blocks: catalog?.blocked, isPeer: (r) => serverHas(r, "sync"), sendJson })) return;
     const smallSync = /^\/sync\/([a-z]+)\/(changes|status)$/.exec(url.pathname);
     if (req.method === "GET" && smallSync && smallFeeds.has(smallSync[1])) {
       if (!serverHas(req, "sync")) {
@@ -5916,7 +6216,7 @@ const server = http.createServer(async (req, res) => {
       if (!requireApiToken(req, res)) return;
       const body = await readBody(req, 2_000).catch(() => ({}));
       const id = String(body.id || "").replace(/^yt_/, "");
-      sendJson(res, 200, { state: archive ? archive.warm(id) : "off" });
+      sendJson(res, 200, { state: archive && !blocks.has(id) ? archive.warm(id) : "off" });
       return;
     }
 
@@ -5930,7 +6230,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const out = await archive.archived(ids).catch(() => null);
-      sendJson(res, out ? 200 : 503, out ? { ids: out } : { error: "home_unreachable" });
+      sendJson(res, out ? 200 : 503, out ? archivedAnswer(syncDb, out, ids.slice(0, 200)) : { error: "home_unreachable" });
       return;
     }
 
@@ -6027,10 +6327,10 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         if (url.pathname === "/recommend/similar") {
-          sendJson(res, 200, recommendSimilarAnswer(activeRecommender, url));
+          sendJson(res, 200, blocks.hide(recommendSimilarAnswer(activeRecommender, url)));
           return;
         }
-        sendJson(res, 200, recommendAnswer(activeRecommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid }));
+        sendJson(res, 200, blocks.hide(recommendAnswer(activeRecommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid })));
       } catch (e) {
         console.error("[recommend]", e.message);
         sendJson(res, 500, { error: "recommend_failed" });
@@ -6213,7 +6513,8 @@ const server = http.createServer(async (req, res) => {
       const days = [7, 14, 30].includes(Number(url.searchParams.get("days")))
         ? Number(url.searchParams.get("days"))
         : 7;
-      sendJson(res, 200, dashboardData(days));
+      // The Support and Payments badges are never the cached copy.
+      sendJson(res, 200, { ...dashboardData(days), supportWaiting: support?.waiting() ?? 0, payWaiting: payments?.waiting() ?? 0 });
       return;
     }
     if (req.method === "POST" && url.pathname === "/admin/api/alert-test") {
@@ -6260,6 +6561,31 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // --- Launch codes: one code for many people (the server secret only; home only).
+    if (/^\/admin\/launch-codes(\/update)?$/.test(url.pathname)) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!launchCodes || HOME_URL) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      if (req.method === "GET") {
+        sendJson(res, 200, { codes: launchCodes.list() });
+        return;
+      }
+      const body = (await readBody(req, 2_000).catch(() => null)) || {};
+      try {
+        const r = url.pathname.endsWith("/update") ? launchCodes.update(body.code, body.patch || {}) : launchCodes.create(body);
+        dataCache.clear();
+        sendJson(res, r ? 200 : 404, r || { error: "not_found" });
+      } catch (e) {
+        sendJson(res, 400, { error: String(e.message) });
+      }
+      return;
+    }
+
     // --- Sign-up requests (the server secret only; home only).
     if (url.pathname === "/admin/signups" || url.pathname.startsWith("/admin/signups/")) {
       if (!isMasterToken(req)) {
@@ -6272,6 +6598,17 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === "GET" && url.pathname === "/admin/signups") {
         sendJson(res, 200, { requests: signups.list(url.searchParams.get("status") || "pending") });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/admin/signups/approve-all") {
+        // Only the requests the page showed: newer ones wait for a look.
+        const body = await readBody(req, 100_000).catch(() => ({}));
+        const ids = Array.isArray(body?.ids) ? body.ids.map(String) : [];
+        if (!ids.length) {
+          sendJson(res, 400, { error: "need_ids" });
+          return;
+        }
+        sendJson(res, 200, await signups.approveAll(ids, "dashboard"));
         return;
       }
       const act = /^\/admin\/signups\/(approve|reject)$/.exec(url.pathname)?.[1];
@@ -6393,12 +6730,15 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
-      const entry = friendPageLimiter.hit(clientIp(req)) ? invites.peek(inviteLink[1]) : null;
+      const allowed = friendPageLimiter.hit(clientIp(req));
+      // A shared launch code: looking at the page takes no place.
+      const launch = allowed && launchCodes?.get(inviteLink[1]) ? launchCodes.refusal(inviteLink[1]) || "open" : null;
+      const entry = allowed && !launch ? invites.peek(inviteLink[1]) : null;
       const open = entry && !entry.disabled && entry.createdBy && (entry.redeemed || 0) < (entry.maxRedeems ?? Infinity);
       const inviter = open ? accounts.usernameOf(entry.createdBy) : null;
       const who = inviter ? { username: inviter, name: accounts.profile(inviter)?.displayName || null } : null;
-      res.writeHead(who ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(req.method === "HEAD" ? undefined : renderInvitePage(who, { base: SONG_LINK_BASE, code: inviteLink[1].toUpperCase() }));
+      res.writeHead(who || launch === "open" ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : renderInvitePage(who, { base: SONG_LINK_BASE, code: inviteLink[1].toUpperCase(), launch }));
       return;
     }
     const songLink = url.pathname.match(/^(?:\/web)?\/s\/([A-Za-z2-9]{8})(?:\/(audio|cover|info))?\/?$/);
@@ -6413,6 +6753,10 @@ const server = http.createServer(async (req, res) => {
         }
         return;
       }
+      if (blocks.has(link.id) && part !== "info") {
+        sendJson(res, 451, { error: "unavailable" });
+        return;
+      }
       if (!part) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
         res.end(renderSongPage(link, { base: SONG_LINK_BASE, code: songLink[1].toUpperCase() }));
@@ -6420,7 +6764,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (part === "info") {
         // The app opening a link: which song it is.
-        sendJson(res, 200, { code: songLink[1].toUpperCase(), id: link.id, title: link.title, artist: link.artist });
+        sendJson(res, 200, blocks.mark({ code: songLink[1].toUpperCase(), id: link.id, title: link.title, artist: link.artist }, link.id));
         return;
       }
       if (part === "cover") {
@@ -6520,7 +6864,7 @@ const server = http.createServer(async (req, res) => {
           }),
         };
       }
-      sendJson(res, 200, { items: globalThis.__chart.items, week: true });
+      sendJson(res, 200, { items: blocks.hide(globalThis.__chart.items), week: true });
       return;
     }
 
@@ -6536,14 +6880,14 @@ const server = http.createServer(async (req, res) => {
         if (url.pathname === "/discover/new") {
           const fa = lang === "fa" ? await faNewList() : null;
           if (fa?.length) {
-            sendJson(res, 200, { items: persianNewItems(fa, limit), source: "fa_new", lang });
+            sendJson(res, 200, { items: blocks.hide(persianNewItems(fa, limit)), source: "fa_new", lang });
             return;
           }
           const items = discoverNew(catalog, { limit, lang });
-          sendJson(res, 200, { items, source: "catalog", lang });
+          sendJson(res, 200, { items: blocks.hide(items), source: "catalog", lang });
           return;
         }
-        sendJson(res, 200, trendingAnswer(catalog, { limit, lang }));
+        sendJson(res, 200, blocks.hide(trendingAnswer(catalog, { limit, lang })));
       } catch (e) {
         console.error("[discover]", e.message);
         sendJson(res, 500, { error: "discover_failed" });
@@ -6555,7 +6899,7 @@ const server = http.createServer(async (req, res) => {
       if (!requireApiToken(req, res)) return;
       const kind = url.searchParams.get("kind") === "world" ? "world" : "fa";
       try {
-        sendJson(res, 200, await artistBoard(kind));
+        sendJson(res, 200, blocks.hide(await artistBoard(kind)));
       } catch (e) {
         console.error("[board]", e.message);
         sendJson(res, 500, { error: "board_failed" });
@@ -6645,12 +6989,52 @@ const server = http.createServer(async (req, res) => {
         // Get them into the archive so they start fast.
         archive?.home.enqueue(items.slice(0, 10).map((x) => x.videoId), "prefetch").catch(() => {});
         sendJson(res, 200, {
-          items: items.map((x) => ({ id: `yt_${x.videoId}`, title: x.title, artist: x.artist, publishedAt: x.publishedAt })),
+          items: blocks.hide(items.map((x) => ({ id: `yt_${x.videoId}`, title: x.title, artist: x.artist, publishedAt: x.publishedAt }))),
         });
       } catch (e) {
         console.error("[releases]", e.message);
         sendJson(res, 502, { error: "releases_failed" });
       }
+      return;
+    }
+
+    // --- Help: the public FAQ, and the support chat (home only; mirrors forward it).
+    if (req.method === "GET" && (url.pathname === "/faq" || url.pathname === "/faq/")) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+      res.end(renderFaq({ lang: url.searchParams.get("lang") || "en", bot: supportBot?.username }));
+      return;
+    }
+    if (url.pathname.startsWith("/support/")) {
+      if (!requireApiToken(req, res)) return;
+      // The listener's own token only: no server key speaks for them here.
+      const uid = req.mpServer ? null : req.mpUser || null;
+      const username = uid ? accounts?.usernameOf(uid) || null : null;
+      await handleSupport({
+        req,
+        res,
+        url,
+        support,
+        uid,
+        enabled: () =>
+          featureFlags.evaluate({
+            uid,
+            username,
+            group: uid && accounts ? accounts.access(uid).group : "everyone",
+            build: url.searchParams.get("build"),
+            platform: url.searchParams.get("platform"),
+          }).support_chat === true,
+        name: () => (username ? `@${username}` : invites.list().find((e) => e.uid === uid)?.name || uid),
+        readBody,
+        sendJson,
+      });
+      return;
+    }
+    if (url.pathname === "/admin/api/support" || url.pathname.startsWith("/admin/api/support/")) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      await handleSupportAdmin({ req, res, url, support, botName: supportBot?.username ?? null, readBody, sendJson });
       return;
     }
 
@@ -6707,11 +7091,11 @@ const server = http.createServer(async (req, res) => {
       if (storeReads && !catalog.has(id)) {
         const r = await storeReads.song("/song/info", id, { user: req.mpUser });
         if (r?.status === 200) {
-          sendJson(res, 200, r.body);
+          sendJson(res, 200, blocks.mark(r.body, id));
           return;
         }
       }
-      sendJson(res, 200, songInfoAnswer(catalog, id, () => req.mpUser || (isMasterToken(req) ? ownerUid() : null)));
+      sendJson(res, 200, blocks.mark(songInfoAnswer(catalog, id, () => req.mpUser || (isMasterToken(req) ? ownerUid() : null)), id));
       return;
     }
 
@@ -6723,7 +7107,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const uid = req.mpUser || (isMasterToken(req) ? ownerUid() : null);
-      sendJson(res, 200, songRelated(catalog, activeRecommender, url.searchParams.get("id"), uid));
+      sendJson(res, 200, blocks.hide(songRelated(catalog, activeRecommender, url.searchParams.get("id"), uid)));
       return;
     }
 
@@ -6745,7 +7129,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "not_here" });
         return;
       }
-      sendJson(res, 200, smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30));
+      sendJson(res, 200, blocks.hide(smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30)));
       return;
     }
 
@@ -6756,7 +7140,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "not_here" });
         return;
       }
-      sendJson(res, ...moodSongsAnswer(catalog, url));
+      const [status, body] = moodSongsAnswer(catalog, url);
+      sendJson(res, status, blocks.hide(body));
       return;
     }
 
@@ -6793,7 +7178,7 @@ const server = http.createServer(async (req, res) => {
         body = { builtAt: songBrowse.builtAt, persian, groups };
         songBrowseCache.set(key, body);
       }
-      sendJson(res, 200, body);
+      sendJson(res, 200, blocks.hide(body));
       return;
     }
     // --- The built tiles as they are (mirrors too small to build take these).
@@ -6803,7 +7188,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 503, { error: "not_ready" });
         return;
       }
-      sendJson(res, 200, songBrowse);
+      sendJson(res, 200, blocks.hide(songBrowse));
       return;
     }
     // --- One tile's songs: sort top|new, sub = a narrower chip, paged.
@@ -6825,7 +7210,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const { ids, ...rest } = page;
-      sendJson(res, 200, { ...rest, songs: browseCards(ids) });
+      sendJson(res, 200, blocks.hide({ ...rest, songs: browseCards(ids) }));
       return;
     }
 
@@ -6911,6 +7296,10 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readBody(req, 4_000).catch(() => ({}));
       const id = String(body.id || "").replace(/^yt_/, "");
+      if (blocks.has(id)) {
+        sendJson(res, 451, { error: "unavailable" });
+        return;
+      }
       const code = songLinks.create({ id, title: body.title, artist: body.artist, by: req.mpUser || "owner" });
       if (!code) {
         sendJson(res, 400, { error: "invalid_id" });
@@ -6929,7 +7318,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "share_not_found" });
         return;
       }
-      sendJson(res, 200, { name: hit.name, tracks: hit.tracks });
+      sendJson(res, 200, { name: hit.name, tracks: blocks.flag(hit.tracks) });
       return;
     }
 
@@ -6991,7 +7380,7 @@ const server = http.createServer(async (req, res) => {
         if (m && req.method === "GET" && !m[2]) {
           const pl = publicPlaylists.get(m[1], { viewer: uid, admin });
           if (!pl) sendJson(res, 404, { error: "not_found" });
-          else sendJson(res, 200, pl);
+          else sendJson(res, 200, { ...pl, tracks: blocks.flag(pl.tracks) });
           return;
         }
         if (m && req.method === "POST" && (m[2] === "play" || m[2] === "save")) {
@@ -7194,7 +7583,8 @@ const server = http.createServer(async (req, res) => {
         cached = { value: { results, source: "catalog" }, state: "NEG" };
       }
       res.setHeader("X-MP-Cache", cached.state);
-      const { results, source } = cached.value;
+      const { source } = cached.value;
+      const results = blocks.hide(cached.value.results);
       sendJson(res, 200, {
         results,
         source,
@@ -7219,20 +7609,23 @@ const server = http.createServer(async (req, res) => {
       }
       const limit = Number(url.searchParams.get("limit") || 40);
       const data = await listPlaylistEntries(pageUrl, { limit });
-      sendJson(res, 200, data);
+      // A YouTube mix ("RD…") is our suggestion: left out. A list someone made keeps the entry.
+      const mix = /[?&]list=RD/.test(pageUrl);
+      sendJson(res, 200, { ...data, results: mix ? blocks.hide(data.results) : blocks.flag(data.results) });
       return;
     }
 
     // Lazy metadata for MiniPlayer (cover + details on song click, not search).
     if (req.method === "GET" && url.pathname === "/meta") {
       if (!requireApiToken(req, res, { optional: true })) return;
-      const pageUrl = url.searchParams.get("url") || "";
+      // A YouTube address is read once, here: what was checked is what is fetched.
+      const pageUrl = playableUrl(url.searchParams.get("url") || "");
       if (!isAllowedMediaUrl(pageUrl) || !needsExtractor(pageUrl)) {
         sendJson(res, 400, { error: "invalid_url" });
         return;
       }
       const data = await fetchVideoMeta(pageUrl);
-      sendJson(res, 200, data);
+      sendJson(res, 200, blocks.mark(data, videoIdFromUrl(pageUrl)));
       return;
     }
 
@@ -7260,6 +7653,10 @@ const server = http.createServer(async (req, res) => {
         }
       } else {
         body = await readBody(req, 64_000);
+      }
+      if (ytmMatch[1] === "player" && blocks.has(body?.videoId)) {
+        sendJson(res, 451, { error: "unavailable" });
+        return;
       }
       try {
         const upstream = (payload) =>
@@ -7332,7 +7729,7 @@ const server = http.createServer(async (req, res) => {
         } else {
           ({ status, text } = await compute());
         }
-        sendMaybeGzip(req, res, status, text, { "X-MP-Cache": cacheState });
+        sendMaybeGzip(req, res, status, blocks.hideYtm(text), { "X-MP-Cache": cacheState });
         // The artist crawl borrowing this server (X-MP-Crawl) is no listener: it
         // queued ~80k "interest" songs a day ahead of what friends opened.
         if (status === 200 && archive && req.headers["x-mp-crawl"] !== "1") setImmediate(() => queueInterest(ytmMatch[1], body, text));
@@ -7685,11 +8082,11 @@ const server = http.createServer(async (req, res) => {
       if (!meta && storeReads && catalog && !catalog.has(id)) {
         const r = await storeReads.song("/song/meta", id, { user: req.mpUser });
         if (r) {
-          sendJson(res, r.status, r.body);
+          sendJson(res, r.status, r.status === 200 ? blocks.mark(r.body, id) : r.body);
           return;
         }
       }
-      sendJson(res, meta ? 200 : 404, meta || { error: "not_found" });
+      sendJson(res, meta ? 200 : 404, blocks.mark(meta, id) || { error: "not_found" });
       return;
     }
     // The Videos list for a song, and the listener's choice from it.
@@ -7703,7 +8100,7 @@ const server = http.createServer(async (req, res) => {
       const q = url.searchParams;
       try {
         const hint = { title: (q.get("title") || "").slice(0, 200), artist: (q.get("artist") || "").slice(0, 200), durationS: Number(q.get("d")) || null };
-        sendJson(res, 200, await videoChoices(id, hint, req.mpUser || "owner"));
+        sendJson(res, 200, blocks.hide(await videoChoices(id, hint, req.mpUser || "owner")));
       } catch (e) {
         console.error("[video] candidates:", e.message);
         sendJson(res, 502, { error: "search_failed" });
@@ -7717,6 +8114,10 @@ const server = http.createServer(async (req, res) => {
       const src = String(body.videoId || "");
       if (!catalog || !/^[A-Za-z0-9_-]{11}$/.test(id) || !/^[A-Za-z0-9_-]{11}$/.test(src)) {
         sendJson(res, 400, { error: "invalid_id" });
+        return;
+      }
+      if (blocks.any([id, src])) {
+        sendJson(res, 451, { error: "unavailable" });
         return;
       }
       sendJson(res, 200, catalog.videoVote(id, req.mpUser || "owner", src, String(body.title || "").slice(0, 200) || null));
@@ -7757,6 +8158,11 @@ const server = http.createServer(async (req, res) => {
         ? { srcId: chosen }
         : await archive.home.videoMap(id).catch(() => ({ srcId: id }));
       const src = map?.srcId || null;
+      // The video matched to this song may be the one taken down.
+      if (blocks.has(src)) {
+        sendJson(res, 451, { error: "unavailable" });
+        return;
+      }
       if (url.pathname === "/video/info") {
         if (!src) {
           sendJson(res, 200, { hasVideo: false, stored: false, width: null, height: null });
@@ -7784,7 +8190,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/audio") {
       if (!requireApiToken(req, res)) return;
-      const pageUrl = url.searchParams.get("url") || "";
+      const pageUrl = playableUrl(url.searchParams.get("url") || "");
       if (!isAllowedMediaUrl(pageUrl) || !needsExtractor(pageUrl)) {
         sendJson(res, 400, { error: "invalid_url" });
         return;
@@ -7845,11 +8251,16 @@ const server = http.createServer(async (req, res) => {
     if (action === "enqueue") {
       const body = await readBody(req);
       // Never the server's own network (ffmpeg fetches it from inside).
-      if (!isAllowedMediaUrl(body.url) || !isPublicHttpUrl(body.url)) {
+      const mediaUrl = playableUrl(body.url);
+      if (!isAllowedMediaUrl(mediaUrl) || !isPublicHttpUrl(mediaUrl)) {
         sendJson(res, 400, { error: "invalid_url" });
         return;
       }
-      const status = await handleEnqueue(session, body.url);
+      if (blocks.has(videoIdFromUrl(mediaUrl))) {
+        sendJson(res, 451, { error: "unavailable" });
+        return;
+      }
+      const status = await handleEnqueue(session, mediaUrl);
       sendJson(res, 200, status);
       return;
     }

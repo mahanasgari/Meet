@@ -65,11 +65,11 @@ test("send limits: cooldown, per target a day, per address an hour, daily SMS ca
   now += 86_400_000;
   assert.equal(go({ target: "a" }), undefined);
 
-  for (let i = 0; i < 10; i++) assert.equal(go({ target: `ip${i}`, ip: "1.1.1.1" }), undefined);
-  assert.equal(go({ target: "ip10", ip: "1.1.1.1" }).error, "too_many_attempts");
-  assert.equal(go({ target: "ip10", ip: "2.2.2.2" }), undefined);
+  for (let i = 0; i < 60; i++) assert.equal(go({ target: `ip${i}`, ip: "1.1.1.1" }), undefined);
+  assert.equal(go({ target: "ip60", ip: "1.1.1.1" }).error, "too_many_attempts");
+  assert.equal(go({ target: "ip60", ip: "2.2.2.2" }), undefined);
   now += 3600_000;
-  assert.equal(go({ target: "ip11", ip: "1.1.1.1" }), undefined);
+  assert.equal(go({ target: "ip61", ip: "1.1.1.1" }), undefined);
 
   const first = s.reserve({ target: "s1", sms: true });
   s.reserve({ target: "s2", sms: true });

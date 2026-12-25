@@ -78,6 +78,7 @@ export class Uploads {
     this.limits = limits;
     this.now = now;
     this.log = log;
+    this.saving = new Map(); // owner -> songs being saved right now
     mkdirSync(join(dir, "art"), { recursive: true });
     mkdirSync(join(dir, "tmp"), { recursive: true });
     this.db = new DatabaseSync(join(dir, "uploads.db"));
@@ -128,9 +129,9 @@ export class Uploads {
   }
 
   /** The owner's songs (newest first) and how much of the limit they use. */
-  list(owner) {
+  list(owner, { maxSongs = this.limits.maxSongs } = {}) {
     const rows = this.db.prepare("SELECT * FROM uploads WHERE owner=? ORDER BY created_at DESC").all(owner);
-    return { songs: rows.map((r) => this.#row(r)), used: this.usage(owner), limits: { songs: this.limits.maxSongs, bytes: this.limits.maxBytes, fileBytes: this.limits.maxFileBytes } };
+    return { songs: rows.map((r) => this.#row(r)), used: this.usage(owner), limits: { songs: maxSongs, bytes: this.limits.maxBytes, fileBytes: this.limits.maxFileBytes } };
   }
 
   usage(owner) {
@@ -232,18 +233,20 @@ export class Uploads {
    * Takes one uploaded file from [stream] (the request), [length] bytes as
    * announced. [meta]: {filename, title, artist, album} from the app (wins
    * over the file's tags). Returns the song. Throws Error with .code:
+   * [maxSongs]: their plan's number; songs already there stay when it is lower.
    * too_large, quota_songs, quota_bytes, not_audio, too_short, too_long, store_failed.
    */
-  async add(owner, stream, { length = null, filename = "", title, artist, album } = {}) {
+  async add(owner, stream, { length = null, filename = "", title, artist, album, maxSongs = this.limits.maxSongs } = {}) {
     const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
     if (!owner) throw fail("no_user", 401);
     if (length != null && length > this.limits.maxFileBytes) throw fail("too_large", 413);
     const used = this.usage(owner);
-    if (used.songs >= this.limits.maxSongs) throw fail("quota_songs", 403);
+    if (used.songs >= maxSongs) throw fail("quota_songs", 403);
     if (length != null && used.bytes + length > this.limits.maxBytes) throw fail("quota_bytes", 403);
 
     const tmp = join(this.dir, "tmp", randomBytes(8).toString("hex"));
     mkdirSync(tmp, { recursive: true });
+    let held = false;
     try {
       const src = join(tmp, "in");
       const sha = await this.#receive(stream, src, fail);
@@ -271,6 +274,12 @@ export class Uploads {
       // Someone else uploaded this exact file: same channel copy, own row.
       const other = this.db.prepare("SELECT * FROM uploads WHERE sha256=? LIMIT 1").get(sha);
       const id = `up_${randomBytes(6).toString("hex")}`;
+      // Uploads side by side all passed the check above: count again, with the
+      // ones being saved now, and hold a place until this one is in the list.
+      const saving = this.saving.get(owner) || 0;
+      if (this.usage(owner).songs + saving >= maxSongs) throw fail("quota_songs", 403);
+      this.saving.set(owner, saving + 1);
+      held = true;
       let stored;
       let codec = audio.codec_name;
       let hasArt = false;
@@ -306,6 +315,11 @@ export class Uploads {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'private',?,?)`).run(id, owner, song.title, song.artist, song.album, durationS, stored.size, stored.mime, codec, sha, stored.msgId, hasArt ? 1 : 0, t, t);
       return { song: this.#row(this.get(id)), existed: false };
     } finally {
+      if (held) {
+        const n = this.saving.get(owner) - 1;
+        if (n > 0) this.saving.set(owner, n);
+        else this.saving.delete(owner);
+      }
       rmSync(tmp, { recursive: true, force: true });
     }
   }

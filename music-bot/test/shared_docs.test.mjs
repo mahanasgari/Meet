@@ -25,8 +25,8 @@ test("saveAll writes only what changed and removes what's gone", () => {
   assert.equal(docs.saveAll("c", { a: { x: 1 }, b: { x: 2 } }), 2);
   assert.equal(docs.saveAll("c", { a: { x: 1 }, b: { x: 3 } }), 1);
   assert.equal(docs.saveAll("c", { a: { x: 1 } }), 1);
-  assert.deepEqual(docs.all("c"), { a: { x: 1 } });
-  assert.deepEqual(docs.all("other"), {});
+  assert.deepEqual({ ...docs.all("c") }, { a: { x: 1 } });
+  assert.deepEqual({ ...docs.all("other") }, {});
 });
 
 test("accounts made at home show up on a mirror, which reloads them", () => {

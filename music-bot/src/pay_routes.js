@@ -8,6 +8,8 @@
 //   POST /pay/orders     {plan, months, coupon?}
 //   GET  /pay/orders/:id
 //   POST /pay/orders/:id/claim  {last4?, ref?, paidAt?}
+//   POST /pay/orders/:id/receipt  the picture's bytes (JPEG, PNG, WebP; 3 MB);
+//                                 X-MP-Pay-Ref: the tracking number, optional
 //   POST /pay/orders/:id/cancel
 //   POST /pay/redeem     {code}         gift code or Family link code
 //   GET  /pay/family
@@ -16,6 +18,8 @@
 // Servers (HMAC, X-MP-Pay-Time + X-MP-Pay-Signature):
 //   POST /pay/approve    {id, amount, at?, last4?, ref?}   PAY_APPROVE_KEY
 //   POST /pay/shop/codes | /pay/shop/grant | /pay/shop/prices   PAY_SHOP_KEY
+import { readableAddress } from "./client_ip.js";
+import { MAX_RECEIPT } from "./pay_receipts.js";
 import { PayError } from "./payments.js";
 
 const ACCOUNT_ERRORS = new Set(["no_account", "in_family", "no_end_plan", "bad_plan", "bad_days", "self", "no_family", "already_member", "owns_family", "family_full", "not_member", "not_applied"]);
@@ -36,6 +40,31 @@ export function readRaw(req, limit = 16_384) {
       chunks.push(c);
     });
     req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+/**
+ * A picture's bytes, or null when over [limit]. Unlike readRaw it lets a
+ * somewhat bigger body finish, so the sender gets the answer instead of a
+ * cut connection.
+ */
+function readPicture(req, limit = MAX_RECEIPT) {
+  if (Number(req.headers["content-length"]) > limit) return Promise.resolve(null); // node drops the rest
+  return new Promise((resolve, reject) => {
+    let chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size <= limit) chunks.push(c);
+      else chunks = [];
+      if (size > limit * 4) {
+        resolve(null);
+        req.destroy();
+      }
+    });
+    req.on("end", () => resolve(size > limit ? null : Buffer.concat(chunks)));
+    req.on("aborted", () => reject(new PayError("upload_cut")));
     req.on("error", reject);
   });
 }
@@ -99,7 +128,7 @@ export async function handlePay({ req, res, url, payments, authUser, serverCalle
     }
     if (req.method === "POST" && path === "/pay/orders") {
       const b = await readJson(req);
-      const out = payments.createOrder(uid, { plan: b.plan, months: b.months, coupon: b.coupon || null }, { ip });
+      const out = payments.createOrder(uid, { plan: b.plan, months: b.months, coupon: b.coupon || null }, { ip: readableAddress(ip) });
       return sendJson(res, out.existing ? 200 : 201, out);
     }
     const om = /^\/pay\/orders\/(o_[a-f0-9]{16})(?:\/(claim|cancel))?$/.exec(path);
@@ -113,6 +142,13 @@ export async function handlePay({ req, res, url, payments, authUser, serverCalle
         const order = om[2] === "claim" ? payments.claim(uid, om[1], b) : payments.cancel(uid, om[1]);
         return sendJson(res, 200, { order });
       }
+    }
+    const rm = /^\/pay\/orders\/(o_[a-f0-9]{16})\/receipt$/.exec(path);
+    if (rm && req.method === "POST") {
+      payments.checkReceipt(uid, rm[1]);
+      const data = await readPicture(req);
+      if (!data) throw new PayError("image_too_big", 413);
+      return sendJson(res, 200, { order: payments.uploadReceipt(uid, rm[1], { data, ref: req.headers["x-mp-pay-ref"] }) });
     }
     if (req.method === "POST" && path === "/pay/redeem") {
       const b = await readJson(req);
@@ -154,6 +190,11 @@ export async function handlePayAdmin({ req, res, url, payments, sendJson, log = 
     if (req.method === "GET") {
       if (path === "/summary") return sendJson(res, 200, payments.summary());
       if (path === "/orders") return sendJson(res, 200, payments.listOrders({ status: q("status"), q: q("q"), limit: q("limit") }));
+      if (path === "/waiting") return sendJson(res, 200, { orders: payments.waitingList() });
+      if (path === "/receipt") {
+        const pic = payments.receiptPicture(q("id"));
+        return pic ? sendJson(res, 200, { type: pic.type, data: pic.data.toString("base64") }) : sendJson(res, 404, { error: "not_found" });
+      }
       if (path === "/events") return sendJson(res, 200, { events: payments.events(q("order")) });
       if (path === "/deposits") return sendJson(res, 200, { deposits: payments.deposits({ limit: q("limit") }) });
       if (path === "/codes") return sendJson(res, 200, { codes: payments.listCodes({ limit: q("limit") }) });
@@ -165,7 +206,7 @@ export async function handlePayAdmin({ req, res, url, payments, sendJson, log = 
     const actor = "admin";
     const om = /^\/orders\/(o_[a-f0-9]{16})\/(approve|reject|refund)$/.exec(path);
     if (om) {
-      const order = om[2] === "approve" ? payments.approve(om[1], actor) : om[2] === "reject" ? payments.reject(om[1], actor, b.reason) : payments.refund(om[1], actor, b.note);
+      const order = om[2] === "approve" ? payments.approve(om[1], actor, { receipt: b.receipt }) : om[2] === "reject" ? payments.reject(om[1], actor, b.reason, { receipt: b.receipt }) : payments.refund(om[1], actor, b.note);
       log.log?.(`[pay] admin ${om[2]} ${om[1]}`);
       return sendJson(res, 200, { order });
     }

@@ -8,6 +8,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { WIDE_TIMES, wideKey } from "./client_ip.js";
 import { googleClientIds } from "./google_auth.js";
 
 const sign = (secret, body) =>
@@ -163,7 +164,8 @@ export class InviteStore {
    * admin): an entry with a code nobody can redeem, so they show in the
    * Users list and can be blocked or removed like everyone else.
    */
-  member({ uid, name, email = null, source = "google" }) {
+  member({ uid, name, email = null, source = "google", launch = null, now = Date.now() }) {
+    this.namePlace(uid, name);
     const found = Object.entries(this.data.invites).find(([, e]) => e.uid === uid);
     if (found) return { code: found[0], ...found[1] };
     let code;
@@ -172,17 +174,27 @@ export class InviteStore {
     const entry = {
       name: String(name || email || "Friend").slice(0, 60),
       uid,
-      created: new Date().toISOString(),
+      created: new Date(now).toISOString(),
       redeemed: 1,
       disabled: false,
       maxRedeems: 0, // never redeemable
       createdBy: null,
       source,
       ...(email ? { email: String(email).slice(0, 200) } : {}),
+      ...(launch ? { launch, unnamed: true } : {}), // a place on a launch code (launch_codes.js)
     };
     this.data.invites[code] = entry;
     this.save();
     return { code, ...entry };
+  }
+
+  /** A launch-code place got its account: the Users list shows [name] now. */
+  namePlace(uid, name) {
+    const e = Object.values(this.data.invites).find((x) => x.uid === uid && x.unnamed);
+    if (!e || !name) return;
+    e.name = String(name).slice(0, 60);
+    delete e.unnamed;
+    this.save();
   }
 
   /** User creates a single-use invite if quota allows. */
@@ -292,7 +304,19 @@ export class RateLimiter {
     this.hits = new Map();
   }
 
-  hit(key, now = Date.now()) {
+  /** Hits in the current window. Counts nothing. */
+  count(key, now = Date.now()) {
+    const w = this.hits.get(key);
+    return w && now - w.start < this.windowMs ? w.count : 0;
+  }
+
+  /** At the limit already? Counts nothing. */
+  full(key, now = Date.now()) {
+    const wide = wideKey(key);
+    return this.count(key, now) >= this.limit || Boolean(wide && this.count(wide, now) >= this.limit * WIDE_TIMES);
+  }
+
+  hit(key, now = Date.now(), limit = this.limit) {
     let w = this.hits.get(key);
     if (!w || now - w.start >= this.windowMs) {
       w = { start: now, count: 0 };
@@ -304,7 +328,9 @@ export class RateLimiter {
         if (now - v.start >= this.windowMs) this.hits.delete(k);
       }
     }
-    return w.count <= this.limit;
+    if (w.count > limit) return false;
+    const wide = wideKey(key); // an IPv6 address: its /48 has a limit too
+    return !wide || this.hit(wide, now, this.limit * WIDE_TIMES);
   }
 }
 
@@ -415,21 +441,32 @@ export function inviteReward(described, { on = false, daysPerFriend = 7 } = {}) 
 
 const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+/** What the page of a launch code that can't be used says, by LaunchCodes.refusal. */
+const LAUNCH_CLOSED = {
+  code_full: ["This invite code is full", "Everyone it was for has joined."],
+  code_ended: ["This invite code has ended", "Ask for a new one."],
+  code_paused: ["This invite code is paused", "Try again later."],
+};
+
 /**
  * The page an invite link (/i/<code>) opens: who invited them, the code, and
  * a button into the app. [who] null: the code is unknown or used up.
+ * [launch] is for a shared launch code: "open", or why it can't be used
+ * (LaunchCodes.refusal). That page never says who or how many joined.
  */
-export function renderInvitePage(who, { base, code }) {
+export function renderInvitePage(who, { base, code, launch = null }) {
   const c = escHtml(normalizeCode(code));
   const plain = escHtml(linkCode(code));
   const inviter = who ? escHtml(who.name || who.username || "A friend") : "";
-  const title = who ? `${inviter} invited you to MiniPlayer` : "This invite no longer works";
+  const open = Boolean(who) || launch === "open";
+  const [closedTitle, closedText] = LAUNCH_CLOSED[launch] || ["This invite no longer works", "Ask your friend for a new one."];
+  const title = who ? `${inviter} invited you to MiniPlayer` : open ? "You're invited to MiniPlayer" : closedTitle;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>${title}</title>
 <meta property="og:title" content="${title}">
-<meta property="og:description" content="${who ? "Music, lyrics and your library on every device. Your invite code is inside." : "Ask your friend for a new one."}">
+<meta property="og:description" content="${open ? "Music, lyrics and your library on every device. Your invite code is inside." : closedText}">
 <meta property="og:url" content="${escHtml(base)}/i/${plain}">
 <meta name="robots" content="noindex"><meta name="theme-color" content="#0b0b0d">
 <link rel="icon" href="/favicon.png">
@@ -449,15 +486,15 @@ export function renderInvitePage(who, { base, code }) {
 </style></head>
 <body><main>
 <div class="mark" aria-hidden="true">&#9835;</div>
-${who ? `<h1>${title}</h1><p>Music, lyrics and your library on every device.</p>
+${open ? `<h1>${title}</h1><p>Music, lyrics and your library on every device.</p>
 <div class="code" aria-label="Invite code">${c}</div>
-<small>Your invite code. It works once.</small>
+<small>Your invite code.${who ? " It works once." : ""}</small>
 <a class="open" id="open" href="miniplayer://i/${plain}">Open MiniPlayer</a>
 <p id="note">No app yet? <a href="/?i=${plain}" style="color:#ff6b88">Use it in the browser</a> and enter the code.</p>
 <script>
   var open = document.getElementById('open'), ua = navigator.userAgent;
   if (/Android/i.test(ua)) open.href = 'intent://i/${plain}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;S.browser_fallback_url=' + encodeURIComponent(location.origin + '/?i=${plain}') + ';end';
   else if (/iPhone|iPad|iPod/.test(ua)) open.href = '/?i=${plain}';
-</script>` : `<h1>${title}</h1><p>Ask your friend for a new one.</p>`}
+</script>` : `<h1>${title}</h1><p>${closedText}</p>`}
 </main></body></html>`;
 }

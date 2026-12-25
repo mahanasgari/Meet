@@ -167,7 +167,7 @@ export async function prune(db, { check, batch = 100, pauseMs = 300, minFreeByte
         }
         done.songs += ids.length;
         const took = Date.now() - t0;
-        if (took > 500) size = Math.max(10, Math.floor(size / 2));
+        if (took > 500) size = Math.max(Math.min(10, batch), Math.floor(size / 2));
         else if (took < 150 && size < batch) size = Math.min(batch, size * 2);
       }
       done.batches++;

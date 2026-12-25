@@ -9,6 +9,7 @@ import { normSearch, cleanTag } from "./search_text.js";
 import { MoodModel, MOOD_FELT, FELT_TAG } from "./mood_model.js";
 import { PERSIAN_WEIGHT } from "./persian.js";
 import { LyricTiming } from "./lyric_timing.js";
+import { BlockList } from "./blocked_songs.js";
 
 const MIN = 6e4;
 const HOUR = 36e5;
@@ -254,6 +255,8 @@ const MIGRATIONS = [
   // A rowid table on purpose (catalog_prune.js walks tables by rowid).
   `CREATE TABLE IF NOT EXISTS rec_neighbors (video_id TEXT PRIMARY KEY, built_at INTEGER NOT NULL,
     ver INTEGER NOT NULL DEFAULT 1, n INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);`,
+  // v32: songs taken down (blocked_songs.js). Synced to every copy.
+  `CREATE TABLE IF NOT EXISTS blocked_songs (id TEXT PRIMARY KEY, reason TEXT, report_id TEXT, blocked_at INTEGER NOT NULL);`,
 ];
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
@@ -426,6 +429,7 @@ export class Catalog {
       this.db = new DatabaseSync(file, { readOnly: true });
       const fts = this.db.prepare("SELECT sql FROM sqlite_master WHERE name='search_fts'").get();
       this.ftsMode = fts ? (/trigram/i.test(fts.sql) ? "trigram" : "unicode61") : null;
+      this.blocked = new BlockList(this.db);
       return;
     }
     mkdirSync(dirname(file), { recursive: true });
@@ -442,6 +446,7 @@ export class Catalog {
     watchSlowQueries(this.db);
     this.#migrate();
     this.#initFts(ftsTokenizer);
+    this.blocked = new BlockList(this.db);
     // The queue index is built a couple of minutes after start, not during it.
     this.#scheduleIndexes();
   }
@@ -538,7 +543,7 @@ export class Catalog {
   standInFor(videoId, now = Date.now()) {
     // ~100 ms of lookups: remembered an hour per song (it's asked on every play).
     const hit = this.#standIns.get(videoId);
-    if (hit && now - hit.at < 3600_000) return hit.song;
+    if (hit && now - hit.at < 3600_000 && !this.blocked.has(hit.song?.videoId)) return hit.song;
     const song = this.#findStandIn(videoId);
     if (this.#standIns.size > 500) this.#standIns.clear();
     this.#standIns.set(videoId, { at: now, song });
@@ -567,7 +572,7 @@ export class Catalog {
     const consider = (r) => {
       if (seen.has(r.video_id)) return;
       seen.add(r.video_id);
-      if (r.status !== "stored" || !r.tg_msg_id) return;
+      if (r.status !== "stored" || !r.tg_msg_id || this.blocked.has(r.video_id)) return;
       const t = r.t_title || r.title;
       if (!t || OTHER_VERSION_RE.test(t) !== other) return;
       if (baseTitle(t, names) !== want) return;
@@ -653,6 +658,7 @@ export class Catalog {
   }
 
   claim(videoId, server, now = Date.now()) {
+    if (this.blocked.has(videoId)) return { action: "blocked" };
     return this.#tx(() => {
       this.#reap(now);
       const song = this.lookup(videoId);
@@ -844,6 +850,7 @@ export class Catalog {
       const picked = [];
       const take = (job) => {
         if (picked.length >= limit || this.#blocked(job, now).includes(server)) return;
+        if (this.blocked.has(job.video_id)) return;
         if ((job.reason === "crawl" || job.reason === "prefetch") && this.#refusedFor(server, job.video_id, now)) return;
         this.#sql(`UPDATE jobs SET state='running', server=?, lease_until=?, updated_at=? WHERE video_id=?`)
           .run(server, now + LEASE_MS, now, job.video_id);
@@ -881,6 +888,7 @@ export class Catalog {
     return this.#tx(() => {
       let n = 0;
       for (const id of new Set(videoIds)) {
+        if (this.blocked.has(id)) continue;
         if (this.lookup(id)) {
           // Already waiting with a lower priority: move it up, as fresh.
           const r = this.#sql(`UPDATE jobs SET reason=?, created_at=?, updated_at=?
@@ -899,6 +907,7 @@ export class Catalog {
   }
 
   retry(videoId, now = Date.now()) {
+    if (this.blocked.has(videoId)) return false;
     return this.#tx(() => {
       const job = this.#sql("SELECT state FROM jobs WHERE video_id=?").get(videoId);
       if (!job || !["failed", "queued"].includes(job.state)) return false;
@@ -964,6 +973,7 @@ export class Catalog {
 
   // For status 'failed', stored_at holds the time of the failure (retry clock).
   videoClaim(videoId, server, now = Date.now()) {
+    if (this.blocked.has(videoId)) return { action: "none" };
     return this.#tx(() => {
       const v = this.videoLookup(videoId);
       if (v?.status === "stored") return { action: "stored", video: v };
@@ -1543,7 +1553,7 @@ export class Catalog {
       `SELECT rowid, video_id, file_id, size FROM backups
        WHERE kind='song' AND channel=? AND rowid>? AND file_id IS NOT NULL ORDER BY rowid LIMIT ?`,
     ).all(String(channel), Number(after) || 0, n);
-    return { items: rows.map((r) => [r.video_id, r.file_id, r.size || 0]), next: rows.length ? rows[rows.length - 1].rowid : Number(after) || 0 };
+    return { items: rows.filter((r) => !this.blocked.has(r.video_id)).map((r) => [r.video_id, r.file_id, r.size || 0]), next: rows.length ? rows[rows.length - 1].rowid : Number(after) || 0 };
   }
 
   #storedAfter(at, rid, n) {
@@ -1577,6 +1587,11 @@ export class Catalog {
    * store polls for newly archived songs. {ids, next, more}: pass next again.
    */
   prefillNew(since = "0", limit = 500) {
+    const out = this.#prefillNew(since, limit);
+    return { ...out, ids: out.ids.filter((x) => !this.blocked.has(x.id)) };
+  }
+
+  #prefillNew(since, limit) {
     const n = Math.max(1, Math.min(500, Number(limit) || 500));
     const [at, rid = 0] = String(since || "0").split(":").map((x) => Number(x) || 0);
     const rows = this.#storedAfter(at, rid, n);
@@ -1589,6 +1604,11 @@ export class Catalog {
   }
 
   prefillList(phase, after = "", limit = 500) {
+    const out = this.#prefillList(phase, after, limit);
+    return { ...out, ids: out.ids.filter((x) => !this.blocked.has(x.id)) };
+  }
+
+  #prefillList(phase, after, limit) {
     const n = Math.max(1, Math.min(1000, Number(limit) || 500));
     const row = (r) => ({ id: r.video_id, size: r.tg_size ?? null });
     if (phase === "played") {
@@ -1651,6 +1671,7 @@ export class Catalog {
       for (const id of artistIds) {
         const w = PERSIAN_WEIGHT + Math.round(100 * Math.log10((artist.get(id)?.subscribers || 0) + 10));
         for (const s of songs.all(id)) {
+          if (this.blocked.has(s.video_id)) continue;
           if (s.state == null) {
             if (s.duration_s > maxS) continue;
             this.#ensureSong(s.video_id, now);
@@ -2843,7 +2864,7 @@ export class Catalog {
       const L = new Map(rows("lastfm_tracks", "listeners", chunk).map((r) => [r.video_id, r]));
       for (const id of chunk) {
         const t = T.get(id), s = S.get(id);
-        if (!t && !s) continue;
+        if ((!t && !s) || this.blocked.has(id)) continue;
         const src = t ?? s;
         out.set(id, {
           videoId: id, title: s?.title ?? t?.title ?? null,

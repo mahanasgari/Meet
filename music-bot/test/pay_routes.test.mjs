@@ -19,7 +19,7 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-async function start() {
+async function start({ ip = "1.2.3.4" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "payr-"));
   const accounts = new AccountStore({ dir });
   accounts.signup({ username: "ada", password: "password1", uid: "aaaaaaaaaaaa" });
@@ -39,7 +39,7 @@ async function start() {
       res,
       url,
       payments,
-      ip: "1.2.3.4",
+      ip,
       sendJson,
       log: { error() {} },
       // "s:<uid>": a server key that may say X-MP-User, speaking for <uid>.
@@ -187,5 +187,15 @@ test("routes: a server key never acts as a listener on /pay; answers are not cac
     assert.equal(w.status, 401);
   } finally {
     server.close();
+  }
+});
+
+test("orders keep a readable address or nothing", async (t) => {
+  for (const [ip, kept] of [["1.2.3.4", "1.2.3.4"], ["127.51.100.7", null], ["unknown:7", null]]) {
+    const { server, call, payments } = await start({ ip });
+    t.after(() => server.close());
+    const made = await call("POST", "/pay/orders", { body: { plan: "plus", months: 1 } });
+    assert.equal(made.status, 201);
+    assert.equal(payments.db.prepare("SELECT ip FROM orders WHERE id = ?").get(made.body.order.id).ip, kept);
   }
 });

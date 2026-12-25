@@ -17,10 +17,13 @@
 #                            (no full copy on Germany's disk); bl-store
 #                            unpacks and checks it
 #   data-<stamp>.tar.zst     accounts, users, invites, shared docs, explore,
-#                            uploaded-song list + covers, profile photos, friends,
-#                            song links, monitor alerts, usage/metrics
+#                            uploaded-song list + covers, profile photos, friends, support,
+#                            song links, monitor alerts, usage/metrics,
+#                            payments, signed-in devices,
+#                            content reports. Every database in it is one
+#                            consistent file (VACUUM INTO, no -wal)
 #
-# Left out: the song cache (songs are in Telegram already), chords and HD
+# Left out: receipt pictures (unless MP_BACKUP_RECEIPTS_MAX_MB is set), the song cache (songs are in Telegram already), chords and HD
 # thumbnails (rebuilt), app/ and web/ (republished by scripts/release.sh)
 # and youtube_cookies.txt (a login secret).
 #
@@ -43,16 +46,22 @@ MIN_FREE=$(( 300 * 1024 * 1024 ))     # the small data file and the WAL alone
 # its own live catalog (store push) and 14 nights of copies.
 CAT_MIN_FREE=$(( 3 * 1024 * 1024 * 1024 ))
 HOLD_LOW_MB=1536
+# Receipt pictures (up to 3 MB each, deleted 90 days after the decision) stay
+# on home only. With a limit set here they go into the data file up to this
+# much, newest first: the file must stay under
+# Telegram's 2 GB and fit on Germany's disk. More than that: the rest is
+# backed up and the run counts as failed, so the panel says so.
+RECEIPTS_MAX_MB=${MP_BACKUP_RECEIPTS_MAX_MB:-0}
 CAT_CANCEL=""
 CAT_SKIP_OK=0
 sent_bytes=0
 C=music-bot
-V=/var/lib/docker/volumes/music_shares/_data
+V=${MP_BACKUP_SHARES:-/var/lib/docker/volumes/music_shares/_data}
 W=$V/dbbak                       # = /shares/dbbak inside the container
 STORE=root@109.122.251.51          # bl-store: forced command mp-store-receive.sh
 STORE_KEY=/root/.ssh/mp_store_ed25519
 STATUS=$V/monitor/backup.json
-LOG=/var/log/mp-home-backup.log
+LOG=${MP_BACKUP_LOG:-/var/log/mp-home-backup.log}
 STAMP=$(date -u +%Y%m%d-%H%M%S)
 [ "$DRY" = 1 ] || exec >>"$LOG" 2>&1
 BYTES=0
@@ -106,19 +115,71 @@ if [ "$DRY" = 1 ]; then
   exit 0
 fi
 
-rm -rf "$W"; mkdir -p "$W"; chown 1000:1000 "$W"
+rm -rf "$W"; mkdir -p -m 700 "$W/db"; chown 1000:1000 "$W" "$W/db"
 
 # 1. The small data files that exist.
 items=()
-for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor uploads photos friends; do
+for f in accounts users invites.json shares.json shared explore song-links.json usage.json metrics.json reports.jsonl monitor uploads photos friends support pay sessions legal; do
   [ -e "$V/$f" ] && items+=("$f")
 done
 # uploads/: listeners' song list (uploads.db) and covers; the songs are in Telegram.
-# photos/: profile photos; friends/: friend lists and requests.
-tar -C "$V" -cf "$W/data.tar" --exclude='monitor/*.tmp' --exclude='uploads/tmp' "${items[@]}"
+# photos/: profile photos; friends/: friend lists and requests; support/: chats.
+# shared/: accounts, invites, launch codes, sign-up requests, ended sessions.
+# pay/: orders, payments, prices; sessions/: devices; legal/: content reports.
+#
+# Databases are live (WAL): the container's own Node writes a consistent copy
+# of each to dbbak/db (x.dbcopy, x.db in the tar), and tar takes those instead
+# of the .db/-wal/-shm files.
+dbs=$(docker exec -i "$C" node --input-type=module - "${items[@]}" 2>&1 <<'JS'
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+const root = process.env.MP_SHARES || "/shares";
+let n = 0;
+for (const item of process.argv.slice(2)) {
+  if (!statSync(join(root, item)).isDirectory()) continue;
+  for (const f of readdirSync(join(root, item), { recursive: true })) {
+    if (!f.endsWith(".db") || !existsSync(join(root, item, f))) continue;
+    const out = join(root, "dbbak", "db", item, `${f}copy`);
+    mkdirSync(dirname(out), { recursive: true });
+    const db = new DatabaseSync(join(root, item, f), { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=30000; VACUUM INTO '${out.replaceAll("'", "''")}'`);
+    db.close();
+    n++;
+  }
+}
+console.log(`copied ${n}`);
+JS
+) || fail "database copy: ${dbs:0:300}"
+dbs=$(grep '^copied ' <<<"$dbs") || fail "database copy: no answer"
+say "databases: $dbs"
+
+# Receipt pictures after the payments database: every picture it names was
+# saved before it. Never more than fits (see RECEIPTS_MAX_MB).
+: > "$W/receipts"
+RECEIPTS_LEFT=0
+if [ "$RECEIPTS_MAX_MB" -gt 0 ] && [ -d "$V/pay-receipts" ]; then
+  room=$(( $(free_bytes) - MIN_FREE ))
+  max=$(( RECEIPTS_MAX_MB * 1024 * 1024 ))
+  [ "$room" -ge "$max" ] || max=$(( room > 0 ? room : 0 ))
+  find "$V/pay-receipts" -maxdepth 1 -type f -name 'r_*' ! -name '*.tmp' -printf '%T@ %s pay-receipts/%f\n' | sort -rn > "$W/receipts.all"
+  RECEIPTS_LEFT=$(awk -v max="$max" -v out="$W/receipts" '
+    { sum += $2; if (sum <= max) print $3 > out; else left++ } END { print left + 0 }' "$W/receipts.all")
+  say "receipts: $(wc -l < "$W/receipts") pictures, $RECEIPTS_LEFT left out"
+fi
+
 DATA=$W/data-$STAMP.tar.zst
-nice zstd -q -10 "$W/data.tar" -o "$DATA"
-rm -f "$W/data.tar"
+dbdirs=(); for f in "$W"/db/*; do [ -e "$f" ] && dbdirs+=("$(basename "$f")"); done
+# tar exit 1 = "file changed/removed as we read it" (listening logs grow): fine.
+trap - ERR; set +e
+{ tar -C "$V" --warning=no-file-changed -cf - --exclude='monitor/*.tmp' --exclude='uploads/tmp' \
+    --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.db-journal' --transform='s/\.dbcopy$/.db/' \
+    "${items[@]}" --files-from="$W/receipts" -C "$W/db" "${dbdirs[@]}"; rc=$?; [ $rc -le 1 ] || exit $rc; } \
+  | nice zstd -q -10 -o "$DATA"
+data_rc=("${PIPESTATUS[@]}")
+set -e; trap 'fail "step failed (line $LINENO): $BASH_COMMAND"' ERR
+for r in "${data_rc[@]}"; do [ "$r" = 0 ] || fail "data file: tar/zstd exit ${data_rc[*]}"; done
+rm -rf "$W/db" "$W/receipts" "$W/receipts.all"
 chown 1000:1000 "$DATA"
 
 # 2. The catalog, never written here: a read transaction in the container's
@@ -281,6 +342,7 @@ say "bl-store: $out"
 echo "$out" | grep -q '^stored ' || fail "copy to bl-store of $(basename "$DATA"): $out"
 rm -f "$DATA"
 
+[ "$RECEIPTS_LEFT" = 0 ] || fail "$RECEIPTS_LEFT oldest receipt pictures did not fit in the backup (limit $RECEIPTS_MAX_MB MB, or the disk is low); everything else is backed up"
 [ -z "$CAT_CANCEL" ] || [ "$CAT_SKIP_OK" = 1 ] || fail "$CAT_CANCEL (data file backed up)"
 
 # 4. The catalog backup bl-store makes itself: missing for 30 h or failed = a

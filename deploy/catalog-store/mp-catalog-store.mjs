@@ -198,6 +198,9 @@ export function createStore({ dbFile, key, outFile = dbFile.replace(/\.db$/, "")
   if (!key) throw new Error("STORE_PUSH_KEY missing");
   const db = new DatabaseSync(dbFile);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-${cacheKiB}; PRAGMA mmap_size=0; PRAGMA journal_size_limit=134217728;`);
+  // Home's migration v32: without the table the first blocked song would stop
+  // the push ("table blocked_songs missing here").
+  db.exec("CREATE TABLE IF NOT EXISTS blocked_songs (id TEXT PRIMARY KEY, reason TEXT, report_id TEXT, blocked_at INTEGER NOT NULL);");
   // origin "store": never pushes anything (changes applied from others aren't recorded), the outbox stays empty.
   const feed = new ChangeFeed({ db, outFile, origin: "store", keepMs: 864e5 });
   const search = keepSearchIndex(db, { sinceMs: ftsSinceMs, log });

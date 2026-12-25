@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
 import { Readable } from "node:stream";
 import { forwardHeaders, isHomeOnlyPath, proxyToHome } from "../src/home_routes.js";
 
@@ -59,4 +61,23 @@ test("proxy answers 502 when home is down", async () => {
   await proxyToHome({ fetchImpl: async () => { throw new Error("down"); }, homeUrl: "https://home", req, res, url: new URL("http://x/releases") });
   assert.equal(res.status, 502);
   assert.equal(res.chunks.toString(), '{"error":"home_unreachable"}');
+});
+
+test("a redirect from home is handed to the caller, never followed with the key", async () => {
+  let elsewhere = 0;
+  const other = http.createServer((q, r) => { elsewhere++; r.end("x"); }).listen(0, "127.0.0.1");
+  await once(other, "listening");
+  const to = `http://127.0.0.1:${other.address().port}/`;
+  const home = http.createServer((q, r) => { r.writeHead(302, { Location: to }); r.end(); }).listen(0, "127.0.0.1");
+  await once(home, "listening");
+  try {
+    const res = fakeRes();
+    await proxyToHome({ homeUrl: `http://127.0.0.1:${home.address().port}`, req: { method: "GET", headers: {} }, res, url: new URL("http://x/releases"), isMaster: false, ip: "1.2.3.4", proof: "k" });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.location, to);
+    assert.equal(elsewhere, 0);
+  } finally {
+    other.close();
+    home.close();
+  }
 });

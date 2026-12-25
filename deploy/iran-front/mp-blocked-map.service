@@ -1,0 +1,6 @@
+[Unit]
+Description=MiniPlayer: nginx map of the songs taken down
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/bin/mp-blocked-map

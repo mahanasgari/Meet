@@ -14,7 +14,6 @@ import { Uploads } from "./uploads.js";
 
 const ERRORS = {
   too_large: "That file is too big (60 MB at most).",
-  quota_songs: "You've reached 1,000 uploaded songs.",
   quota_bytes: "You've used your 5 GB of uploads.",
   not_audio: "That file isn't a song MiniPlayer can play.",
   too_short: "That file is too short to be a song.",
@@ -23,12 +22,18 @@ const ERRORS = {
   store_failed: "Couldn't save it right now. Try again in a minute.",
 };
 
+/** Shown as it is by every app version, under the refused file. */
+const quotaMessage = (max, planned) =>
+  `You've reached ${max.toLocaleString("en-US")} uploaded songs.${planned ? " Delete some to add more." : ""}`;
+
 /**
  * Handles one /uploads request ([uid]: the signed-in listener, from their
- * token; null for a master-token call without one). Always answers [res].
+ * token; null for a master-token call without one). [planSongs]: how many songs their plan
+ * holds, or null for the server's own maximum. Always answers [res].
  */
-export async function handleUploads({ req, res, url, uploads, archive, uid, readBody, sendJson }) {
+export async function handleUploads({ req, res, url, uploads, archive, uid, planSongs = null, readBody, sendJson }) {
   if (!uploads) return sendJson(res, 404, { error: "no_uploads" });
+  const maxSongs = planSongs ?? uploads.limits.maxSongs;
   const path = url.pathname;
   const id = String(url.searchParams.get("id") || "");
 
@@ -41,13 +46,14 @@ export async function handleUploads({ req, res, url, uploads, archive, uid, read
     return sendJson(res, 401, { error: "sign_in", message: "Sign in to upload songs." });
   }
 
-  if (req.method === "GET" && path === "/uploads") return sendJson(res, 200, uploads.list(uid));
+  if (req.method === "GET" && path === "/uploads") return sendJson(res, 200, uploads.list(uid, { maxSongs }));
 
   if (req.method === "POST" && path === "/uploads") {
     const length = Number(req.headers["content-length"]) || null;
     try {
       const out = await uploads.add(uid, req, {
         length,
+        maxSongs,
         filename: url.searchParams.get("name") || "",
         title: url.searchParams.get("title") ?? undefined,
         artist: url.searchParams.get("artist") ?? undefined,
@@ -57,7 +63,7 @@ export async function handleUploads({ req, res, url, uploads, archive, uid, read
     } catch (e) {
       const code = e.code || "failed";
       if (!e.code) console.error("[uploads] add:", e.message);
-      return sendJson(res, e.status || 500, { error: code, message: ERRORS[code] || "Upload failed." });
+      return sendJson(res, e.status || 500, { error: code, message: (code === "quota_songs" ? quotaMessage(maxSongs, planSongs != null) : ERRORS[code]) || "Upload failed." });
     }
   }
 

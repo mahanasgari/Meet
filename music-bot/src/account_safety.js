@@ -3,7 +3,8 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { issueUserToken, verifyAnyUserToken } from "./sessions.js";
+import { OLDER_ID } from "./device_sessions.js";
+import { issueUserToken, reissuedToken, verifyAnyUserToken } from "./sessions.js";
 
 /** How long after a Google sign-in a Google-only account may be deleted. */
 export const REAUTH_MS = 10 * 60_000;
@@ -15,7 +16,7 @@ export class FailureLimiter {
   }
 
   #key(name) {
-    return String(name || "").trim().toLowerCase().slice(0, 64);
+    return String(name || "").trim().toLowerCase().replace(/^@/, "").slice(0, 64);
   }
 
   #recent(key) {
@@ -95,8 +96,8 @@ export class AccountSafety {
    * [steps] extra per-user data to remove on deletion: [name, async (uid)].
    * [isMirror]: only home signs out or deletes.
    */
-  constructor({ sessionKey, legacyKey, signingKey = null, verifyKey = null, legacyOff = false, accounts, invites, signups = null, revocations, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
-    Object.assign(this, { sessionKey, legacyKey, signingKey, verifyKey, legacyOff, accounts, invites, signups, revocations, dataDir, steps, isMirror, log, now });
+  constructor({ sessionKey, legacyKey, signingKey = null, verifyKey = null, legacyOff = false, accounts, invites, signups = null, revocations, devices = null, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
+    Object.assign(this, { sessionKey, legacyKey, signingKey, verifyKey, legacyOff, accounts, invites, signups, revocations, devices, dataDir, steps, isMirror, log, now });
     this.limiter = new FailureLimiter({ now });
     this.googleLogins = new Map(); // sid -> when (ms): proof of a recent Google sign-in
   }
@@ -137,20 +138,29 @@ export class AccountSafety {
     return { uid };
   }
 
-  /** POST /account/session/upgrade | logout | logout-all | delete, for a checked user token. */
+  /**
+   * POST /account/session/upgrade | logout | logout-all | delete |
+   * devices/signout | devices/signout-others and GET /account/devices, for a
+   * checked user token.
+   */
   async route(sub, { session, token, body = {} }) {
     const reply = (status, b) => ({ status, body: b });
     if (!session) return reply(400, { error: "no_user" });
     if (sub === "session/upgrade") {
       if (!session.legacy) return reply(200, { token });
       if (!this.sessionKey && !this.signingKey) return reply(404, { error: "not_enabled" });
+      this.devices?.remove(session.uid, OLDER_ID);
       return reply(200, { token: this.issue(session.uid) });
     }
     if (this.isMirror) return reply(503, { error: "home_unreachable" });
     if (sub === "logout") {
-      if (session.sid) this.revocations.revoke(session.sid);
+      if (session.sid) {
+        this.revocations.revoke(session.sid);
+        this.devices?.remove(session.uid, session.sid);
+      }
       return reply(200, { ok: true });
     }
+    if (sub === "devices" || sub.startsWith("devices/")) return this.#devices(sub, session, body);
     if (sub === "logout-all") {
       this.#signOutEverywhere(session.uid);
       if (session.sid) this.revocations.revoke(session.sid); // issued this very second
@@ -163,6 +173,41 @@ export class AccountSafety {
       return (await this.deleteUser(session.uid))
         ? reply(200, { deleted: true })
         : reply(500, { error: "delete_incomplete" });
+    }
+    return reply(404, { error: "not_found" });
+  }
+
+  /** "Your devices": only the account's own session, only its own entries. */
+  #devices(sub, session, body) {
+    const reply = (status, b) => ({ status, body: b });
+    if (!this.devices) return reply(404, { error: "not_enabled" });
+    const { uid, sid } = session;
+    // An invite code without an account may be shared by several people.
+    if (!this.accounts.usernameOf(uid)) return reply(403, { error: "no_account" });
+    if (sub === "devices") return reply(200, { devices: this.devices.list(uid, session.legacy ? OLDER_ID : sid) });
+    if (sub === "devices/signout") {
+      const id = typeof body.id === "string" ? body.id : "";
+      if (id === sid) return reply(400, { error: "current_session" });
+      if (!/^[a-f0-9]{12}$/.test(id) || !this.devices.has(uid, id)) return reply(404, { error: "not_found" });
+      this.revocations.revoke(id);
+      this.signups?.dropTokens(uid);
+      this.devices.remove(uid, id);
+      return reply(200, { ok: true });
+    }
+    if (sub === "devices/signout-others") {
+      // Everything issued before now ends, sessions never seen here and old
+      // u1 tokens too; this one gets a new token for the same session.
+      const keys = { sessionKey: this.sessionKey, signingKey: this.signingKey, uid, now: this.now() };
+      const token = session.legacy ? (this.sessionKey || this.signingKey ? this.issue(uid) : null) : reissuedToken({ ...keys, sid });
+      if (!token) return reply(404, { error: "not_enabled" });
+      this.revocations.logoutAll(uid);
+      this.signups?.dropTokens(uid);
+      // Also those issued within this very second.
+      for (const other of this.devices.ids(uid, sid)) this.revocations.revoke(other);
+      this.devices.removeAll(uid, sid);
+      const fresh = verifyAnyUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, verifyKey: this.verifyKey, token, now: this.now() });
+      if (fresh) this.devices.seen(fresh);
+      return reply(200, { ok: true, token });
     }
     return reply(404, { error: "not_found" });
   }
@@ -198,6 +243,7 @@ export class AccountSafety {
   #signOutEverywhere(uid) {
     this.revocations.logoutAll(uid);
     this.signups?.dropTokens(uid); // an approved poll token gives logins too
+    this.devices?.removeAll(uid);
   }
 
   /** Everything of [uid], and the uid stays blocked. False when a step failed (safe to run again). */

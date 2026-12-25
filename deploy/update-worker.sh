@@ -3,7 +3,17 @@
 # (usage: ssh worker "bash -s" < deploy/update-worker.sh).
 set -e
 IMG=ghcr.io/mahanasgari/meet-music-bot:latest
+RUNNING=$(docker inspect music-bot -f '{{.Image}}')
 docker pull -q "$IMG" >/dev/null
+# To go back: the replaced image's address is in /root/music-bot.previous
+# (docker pull it, then the docker run line below with it). With room on the
+# disk it also stays here as music-bot:previous. A run that only changes env
+# keeps what was written before.
+if [ "$RUNNING" != "$(docker image inspect "$IMG" -f '{{.Id}}')" ]; then
+  docker image inspect "$RUNNING" -f '{{index .RepoDigests 0}}' > /root/music-bot.previous || true
+  if [ "$(df --output=avail -k / | tail -1)" -gt 3000000 ]; then docker tag "$RUNNING" music-bot:previous
+  else docker rmi music-bot:previous >/dev/null 2>&1 || true; fi
+fi
 MEM=$(docker inspect music-bot -f '{{.HostConfig.Memory}}')
 umask 077
 # Container env, plus any keys added to the env file by hand (file wins).
@@ -37,7 +47,7 @@ docker run -d --name music-bot --restart unless-stopped --memory "$MEM" \
   --env-file /root/music-bot.current.env -v music_shares:/shares "$IMG" >/dev/null
 sleep 8
 docker exec -u root music-bot sh -c 'mkdir -p /shares/users && chown -R node:node /shares'
-# The image just replaced is left untagged; each is ~1 GB and they filled
+# Older images are left untagged; each is ~1 GB and they filled
 # Germany's disk once (2026-10-29).
 docker image prune -f >/dev/null 2>&1 || true
 curl -s -m 5 127.0.0.1:4100/health; echo

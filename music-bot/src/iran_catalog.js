@@ -21,6 +21,7 @@ import {
   songMetaWithIsrc,
   trendingAnswer,
   wantedArchivedIds,
+  archivedAnswer,
 } from "./catalog_reads.js";
 
 const ANSWERED_BY = "iran-catalog";
@@ -121,7 +122,7 @@ export function createIranCatalog({
         return false;
       }
       if (revoked(session)) {
-        send(res, 401, { error: "unauthorized" });
+        send(res, 401, { error: "unauthorized", signedOut: true });
         return false;
       }
       req.mpUser = uid;
@@ -137,16 +138,17 @@ export function createIranCatalog({
       const ids = (Array.isArray(body.ids) ? body.ids : []).map((id) => String(id).replace(/^yt_/, ""));
       const want = wantedArchivedIds(ids);
       const stored = new Set(catalog.archivedIds(want));
-      send(res, 200, { ids: want.filter((id) => stored.has(id)) });
+      send(res, 200, archivedAnswer(catalog, want.filter((id) => stored.has(id)), want));
     },
     "GET /song/meta": (req, res, url) => {
       const id = songId(url);
-      const meta = YT_ID.test(id) ? songMetaWithIsrc(catalog.lookup(id), catalog, id) : null;
+      const meta = YT_ID.test(id) ? catalog.blocked.mark(songMetaWithIsrc(catalog.lookup(id), catalog, id), id) : null;
       send(res, meta ? 200 : 404, meta || { error: "not_found" });
     },
     "GET /lyrics/song": (req, res, url) => {
       const id = songId(url);
       if (!YT_ID.test(id)) return send(res, 400, { error: "invalid_params" });
+      if (catalog.blocked.has(id)) return send(res, 451, { error: "unavailable" });
       const mine = req.mpUser ? catalog.timing.mine(id, req.mpUser) : null;
       const found = lyricsSongBody(mine, mine ? null : catalog.lyricsGet(id));
       if (!found) return send(res, 404, { error: "no_lyrics" });
@@ -158,20 +160,21 @@ export function createIranCatalog({
       // Home counts the owner's secret as its heaviest listener (the
       // recommender knows who): only matters once the song has votes.
       if (!req.mpUser && Object.keys(catalog.moodVotes(id).counts).length) return NOT_HERE;
-      send(res, 200, songInfoAnswer(catalog, id, () => req.mpUser || null));
+      send(res, 200, catalog.blocked.mark(songInfoAnswer(catalog, id, () => req.mpUser || null), id));
     },
     "GET /artists/search": (req, res, url) => {
       send(res, 200, catalog.artistsByAlias(String(url.searchParams.get("q") || "").slice(0, 100)));
     },
     "GET /search/smart": (req, res, url) => {
       if (!searchIndexCurrent(catalog)) return NOT_HERE;
-      send(res, 200, smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30));
+      send(res, 200, catalog.blocked.hide(smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30)));
     },
     "GET /mood/songs": (req, res, url) => {
-      send(res, ...moodSongsAnswer(catalog, url));
+      const [status, body] = moodSongsAnswer(catalog, url);
+      send(res, status, catalog.blocked.hide(body));
     },
     "GET /discover/trending": (req, res, url) => {
-      send(res, 200, trendingAnswer(catalog, discoverParams(url)));
+      send(res, 200, catalog.blocked.hide(trendingAnswer(catalog, discoverParams(url))));
     },
   };
 
@@ -189,13 +192,13 @@ export function createIranCatalog({
     Object.assign(routes, {
       "GET /song/related": (req, res, url) => {
         const uid = req.mpUser || (isMaster(req) ? ownerUid() : null);
-        send(res, 200, songRelated(catalog, recommender, url.searchParams.get("id"), uid));
+        send(res, 200, catalog.blocked.hide(songRelated(catalog, recommender, url.searchParams.get("id"), uid)));
       },
       "GET /recommend": (req, res, url) => {
-        send(res, 200, recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMaster(req), ownerUid }));
+        send(res, 200, catalog.blocked.hide(recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMaster(req), ownerUid })));
       },
       "GET /recommend/similar": (req, res, url) => {
-        send(res, 200, recommendSimilarAnswer(recommender, url));
+        send(res, 200, catalog.blocked.hide(recommendSimilarAnswer(recommender, url)));
       },
     });
   }

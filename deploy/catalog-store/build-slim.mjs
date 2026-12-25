@@ -24,6 +24,8 @@ export const SLIM_TABLES = [
   "lb_artist_similar", "lastfm_artists", "mb_artists", "mb_recordings", "song_info",
   // song pages answered by the Iran catalog too
   "lyric_timing",
+  // songs taken down: hidden there too
+  "blocked_songs",
 ];
 
 /** CREATE statement [sql] for schema [schema] ("CREATE TABLE x" -> "CREATE TABLE slim.x"). */

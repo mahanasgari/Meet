@@ -1,0 +1,29 @@
+// Loaded before src/index.js (node --import) by test/real_server.mjs: the
+// packages the tests don't install are stand-ins, and nothing leaves this
+// computer. Google's two addresses are answered here with the test's key.
+import { registerHooks } from "node:module";
+
+const NAMES = [
+  "AccessToken", "AudioFrame", "AudioSource", "LocalAudioTrack", "Room", "RoomEvent", "TrackPublishOptions", "TrackSource",
+  "TelegramClient", "StringSession", "Api",
+];
+const stand = `data:text/javascript,${encodeURIComponent(
+  `const Any = class { constructor() { return new Proxy(function () {}, { get: (t, k) => (k === "then" ? undefined : async () => { throw new Error("offline"); }) }); } };
+${NAMES.map((n) => `export const ${n} = Any;`).join("\n")}
+export const dispose = async () => {};
+export default Any;`,
+)}`;
+registerHooks({
+  resolve: (name, ctx, next) =>
+    /^(@livekit\/|livekit-server-sdk|telegram(\/|$)|big-integer)/.test(name) ? { url: stand, shortCircuit: true } : next(name, ctx),
+});
+
+const real = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === "string" ? input : (input.url ?? input.href));
+  if (url.hostname === "127.0.0.1") return real(input, init);
+  if (url.href === "https://www.googleapis.com/oauth2/v3/certs") return Response.json({ keys: [JSON.parse(process.env.TEST_GOOGLE_JWK)] });
+  // The desktop exchange: the test's "code" is the ID token itself.
+  if (url.href === "https://oauth2.googleapis.com/token") return Response.json({ id_token: new URLSearchParams(init.body).get("code") });
+  throw new Error(`offline: ${url.hostname}`);
+};

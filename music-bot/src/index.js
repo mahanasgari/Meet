@@ -17,7 +17,7 @@ import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
 import { discoverNew } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
-import { corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
+import { clientIp, corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
 import { discoverParams, lyricsSongBody, moodSongsAnswer, recommendAnswer, recommendSimilarAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
 import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
@@ -1726,7 +1726,7 @@ const APP_CERTS = (process.env.ANDROID_CERT_SHA256 || "bdfecdbc85796c068a5481f86
 // requests): 120 requests per 10 minutes.
 const songLinkHits = new Map();
 function songLinkAllowed(req) {
-  const ip = String(req.headers["x-real-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  const ip = clientIp(req);
   const now = Date.now();
   let h = songLinkHits.get(ip);
   if (!h || now - h.since > 10 * 60_000) {
@@ -2564,8 +2564,6 @@ function requireApiToken(req, res, { optional = false } = {}) {
   return false;
 }
 
-const clientIp = (req) =>
-  String(req.headers["x-real-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
 
 /** Hosts that need yt-dlp (page URLs, not raw media files). */
 const EXTRACTOR_HOST_RE =
@@ -4525,7 +4523,7 @@ const lyricsCache = new Map();
 /** Counts every request for the dashboard (time to first byte, errors). */
 function trackRequest(req, res, url) {
   const route = routeKey(url.pathname);
-  const ip = String(req.headers["x-real-ip"] || req.socket.remoteAddress || "");
+  const ip = clientIp(req);
   if (req.method === "GET" && route === "update-check") metrics.updateCheck(ip);
   if (req.method === "GET" && route === "app-download" && !/^bytes=[1-9]/.test(req.headers.range || "")) {
     metrics.download(url.pathname.slice("/app/files/".length).slice(0, 120), ip);
@@ -5123,7 +5121,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "POST" && url.pathname === "/invite/redeem") {
-      const ip = String(req.headers["x-real-ip"] || req.socket.remoteAddress || "");
+      const ip = clientIp(req);
       if (!redeemLimiter.hit(ip)) {
         sendJson(res, 429, { error: "too_many_attempts" });
         return;
@@ -6668,7 +6666,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "bad_request" });
         return;
       }
-      const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "");
+      const ip = clientIp(req);
       let stored = 0;
       for (const r of body.reports.slice(0, 20)) {
         if (errorReports.add(r, { uid: req.mpUser || null, ip })) stored++;

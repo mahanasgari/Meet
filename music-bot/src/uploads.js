@@ -24,6 +24,10 @@ export const UPLOAD_LIMITS = {
 
 // Kept as they are; anything else (flac, wav, alac, aiff...) becomes AAC 256k.
 const KEEP_CODECS = new Set(["mp3", "aac", "opus", "vorbis"]);
+// A listener's file is read only as an audio file: never as a playlist or
+// list of other files (HLS, ffconcat...), which make ffmpeg open other paths
+// or addresses from inside the server.
+export const AUDIO_FORMATS = ["-format_whitelist", "mov,mp3,flac,ogg,wav,matroska,aac,asf,aiff,caf,w64,ape,wv,tta,amr,mpc,mpc8,dsf,au"];
 const ID = /^up_[a-f0-9]{12}$/;
 
 const clean = (s, max = 200) => {
@@ -272,7 +276,7 @@ export class Uploads {
       let hasArt = false;
       const art = join(tmp, "art.jpg");
       if (probe.streams.some((s) => s.codec_type === "video")) {
-        hasArt = await run(this.ffmpeg, ["-v", "error", "-y", "-i", src, "-an", "-frames:v", "1",
+        hasArt = await run(this.ffmpeg, ["-v", "error", "-y", ...AUDIO_FORMATS, "-i", src, "-an", "-frames:v", "1",
           "-vf", "scale=600:600:force_original_aspect_ratio=decrease", "-q:v", "3", art]).then(() => existsSync(art), () => false);
       }
       if (other) {
@@ -283,7 +287,7 @@ export class Uploads {
         let mime = null;
         if (!KEEP_CODECS.has(codec)) {
           file = join(tmp, "out.m4a");
-          await run(this.ffmpeg, ["-v", "error", "-y", "-i", src, "-vn", "-map_metadata", "-1", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", file], { timeoutMs: 600_000 });
+          await run(this.ffmpeg, ["-v", "error", "-y", ...AUDIO_FORMATS, "-i", src, "-vn", "-map_metadata", "-1", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", file], { timeoutMs: 600_000 });
           codec = "aac";
           mime = "audio/mp4";
         }
@@ -360,7 +364,7 @@ export class Uploads {
   }
 
   async #probe(path) {
-    const out = await run(this.ffprobe, ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path], { timeoutMs: 30_000 });
+    const out = await run(this.ffprobe, ["-v", "error", ...AUDIO_FORMATS, "-print_format", "json", "-show_format", "-show_streams", path], { timeoutMs: 30_000 });
     return JSON.parse(out);
   }
 

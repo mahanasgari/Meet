@@ -198,6 +198,11 @@ export class InviteStore {
    * Disabled invites: returns the entry without counting (callers check .disabled).
    * Single-use: refused once redeemed >= maxRedeems (atomic in-process).
    */
+  /** The entry for [code] without counting a redeem, or null. */
+  peek(code) {
+    return this.data.invites[normalizeCode(code)] || null;
+  }
+
   redeem(code) {
     if (this.registrationMode() === "disabled") return null;
     const key = normalizeCode(code);

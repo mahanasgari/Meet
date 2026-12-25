@@ -194,7 +194,7 @@ async function main() {
     return;
   }
   const { StoreReads } = await import("./store_reads.js");
-  const store = new StoreReads({ url: process.env.STORE_READ_URL, token: process.env.MUSIC_API_TOKEN, timeoutMs: 15_000 });
+  const store = new StoreReads({ url: process.env.STORE_READ_URL, token: process.env.SERVER_KEY || process.env.MUSIC_API_TOKEN, timeoutMs: 15_000 });
   const check = async (ids) => {
     for (const id of ids) {
       const r = await store.song("/song/meta", id);

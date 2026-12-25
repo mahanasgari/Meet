@@ -160,8 +160,14 @@ export function googleSignIn({ verified, inviteCode, accounts, invites, signups,
       return { status: 202, body: { pending: true, request: token, email: request.email, name: request.name } };
     }
     if (mode === "invite_only") {
+      // An invite whose uid already has an account is that person's: using
+      // it here would attach the caller's Google account to theirs (admin
+      // invites can be redeemed again and again). Checked before redeeming.
+      const known = inviteCode ? invites.peek?.(inviteCode) : null;
+      if (known && accounts.usernameOf(known.uid)) return fail(403, "invite_used");
       const entry = inviteCode ? invites.redeem(inviteCode) : null;
       if (!entry) return fail(403, "invite_required");
+      if (entry.disabled) return fail(403, "blocked");
       uidForNew = entry.uid;
     } else {
       uidForNew = randomBytes(6).toString("hex");

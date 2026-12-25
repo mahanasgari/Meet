@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, renameSync, rmSync, readFileSync, mkdirSync, appendFileSync, statSync, createReadStream, readdirSync, statfsSync, existsSync, createWriteStream } from "node:fs";
 import { cpus, freemem, loadavg, tmpdir, totalmem, uptime as osUptime } from "node:os";
 import { join as joinPath } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { createGzip, gzipSync, gunzipSync } from "node:zlib";
 import { AccessToken } from "livekit-server-sdk";
 import { buildWeeklyChart } from "./charts.js";
@@ -58,7 +58,9 @@ import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
-import { Revocations, renewedToken, verifyAnyUserToken } from "./sessions.js";
+import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
+import { ServerAuth, outgoingServerToken, serverCaller } from "./server_keys.js";
+import { imgProxyAllowed, imgProxyType, isPublicHttpUrl } from "./url_guard.js";
 import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
 import { SignupStore, googleSignIn, pollSignup } from "./signups.js";
 import { CODE_ROUTES, VerifyService } from "./verify_codes.js";
@@ -139,7 +141,6 @@ const YTDLP_BROWSER = process.env.YTDLP_BROWSER || "";
  * Shared secret for MiniPlayer / external clients hitting /search and /audio.
  * Room control endpoints stay on the Docker network and do not need this.
  */
-const MUSIC_API_TOKEN = process.env.MUSIC_API_TOKEN || "";
 
 /** Optional outbound proxy for yt-dlp (e.g. Cloudflare WARP on a worker
  * whose own IP YouTube asks to sign in). */
@@ -237,6 +238,22 @@ const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 // Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
 const SESSION_KEY = process.env.SESSION_KEY || "";
+// u3 tokens (sessions.js): home signs with the private key, every server
+// checks with the public one. Unset: u2 as before.
+const { signingKey: SESSION_SIGNING_KEY, verifyKey: SESSION_VERIFY_KEY } = sessionKeyPair({
+  signing: process.env.SESSION_SIGNING_KEY || "",
+  verify: process.env.SESSION_VERIFY_KEY || "",
+});
+// Old u1 tokens are checked with this (the shared MUSIC_API_TOKEN unless
+// set); LEGACY_TOKENS=0 refuses them once every app has moved to u2/u3.
+const LEGACY_USER_KEY = process.env.LEGACY_USER_KEY || process.env.MUSIC_API_TOKEN || "";
+const LEGACY_TOKENS_OFF = process.env.LEGACY_TOKENS === "0";
+// Who may call this server as a server, and for what (server_keys.js).
+const serverAuth = ServerAuth.fromEnv(process.env);
+// The key this server sends to the others (SERVER_KEY, else MUSIC_API_TOKEN).
+const SERVER_TOKEN = outgoingServerToken(process.env);
+// Listeners still on u1 tokens (when it reaches 0, LEGACY_TOKENS=0 is safe): uid -> last seen.
+const legacySeen = new Map();
 // Signed-out sessions fetched from home (mirrors) and the synced store (set
 // with sharedDocs below).
 let revocations = new Revocations();
@@ -325,7 +342,7 @@ function ytSelfTest() {
     metrics.ytTest(ok, Date.now() - t0, ok ? "" : err.trim().split("\n").pop() || `exit ${code}`);
   });
 }
-if (MUSIC_API_TOKEN) {
+if (SERVER_TOKEN) {
   setTimeout(ytSelfTest, 60_000).unref();
   setInterval(ytSelfTest, 15 * 60_000).unref();
 }
@@ -345,6 +362,17 @@ function serverStats() {
     storePush: storePushStatus(),
     storeReads: storeReads?.stats ?? null,
     usersPush: usersPush?.status() ?? null,
+    // Key rollout (server_keys.js): listeners seen with an old u1 token in
+    // the last 7 days (0 for a while: LEGACY_TOKENS=0 is safe) and how
+    // this server checks keys.
+    auth: {
+      legacyUsers7d: [...legacySeen.values()].filter((t) => Date.now() - t < 7 * 86_400_000).length,
+      serverKeys: serverAuth.byHash.size,
+      masterAccepted: Boolean(serverAuth.master),
+      u3: Boolean(SESSION_VERIFY_KEY),
+      u3Signing: Boolean(SESSION_SIGNING_KEY),
+      legacyOff: LEGACY_TOKENS_OFF,
+    },
     server: {
       startedAt,
       uptimeS: Math.round(process.uptime()),
@@ -371,10 +399,10 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || "https://music.cloudproducts.ir/ex
 let tgBot = null;
 const notifyTelegram = (text) => (tgBot ? tgBot.notify(text) : Promise.resolve(false));
 const monitor =
-  !HOME_URL && MUSIC_API_TOKEN && process.env.MONITOR !== "0"
+  !HOME_URL && SERVER_TOKEN && process.env.MONITOR !== "0"
     ? new Monitor({
         dir: joinPath(SHARES, "monitor"),
-        token: MUSIC_API_TOKEN,
+        token: SERVER_TOKEN,
         localStats: serverStats,
         notify: notifyTelegram,
         targets: () => {
@@ -643,8 +671,8 @@ const storePush = catalogFeed && SYNC_ORIGIN === "home" ? startStorePush({ feed:
 // The listener files (skips, likes) too, for the recommender in Iran.
 const usersPush = storePush ? startUsersPush({ dir: joinPath(SHARES, "users") }) : null;
 // Songs home no longer keeps are read from the store's full copy (thinning).
-const storeReads = catalog && process.env.STORE_READ_URL && MUSIC_API_TOKEN
-  ? new StoreReads({ url: process.env.STORE_READ_URL, token: MUSIC_API_TOKEN })
+const storeReads = catalog && process.env.STORE_READ_URL && SERVER_TOKEN
+  ? new StoreReads({ url: process.env.STORE_READ_URL, token: SERVER_TOKEN })
   : null;
 // A consistent copy for the nightly backup (the live file is in WAL mode).
 // VACUUM INTO takes minutes on home's disk: on a worker thread with its own
@@ -755,7 +783,7 @@ if (smallFeeds.size && SYNC_PEERS.length) {
     pullingSmall = true;
     try {
       for (const [name, { feed, after }] of smallFeeds) {
-        const r = await pullOnce(feed, SYNC_PEERS, { token: MUSIC_API_TOKEN, name, onApplied: () => after?.() });
+        const r = await pullOnce(feed, SYNC_PEERS, { token: SERVER_TOKEN, name, onApplied: () => after?.() });
         syncState[name] = r;
         logSyncErrors(name, r);
       }
@@ -774,7 +802,7 @@ if (catalogFeed && SYNC_PEERS.length) {
     if (pulling) return;
     pulling = true;
     try {
-      syncState.last = await pullOnce(catalogFeed, SYNC_PEERS, { token: MUSIC_API_TOKEN, onApplied: (o, rows) => storePush?.relay(o, rows) });
+      syncState.last = await pullOnce(catalogFeed, SYNC_PEERS, { token: SERVER_TOKEN, onApplied: (o, rows) => storePush?.relay(o, rows) });
       syncState.at = Date.now();
       logSyncErrors("catalog", syncState.last);
     } finally {
@@ -815,14 +843,14 @@ const baleStore = BALE_ON
 const archive = ARCHIVE_ON
   ? new Archive({
       serverId: process.env.ARCHIVE_SERVER_ID || (HOME_URL ? "worker" : "home"),
-      home: new HomeLink({ catalog, replica, homeUrl: HOME_URL, token: MUSIC_API_TOKEN, peers: healthyPeers }),
+      home: new HomeLink({ catalog, replica, homeUrl: HOME_URL, token: SERVER_TOKEN, peers: healthyPeers }),
       tg: makeTgStore(),
       bale: baleStore,
       cache: new DiskCache(joinPath(SHARES, "archive", "cache"), {
         maxBytes: (Number(process.env.ARCHIVE_CACHE_GB) || 3) * 1024 ** 3,
       }),
       dir: joinPath(SHARES, "archive"),
-      token: MUSIC_API_TOKEN,
+      token: SERVER_TOKEN,
       ytdlpBin: YTDLP_BIN,
       ffmpegBin: FFMPEG_BIN,
       ytdlpArgs: () => [...ytdlpNetArgs(), ...ytdlpCookieArgs()],
@@ -972,7 +1000,7 @@ if (catalog) {
         const r = await fetch(`${base}/ytm/${path}`, {
           method: "POST",
           // X-MP-Crawl: not a listener, so the page's songs aren't queued as "interest".
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${MUSIC_API_TOKEN}`, "X-MP-Hop": "1", "X-MP-Crawl": "1" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVER_TOKEN}`, "X-MP-Hop": "1", "X-MP-Crawl": "1" },
           body: JSON.stringify({ context: { client: { clientName: "WEB_REMIX", clientVersion: "1.20250101.01.00", hl: "en" } }, ...body }),
           signal: AbortSignal.timeout(30_000),
         });
@@ -1003,7 +1031,7 @@ if (catalog) {
     }
     // Peers join once we know which URL is this server itself (it answers
     // with X-MP-Answered-By = its sync origin) and that they answer.
-    if (MUSIC_API_TOKEN) {
+    if (SERVER_TOKEN) {
       setTimeout(async () => {
         const lanes = [];
         for (const p of crawlPeers) {
@@ -1265,7 +1293,7 @@ if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL) {
   const fetchHome = async () => {
     try {
       const r = await fetch(`${HOME_URL.replace(/\/+$/, "")}/browse/songs/data`, {
-        headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
+        headers: { Authorization: `Bearer ${SERVER_TOKEN}` },
         signal: AbortSignal.timeout(60_000),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1371,7 +1399,7 @@ async function artistBoard(kind) {
   if (HOME_URL) {
     try {
       const r = await fetch(`${HOME_URL}/onboarding/artists?kind=${kind}`, {
-        headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
+        headers: { Authorization: `Bearer ${SERVER_TOKEN}` },
         signal: AbortSignal.timeout(8000),
       });
       if (r.ok) body = await r.json();
@@ -1399,7 +1427,7 @@ async function faNewList() {
   if (faNew && Date.now() - faNew.at < 3600_000) return faNew.list;
   try {
     const r = await fetch(`${HOME_URL}/discover/new?lang=fa&limit=80`, {
-      headers: { Authorization: `Bearer ${MUSIC_API_TOKEN}` },
+      headers: { Authorization: `Bearer ${SERVER_TOKEN}` },
       signal: AbortSignal.timeout(8000),
     });
     const j = r.ok ? await r.json() : null;
@@ -1466,7 +1494,10 @@ const friends = profilePhotos
   : null;
 const safety = new AccountSafety({
   sessionKey: SESSION_KEY,
-  legacyKey: process.env.MUSIC_API_TOKEN || "",
+  legacyKey: LEGACY_USER_KEY,
+  signingKey: SESSION_SIGNING_KEY,
+  verifyKey: SESSION_VERIFY_KEY,
+  legacyOff: LEGACY_TOKENS_OFF,
   accounts,
   invites,
   signups,
@@ -2397,9 +2428,14 @@ function dashboardData(days) {
   return data;
 }
 
-/** True for the server's own secret (admin / owner). */
+/** Does the request carry a server key with [scope] (server_keys.js)? */
+function serverHas(req, scope) {
+  return serverAuth.has(extractBearerOrHeader(req), scope);
+}
+
+/** The owner's / admin's key (MUSIC_API_TOKEN until MASTER_TOKEN_OFF=1, or a key with "admin"). */
 function isMasterToken(req) {
-  return Boolean(MUSIC_API_TOKEN) && extractBearerOrHeader(req) === MUSIC_API_TOKEN;
+  return serverHas(req, "admin");
 }
 
 const RENEW_PATHS = /^(?:\/extractor)?\/(account\/(me|data|history|invites)|sync\/(events|user)|connect\/(poll|send)|reports)$/;
@@ -2409,23 +2445,30 @@ const RENEW_PATHS = /^(?:\/extractor)?\/(account\/(me|data|history|invites)|sync
  * [optional], missing token is allowed (in-compose Meet app).
  */
 function requireApiToken(req, res, { optional = false } = {}) {
-  if (!MUSIC_API_TOKEN) return true;
+  if (!serverAuth.configured) return true;
   const got = extractBearerOrHeader(req);
-  if (got === MUSIC_API_TOKEN) {
-    // A peer server handing over a friend's request says whose it is.
-    const who = String(req.headers["x-mp-user"] || "");
-    if (/^[a-f0-9]{12}$/.test(who)) req.mpUser = who;
+  // A peer server handing over a friend's request says whose it is (X-MP-User).
+  const server = serverCaller(serverAuth, got, req.headers["x-mp-user"]);
+  if (server) {
+    if (server.mpUser) req.mpUser = server.mpUser;
+    req.mpServer = server.id;
     return true;
   }
   if (optional && !got) return true;
-  const session = verifyAnyUserToken({ sessionKey: SESSION_KEY, legacyKey: MUSIC_API_TOKEN, token: got });
+  const session = verifyAnyUserToken({
+    sessionKey: SESSION_KEY,
+    legacyKey: LEGACY_USER_KEY,
+    verifyKey: SESSION_VERIFY_KEY,
+    legacyOff: LEGACY_TOKENS_OFF,
+    token: got,
+  });
   if (session) {
     const { uid } = session;
     if (isBlocked(uid)) {
       sendJson(res, 403, { error: "blocked" });
       return false;
     }
-    if (revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY) })) {
+    if (revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) })) {
       sendJson(res, 401, { error: "unauthorized" });
       return false;
     }
@@ -2434,13 +2477,17 @@ function requireApiToken(req, res, { optional = false } = {}) {
       return false;
     }
     usage.touch(uid, new Date(), String(req.url || "").split("?")[0]);
+    if (session.legacy) {
+      if (legacySeen.size > 50_000) legacySeen.clear();
+      legacySeen.set(uid, Date.now());
+    }
     req.mpUser = uid;
     req.mpSession = session;
     // Sliding renewal. Only home (a mirror may not have heard of a sign-out
     // yet) and only where no shared cache keeps the answer (the Iran front
     // caches many reads for everyone, headers included).
     if (!HOME_URL && RENEW_PATHS.test(String(req.url || "").split("?")[0])) {
-      const fresh = renewedToken({ sessionKey: SESSION_KEY, session });
+      const fresh = renewedToken({ sessionKey: SESSION_KEY, signingKey: SESSION_SIGNING_KEY, session });
       if (fresh) res.setHeader("X-MP-New-Token", fresh);
     }
     return true;
@@ -2491,6 +2538,19 @@ function requireEnv(name) {
 
 function isValidRoomId(value) {
   return typeof value === "string" && /^[a-z0-9]{8,40}$/.test(value);
+}
+
+/**
+ * Headers for another site's answer passed on from this address (lyrics
+ * hosts): never as a page here (the web app shares this address), only data.
+ */
+function relayedHeaders(type) {
+  const t = String(type || "");
+  return {
+    "Content-Type": /html|javascript|ecmascript/i.test(t) ? "text/plain; charset=utf-8" : t,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+  };
 }
 
 function isAllowedMediaUrl(value) {
@@ -3817,7 +3877,7 @@ function shareCode() {
   let code;
   do {
     code = "";
-    for (let i = 0; i < 6; i++) code += alphabet[Math.floor(Math.random() * alphabet.length)];
+    for (let i = 0; i < 6; i++) code += alphabet[randomInt(alphabet.length)];
   } while (shares.has(code));
   return code;
 }
@@ -3947,7 +4007,7 @@ function randomRoomId(len = 8) {
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
   let out = "";
   for (let i = 0; i < len; i++) {
-    out += alphabet[Math.floor(Math.random() * alphabet.length)];
+    out += alphabet[randomInt(alphabet.length)]; // crypto: a room id is its only key
   }
   return out;
 }
@@ -4477,6 +4537,11 @@ function serveWebApp(req, res, rawPath) {
     "Cache-Control": "no-cache",
     ETag: etag,
     Vary: "Accept-Encoding",
+    // The web app keeps the listener's login: no other site may frame it,
+    // files are only what their type says, and no address leaks to others.
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    ...(ext === "html" ? { "X-Frame-Options": "SAMEORIGIN", "Content-Security-Policy": "frame-ancestors 'self'; object-src 'none'; base-uri 'self'" } : {}),
   };
   if (req.headers["if-none-match"] === etag) {
     res.writeHead(304, headers);
@@ -4613,7 +4678,8 @@ const server = http.createServer(async (req, res) => {
         req,
         res,
         url,
-        isMaster: isMasterToken(req),
+        // X-MP-User is passed on only for a server key allowed to say it.
+        isMaster: serverHas(req, "user"),
         ip: clientIp(req),
         fallback: local,
         timeoutMs: local ? 12_000 : url.pathname === "/uploads" ? 300_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
@@ -4638,7 +4704,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         extractor: "yt-dlp",
-        publicApi: Boolean(MUSIC_API_TOKEN),
+        publicApi: serverAuth.configured,
         jamRooms: jamSessions.size,
       });
       return;
@@ -4978,6 +5044,15 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const body = await readBody(req, 2_000).catch(() => ({}));
+      // An invite whose person has since made an account (username, Google,
+      // phone) no longer logs in by itself: the code was a bearer key to the
+      // account for anyone who ever saw it (admin invites never run out).
+      // They sign in to the account instead. INVITE_REDEEM_ACCOUNTS=1: as before.
+      const peeked = invites.peek(body.code);
+      if (peeked && !peeked.disabled && accounts?.usernameOf(peeked.uid) && process.env.INVITE_REDEEM_ACCOUNTS !== "1") {
+        sendJson(res, 409, { error: "has_account" });
+        return;
+      }
       const entry = invites.redeem(body.code);
       if (!entry) {
         sendJson(res, 404, { error: "invalid_code" });
@@ -5511,7 +5586,7 @@ const server = http.createServer(async (req, res) => {
     // fetch the stored audio and post results. Same credential as the archive
     // workers (MUSIC_API_TOKEN).
     if (url.pathname.startsWith("/analysis/")) {
-      await handleAnalysis({ req, res, url, catalog, archive, isMaster: isMasterToken(req), readBody, sendJson });
+      await handleAnalysis({ req, res, url, catalog, archive, isMaster: serverHas(req, "analysis"), readBody, sendJson });
       return;
     }
 
@@ -5524,13 +5599,13 @@ const server = http.createServer(async (req, res) => {
 
     // --- The Iran storage server filling its song cache (own key, PREFILL_KEY).
     if (url.pathname.startsWith("/prefill/")) {
-      await handlePrefill({ req, res, url, catalog, archive, key: process.env.PREFILL_KEY || "", isMaster: isMasterToken(req), sendJson });
+      await handlePrefill({ req, res, url, catalog, archive, key: process.env.PREFILL_KEY || "", isMaster: serverHas(req, "prefill"), sendJson });
       return;
     }
 
     // --- Song archive: what the other servers ask the home server.
     if (req.method === "POST" && url.pathname.startsWith("/archive/")) {
-      if (!isMasterToken(req)) {
+      if (!serverHas(req, "archive")) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -5579,7 +5654,7 @@ const server = http.createServer(async (req, res) => {
     // own changes after ?since=, and where it stands.
     const smallSync = /^\/sync\/([a-z]+)\/(changes|status)$/.exec(url.pathname);
     if (req.method === "GET" && smallSync && smallFeeds.has(smallSync[1])) {
-      if (!isMasterToken(req)) {
+      if (!serverHas(req, "sync")) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -5600,7 +5675,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && /^\/sync\/catalog\/(changes|status|snapshot)$/.test(url.pathname)) {
-      if (!isMasterToken(req)) {
+      if (!serverHas(req, "sync")) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -5935,7 +6010,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/admin/catalog-rowids") {
-      if (!isMasterToken(req)) {
+      // Also the store's check against home (deploy/catalog-store/verify.sh): a sync key will do.
+      if (!isMasterToken(req) && !serverHas(req, "sync")) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -5943,7 +6019,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/admin/stats") {
-      if (!isMasterToken(req)) {
+      if (!isMasterToken(req) && !serverHas(req, "monitor")) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -6858,7 +6934,7 @@ const server = http.createServer(async (req, res) => {
     ) {
       if (!requireApiToken(req, res)) return;
       try {
-        const headers = { Authorization: `Bearer ${MUSIC_API_TOKEN}`, "X-MP-Hop": "1" };
+        const headers = { Authorization: `Bearer ${SERVER_TOKEN}`, "X-MP-Hop": "1" };
         for (const [k, v] of Object.entries(req.headers)) {
           if (/^(x-yt-|x-goog-|x-youtube-|content-type$|accept-encoding$)/i.test(k) && typeof v === "string") headers[k] = v;
         }
@@ -7146,25 +7222,33 @@ const server = http.createServer(async (req, res) => {
       } catch {
         target = null;
       }
-      if (
-        !target ||
-        target.protocol !== "https:" ||
-        !/(^|\.)(googleusercontent\.com|ggpht\.com|ytimg\.com)$/.test(target.hostname)
-      ) {
+      if (!imgProxyAllowed(target)) {
         sendJson(res, 400, { error: "invalid_url" });
         return;
       }
       try {
         const r = await fetch(target, { signal: AbortSignal.timeout(10_000) });
         if (!r.ok) {
-          sendJson(res, r.status, { error: "img_failed" });
+          sendJson(res, r.status >= 400 && r.status < 600 ? r.status : 502, { error: "img_failed" });
+          return;
+        }
+        // Pictures only: googleusercontent.com also serves pages people make
+        // (Apps Script, Sites). Passed on as they came, one would run on this
+        // site's address, where the web app keeps listeners' logins.
+        const type = imgProxyType(r.headers.get("content-type"));
+        if (!type || (r.url && !imgProxyAllowed(new URL(r.url)))) {
+          r.body?.cancel().catch(() => {});
+          sendJson(res, 415, { error: "not_an_image" });
           return;
         }
         const buf = Buffer.from(await r.arrayBuffer());
         res.writeHead(200, {
-          "Content-Type": r.headers.get("content-type") || "image/jpeg",
+          "Content-Type": type,
           "Content-Length": buf.length,
           "Cache-Control": "public, max-age=604800",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+          "Content-Disposition": "inline",
         });
         res.end(buf);
       } catch {
@@ -7195,7 +7279,7 @@ const server = http.createServer(async (req, res) => {
       const cacheKey = upstream.toString();
       const hit = lyricsCache.get(cacheKey);
       if (hit && Date.now() - hit.at < LYRICS_CACHE_MS) {
-        res.writeHead(hit.status, { "Content-Type": hit.type });
+        res.writeHead(hit.status, relayedHeaders(hit.type));
         res.end(hit.body);
         return;
       }
@@ -7238,9 +7322,7 @@ const server = http.createServer(async (req, res) => {
             lyricsCache.delete(lyricsCache.keys().next().value);
           }
         }
-        res.writeHead(r.status, {
-          "Content-Type": r.headers.get("content-type") || "application/json",
-        });
+        res.writeHead(r.status, relayedHeaders(r.headers.get("content-type") || "application/json"));
         res.end(body);
       } catch {
         sendJson(res, 502, { error: "lyrics_upstream_failed" });
@@ -7533,6 +7615,14 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Meet's own server (app/api/music) is the only caller: it sends the
+    // server key. Open before 2026-12, so anyone could make the bot join a
+    // call and fetch any address (ROOMS_OPEN=1 keeps that for an old Meet).
+    if (serverAuth.configured && process.env.ROOMS_OPEN !== "1" && !serverHas(req, "peer")) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+
     const roomId = roomMatch[1];
     const action =
       roomMatch[2] ||
@@ -7559,7 +7649,8 @@ const server = http.createServer(async (req, res) => {
 
     if (action === "enqueue") {
       const body = await readBody(req);
-      if (!isAllowedMediaUrl(body.url)) {
+      // Never the server's own network (ffmpeg fetches it from inside).
+      if (!isAllowedMediaUrl(body.url) || !isPublicHttpUrl(body.url)) {
         sendJson(res, 400, { error: "invalid_url" });
         return;
       }

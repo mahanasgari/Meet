@@ -43,7 +43,7 @@ test("u2: good, tampered, wrong key, expired; u1 still accepted", () => {
   assert.ok(check(t, T0 + 180 * DAY - 1000));
   assert.equal(check(t, T0 + 180 * DAY), null, "expired");
   assert.equal(check(t).legacy, false);
-  assert.deepEqual(check(makeUserToken(API, UID)), { uid: UID, sid: null, iat: null, exp: null, legacy: true });
+  assert.deepEqual(check(makeUserToken(API, UID)), { uid: UID, sid: null, iat: null, exp: null, legacy: true, kind: "u1" });
   // Without SESSION_KEY (not deployed yet): u1 works, u2 doesn't.
   assert.equal(verifyAnyUserToken({ sessionKey: "", legacyKey: API, token: t, now: T0 }), null);
   assert.equal(verifyAnyUserToken({ sessionKey: "", legacyKey: API, token: makeUserToken(API, UID) }).uid, UID);

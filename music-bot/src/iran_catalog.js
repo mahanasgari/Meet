@@ -5,6 +5,7 @@
 // and /recommend without the listener files the recommender reads).
 import { extractBearerOrHeader, corsAndPackedHeaders } from "./http_common.js";
 import { verifyAnyUserToken } from "./sessions.js";
+import { ServerAuth, serverCaller } from "./server_keys.js";
 import { smartSearch } from "./smart_search.js";
 import { Recommender } from "./recommend.js";
 import { RecommenderV2, chooseRecommender } from "./recommend_v2.js";
@@ -81,18 +82,38 @@ function searchIndexCurrent(catalog) {
 
 const songId = (url) => String(url.searchParams.get("id") || "").replace(/^yt_/, "");
 
-export function createIranCatalog({ catalog, token, sessionKey = "", usersDir = null, blocked = () => false, revoked = () => false, log = console, now = Date.now, recommenderVersion = process.env.RECOMMENDER }) {
-  if (!token) throw new Error("MUSIC_API_TOKEN missing");
+/**
+ * [token] MUSIC_API_TOKEN (accepted as a server key unless [serverAuth] says
+ * otherwise, and the u1 key unless [legacyKey]); [serverAuth] server_keys.js;
+ * [verifyKey] home's public key for u3 tokens; [legacyOff] refuses u1.
+ */
+export function createIranCatalog({
+  catalog,
+  token = "",
+  serverAuth = null,
+  sessionKey = "",
+  verifyKey = null,
+  legacyKey = token,
+  legacyOff = false,
+  usersDir = null,
+  blocked = () => false,
+  revoked = () => false,
+  log = console,
+  now = Date.now,
+  recommenderVersion = process.env.RECOMMENDER,
+}) {
+  const servers = serverAuth || new ServerAuth({ masterToken: token });
+  if (!servers.configured) throw new Error("MUSIC_API_TOKEN or SERVER_KEYS missing");
 
   /** index.js requireApiToken without the rate limit and usage count (home's). */
   function authorize(req, res) {
     const got = extractBearerOrHeader(req);
-    if (got === token) {
-      const who = String(req.headers["x-mp-user"] || "");
-      if (/^[a-f0-9]{12}$/.test(who)) req.mpUser = who;
+    const server = serverCaller(servers, got, req.headers["x-mp-user"]);
+    if (server) {
+      if (server.mpUser) req.mpUser = server.mpUser;
       return true;
     }
-    const session = verifyAnyUserToken({ sessionKey, legacyKey: token, token: got, now: now() });
+    const session = verifyAnyUserToken({ sessionKey, legacyKey, verifyKey, legacyOff, token: got, now: now() });
     const uid = session?.uid;
     if (uid) {
       if (blocked(uid)) {

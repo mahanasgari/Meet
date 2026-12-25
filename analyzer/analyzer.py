@@ -4,7 +4,8 @@ Essentia models and posts the features back. One song at a time, one thread.
 
 Env (same names/credential as the music-bot archive workers):
   HOME_URL           home server base, e.g. https://music.cloudproducts.ir/extractor
-  MUSIC_API_TOKEN    shared server secret (Bearer)
+  MUSIC_API_TOKEN    shared server secret (Bearer); SERVER_KEY (a key with the
+                     "analysis" scope, music-bot/src/server_keys.js) wins when set
   ARCHIVE_SERVER_ID  name of this server in the logs/db (default: hostname)
   MODELS_DIR         where the .pb/.json models live (default /models)
   ANALYZER_BATCH     jobs per lease (default 2), ANALYZER_IDLE_S (default 20)
@@ -26,7 +27,7 @@ import time
 import mapping
 
 HOME_URL = os.environ.get("HOME_URL", "").rstrip("/")
-TOKEN = os.environ.get("MUSIC_API_TOKEN", "")
+TOKEN = os.environ.get("SERVER_KEY") or os.environ.get("MUSIC_API_TOKEN", "")  # SERVER_KEY: own key, "analysis" scope
 SERVER = os.environ.get("ARCHIVE_SERVER_ID") or socket.gethostname()
 MODELS = os.environ.get("MODELS_DIR", "/models")
 BATCH = max(1, min(int(os.environ.get("ANALYZER_BATCH", "2")), 5))

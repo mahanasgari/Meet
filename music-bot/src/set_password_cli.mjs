@@ -2,6 +2,7 @@
 // accounts in memory, so the file can't be edited behind its back).
 // The new password comes on stdin, never as an argument (ps shows those):
 //   printf '%s' 'NEW-PASSWORD' | ssh bl-de 'docker exec -i music-bot node src/set_password_cli.mjs USERNAME'
+// Uses ADMIN_KEY (a server key with the admin scope) when set, else MUSIC_API_TOKEN.
 const username = process.argv[2];
 let password = "";
 for await (const chunk of process.stdin) password += chunk;
@@ -12,7 +13,7 @@ if (!username || !password) {
 }
 const r = await fetch(`http://127.0.0.1:${process.env.PORT || 4100}/account/admin/password`, {
   method: "POST",
-  headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.MUSIC_API_TOKEN}` },
+  headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.ADMIN_KEY || process.env.MUSIC_API_TOKEN}` },
   body: JSON.stringify({ username, password }),
 });
 const out = await r.json().catch(() => ({}));

@@ -95,14 +95,14 @@ export class AccountSafety {
    * [steps] extra per-user data to remove on deletion: [name, async (uid)].
    * [isMirror]: only home signs out or deletes.
    */
-  constructor({ sessionKey, legacyKey, accounts, invites, signups = null, revocations, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
-    Object.assign(this, { sessionKey, legacyKey, accounts, invites, signups, revocations, dataDir, steps, isMirror, log, now });
+  constructor({ sessionKey, legacyKey, signingKey = null, verifyKey = null, legacyOff = false, accounts, invites, signups = null, revocations, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
+    Object.assign(this, { sessionKey, legacyKey, signingKey, verifyKey, legacyOff, accounts, invites, signups, revocations, dataDir, steps, isMirror, log, now });
     this.limiter = new FailureLimiter({ now });
     this.googleLogins = new Map(); // sid -> when (ms): proof of a recent Google sign-in
   }
 
   issue(uid) {
-    return issueUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, uid, now: this.now() });
+    return issueUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, signingKey: this.signingKey, uid, now: this.now() });
   }
 
   /**
@@ -111,7 +111,7 @@ export class AccountSafety {
    * anything. Kept in memory: after a restart, sign in with Google once more.
    */
   noteGoogleLogin(token) {
-    const s = verifyAnyUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, token, now: this.now() });
+    const s = verifyAnyUserToken({ sessionKey: this.sessionKey, legacyKey: this.legacyKey, verifyKey: this.verifyKey, legacyOff: this.legacyOff, token, now: this.now() });
     if (!s?.sid) return;
     for (const [sid, at] of this.googleLogins) if (this.now() - at > REAUTH_MS) this.googleLogins.delete(sid);
     this.googleLogins.set(s.sid, this.now());
@@ -143,7 +143,7 @@ export class AccountSafety {
     if (!session) return reply(400, { error: "no_user" });
     if (sub === "session/upgrade") {
       if (!session.legacy) return reply(200, { token });
-      if (!this.sessionKey) return reply(404, { error: "not_enabled" });
+      if (!this.sessionKey && !this.signingKey) return reply(404, { error: "not_enabled" });
       return reply(200, { token: this.issue(session.uid) });
     }
     if (this.isMirror) return reply(503, { error: "home_unreachable" });

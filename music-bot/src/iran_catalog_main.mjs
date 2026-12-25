@@ -1,8 +1,11 @@
 // The Iran catalog server (iran_catalog.js), run on the store server next to
 // deploy/catalog-store, which keeps the catalog copy up to date.
 //
-// Env: CATALOG_DB (the copy), MUSIC_API_TOKEN (required), SESSION_KEY (home's,
-// for u2 tokens), PORT (8096), HOST
+// Env: CATALOG_DB (the copy), MUSIC_API_TOKEN and/or SERVER_KEYS (server
+// keys it accepts, see server_keys.js; MASTER_TOKEN_OFF=1 stops accepting
+// MUSIC_API_TOKEN), SESSION_KEY (home's, for u2 tokens), SESSION_VERIFY_KEY
+// (home's public key, for u3), LEGACY_USER_KEY (u1 tokens; default
+// MUSIC_API_TOKEN), LEGACY_TOKENS=0 (refuse u1), PORT (8096), HOST
 // (127.0.0.1), HOME_URL (base of home's /app/revoked.json, e.g.
 // https://miniplayer.ir/extractor) and HOME_HOST_HEADER (optional), USERS_DIR
 // (a copy of home's shares/users with its file times, kept fresh by another
@@ -12,15 +15,18 @@ import http from "node:http";
 import https from "node:https";
 import { Catalog } from "./catalog.js";
 import { createIranCatalog, routePath } from "./iran_catalog.js";
-import { Revocations } from "./sessions.js";
+import { Revocations, sessionKeyPair } from "./sessions.js";
+import { ServerAuth } from "./server_keys.js";
 
 const { CATALOG_DB, MUSIC_API_TOKEN, HOME_HOST_HEADER, USERS_DIR } = process.env;
 const SESSION_KEY = process.env.SESSION_KEY || "";
+const { verifyKey: SESSION_VERIFY_KEY } = sessionKeyPair({ verify: process.env.SESSION_VERIFY_KEY || "" });
+const serverAuth = ServerAuth.fromEnv(process.env);
 const PORT = Number(process.env.PORT) || 8096;
 const HOST = process.env.HOST || "127.0.0.1";
 const HOME_URL = (process.env.HOME_URL || "").replace(/\/+$/, "");
-if (!MUSIC_API_TOKEN || !CATALOG_DB) {
-  console.error("[iran-catalog] MUSIC_API_TOKEN and CATALOG_DB are required");
+if (!serverAuth.configured || !CATALOG_DB) {
+  console.error("[iran-catalog] MUSIC_API_TOKEN (or SERVER_KEYS) and CATALOG_DB are required");
   process.exit(1);
 }
 
@@ -66,11 +72,14 @@ const catalog = new Catalog(CATALOG_DB, { readOnly: true });
 catalog.db.exec("PRAGMA busy_timeout=5000");
 const iran = createIranCatalog({
   catalog,
-  token: MUSIC_API_TOKEN,
+  serverAuth,
   usersDir: USERS_DIR || null,
   blocked: (uid) => blockedUids.has(uid),
   sessionKey: SESSION_KEY,
-  revoked: (session) => revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY) }),
+  verifyKey: SESSION_VERIFY_KEY,
+  legacyKey: process.env.LEGACY_USER_KEY || MUSIC_API_TOKEN || "",
+  legacyOff: process.env.LEGACY_TOKENS === "0",
+  revoked: (session) => revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_VERIFY_KEY) }),
 });
 
 // --- One log line a minute: per route answered / 404 (answered or left to home) / errors, median ms.

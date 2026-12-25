@@ -31,9 +31,14 @@ async function forward(
       : `/rooms/${room}/${action}`;
   const method = action === "status" ? "GET" : "POST";
 
+  // The bot refuses /rooms without the server key (since 2026-12).
+  const headers: Record<string, string> = {};
+  if (body) headers["Content-Type"] = "application/json";
+  const token = process.env.MUSIC_BOT_KEY || process.env.MUSIC_API_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(`${MUSIC_BOT_URL}${path}`, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers,
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -47,7 +52,7 @@ async function forward(
 
 async function forwardSearch(query: string) {
   const headers: Record<string, string> = {};
-  const token = process.env.MUSIC_API_TOKEN;
+  const token = process.env.MUSIC_BOT_KEY || process.env.MUSIC_API_TOKEN;
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }

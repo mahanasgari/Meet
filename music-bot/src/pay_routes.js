@@ -64,10 +64,13 @@ function fail(sendJson, res, e, log) {
 
 /**
  * Answers one /pay request. [authUser]: () => uid | false (false: it already
- * answered 401/403). Always answers [res].
+ * answered 401/403). [serverCaller]: () => the server key's id when the
+ * request came with one (refused). Always answers [res].
  */
-export async function handlePay({ req, res, url, payments, authUser, ip, sendJson, log = console }) {
+export async function handlePay({ req, res, url, payments, authUser, serverCaller = () => null, ip, sendJson, log = console }) {
   const path = url.pathname.replace(/\/+$/, "");
+  // Answers carry the card number and codes: never kept by a cache on the way.
+  res.setHeader?.("Cache-Control", "no-store");
   if (!payments) return sendJson(res, 404, { error: "no_payments" });
   try {
     // Server-to-server routes: signed bodies, no listener token.
@@ -81,6 +84,10 @@ export async function handlePay({ req, res, url, payments, authUser, ip, sendJso
 
     const uid = authUser();
     if (uid === false) return;
+    // Listeners only, with their own token: a server key (even one allowed
+    // to say X-MP-User) never buys, claims, redeems or changes a family for
+    // anyone. Mirrors and the Iran door pass the listener's own token on.
+    if (serverCaller()) return sendJson(res, 403, { error: "listener_only" });
     if (!uid) return sendJson(res, 401, { error: "sign_in", message: "Sign in to buy a plan." });
 
     if (req.method === "GET" && path === "/pay/prices") return sendJson(res, 200, payments.priceList(uid));
@@ -139,6 +146,7 @@ export async function handlePay({ req, res, url, payments, authUser, ip, sendJso
 
 /** /admin/api/pay/* for the dashboard. The caller checked the master token. */
 export async function handlePayAdmin({ req, res, url, payments, sendJson, log = console }) {
+  res.setHeader?.("Cache-Control", "no-store");
   if (!payments) return sendJson(res, 404, { error: "no_payments" });
   const path = url.pathname.replace(/^\/admin\/api\/pay/, "");
   const q = (k) => url.searchParams.get(k) || "";

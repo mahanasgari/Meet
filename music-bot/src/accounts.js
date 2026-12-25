@@ -211,7 +211,13 @@ export class AccountStore {
     if (!Number.isFinite(days) || days <= 0 || days > 3660) throw new Error("bad_days");
     const u = this.data.users[name];
     if (orderId && u.appliedOrders?.includes(orderId)) return { access: this.access(uid, now), addedMs: 0, plan: u.plan?.id, already: true };
-    if (u.plan?.owner) throw new Error("in_family");
+    if (u.plan?.owner) {
+      // In a family that is still on: leave it first. A family that ended
+      // (or that no longer lists this account) holds nothing: the account
+      // gets its own time back and goes on from there.
+      if (this.inActiveFamily(uid, now)) throw new Error("in_family");
+      this.#detachMember(uid, now);
+    }
     const tier = (id) => (id === "family" ? Math.max(1, Number(ratio) || 2) : id === "free" ? 0 : 1);
     // A plan in grace still counts: renewing then keeps its days running on.
     const cur = activePlan(u.plan, now, { graceMs: GRACE_MS });
@@ -232,16 +238,32 @@ export class AccountStore {
     return { access: this.access(uid, now), addedMs, plan: final, already: false };
   }
 
-  /** Take back what an order added (a refund): its end moves back [ms]. */
-  removePlanDays(uid, { orderId, ms }, now = Date.now()) {
+  /**
+   * Take back what an order added (a refund): its end moves back [ms] (time
+   * of [plan], the plan it was added as; converted by [ratio] if the account
+   * has moved to a plan of other worth since). For a Family member, the
+   * frozen time of their own plan shrinks instead.
+   */
+  removePlanDays(uid, { orderId, ms, plan = null, ratio = 2 }, now = Date.now()) {
     const name = this.usernameOf(uid);
     if (!name) throw new Error("no_account");
     const u = this.data.users[name];
     if (!orderId || !u.appliedOrders?.includes(orderId)) throw new Error("not_applied");
     if (u.revokedOrders?.includes(orderId)) return this.access(uid, now);
     u.revokedOrders = [...(u.revokedOrders || []), orderId].slice(-KEEP_ORDERS);
-    if (u.plan && !u.plan.owner && u.plan.until) {
-      const end = Date.parse(u.plan.until) - Math.max(0, Number(ms) || 0);
+    const tier = (id) => (id === "family" ? Math.max(1, Number(ratio) || 2) : id === "free" ? 0 : 1);
+    const worth = (to) => {
+      const raw = Math.max(0, Number(ms) || 0);
+      return plan && tier(to) > 0 ? Math.round((raw * tier(plan)) / tier(to)) : raw;
+    };
+    if (u.plan?.owner) {
+      const s = u.savedPlan;
+      if (s && s.ms != null) {
+        s.ms -= worth(s.id);
+        if (s.ms <= 0) delete u.savedPlan;
+      }
+    } else if (u.plan && u.plan.until) {
+      const end = Date.parse(u.plan.until) - worth(u.plan.id);
       if (end <= now) {
         // Members go back to their own plans: the family is gone.
         for (const m of u.family?.members || []) this.#restoreMember(m, now);
@@ -285,8 +307,9 @@ export class AccountStore {
     if (ownerUid === memberUid) throw new Error("self");
     if (owner.plan?.owner || activePlan(owner.plan, now, { graceMs: GRACE_MS }).id !== "family") throw new Error("no_family");
     if ((owner.family?.members || []).includes(memberUid)) throw new Error("already_member");
-    if (m.plan?.owner) throw new Error("in_family");
-    if (m.plan?.id === "family" && activePlan(m.plan, now).id === "family") throw new Error("owns_family");
+    if (m.plan?.owner && this.inActiveFamily(memberUid, now)) throw new Error("in_family");
+    // A Family plan in its grace days still has its own members.
+    if (!m.plan?.owner && m.plan?.id === "family" && activePlan(m.plan, now, { graceMs: GRACE_MS }).id === "family") throw new Error("owns_family");
     if ((owner.family?.members || []).length >= FAMILY_SEATS - 1) throw new Error("family_full");
   }
 
@@ -298,6 +321,8 @@ export class AccountStore {
     this.checkJoin(ownerUid, memberUid, now);
     const owner = this.#user(ownerUid);
     const m = this.#user(memberUid);
+    // Still listed in a family that ended: out of it first (own time back).
+    if (m.plan?.owner) this.#detachMember(memberUid, now);
     const own = activePlan(m.plan, now);
     if (own.id !== "free") m.savedPlan = { id: own.id, ms: own.until ? Math.max(0, Date.parse(own.until) - now) : null, source: m.plan.source || null };
     m.plan = { id: "family", owner: ownerUid, since: new Date(now).toISOString() };
@@ -305,6 +330,21 @@ export class AccountStore {
     owner.family.members.push(memberUid);
     this.#save();
     return this.family(memberUid, now);
+  }
+
+  /** Is [uid] a member of a family whose plan is in force (grace included)? */
+  inActiveFamily(uid, now = Date.now()) {
+    const fam = this.family(uid, now);
+    return Boolean(fam && fam.role === "member" && fam.active);
+  }
+
+  /** Out of whatever family the record names (it may have ended), own plan back. */
+  #detachMember(memberUid, now) {
+    const m = this.#user(memberUid);
+    if (!m?.plan?.owner) return;
+    const owner = this.#user(m.plan.owner);
+    if (owner?.family?.members) owner.family.members = owner.family.members.filter((x) => x !== memberUid);
+    this.#restoreMember(memberUid, now);
   }
 
   #restoreMember(memberUid, now) {

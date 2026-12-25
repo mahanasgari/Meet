@@ -30,7 +30,7 @@ discounts), `src/pay_routes.js` (HTTP), and `accounts.js` (`extendPlan`,
 | `PAY_CARD_NUMBER` | The 16-digit card listeners transfer to. Payments are **off** until it is set (`/pay/prices` says `on:false`). Gift codes work either way. |
 | `PAY_CARD_HOLDER` | The name shown under the card number. |
 | `PAY_APPROVE_KEY` | The secret for the auto-approve webhook, at least 16 characters (use 32+ random ones). Unset = the webhook answers `503 not_configured`. |
-| `PAY_SHOP_KEY` | The secret for the shop website (server to server). Unset = off. |
+| `PAY_SHOP_KEY` | The secret for the shop website (server to server). Unset = off. Must differ from `PAY_APPROVE_KEY` (the same key turns the shop off, with a warning). |
 | `PAY_PRICES_FILE` | Optional path of the price file (default `SHARES/pay/pay_prices.json`). |
 | `PAYMENTS=0` | Turns the whole module off. |
 
@@ -50,11 +50,11 @@ restart is needed. The app shows only what the server sends.
     "plus":   { "periods": {
       "1":  { "list": 250000,  "launch": 149000, "floor": 119000 },
       "3":  { "list": 690000,  "launch": 379000, "floor": 329000 },
-      "12": { "list": 2090000, "launch": 890000, "floor": 990000 } } },
+      "12": { "list": 2090000, "launch": 890000, "floor": 849000 } } },
     "family": { "seats": 5, "periods": {
       "1":  { "list": 500000,  "launch": 298000, "floor": 238000 },
       "3":  { "list": 1380000, "launch": 758000, "floor": 658000 },
-      "12": { "list": 4180000, "launch": 1780000, "floor": 1980000 } } }
+      "12": { "list": 4180000, "launch": 1780000, "floor": 1698000 } } }
   },
   "launch":  { "start": "2027-01-10", "months": 3 },
   "newUser": { "percent": 40 },
@@ -63,8 +63,9 @@ restart is needed. The app shows only what the server sends.
 ```
 
 The JSON above shows the defaults; only `launch.start` there is an example
-date. Note that by default the 12-month launch price is below its floor, so a
-12-month order costs the floor price during the launch.
+date. A floor is never above its period's launch price: if the file sets
+one higher, the launch price is used as the floor and the server logs a
+warning once (the owner's launch price wins).
 
 - **One discount per order: the best one for the buyer.** Discounts never
   stack. The price is always between the floor and the list price.
@@ -92,7 +93,9 @@ date. Note that by default the 12-month launch price is below its floor, so a
 1. The app calls `POST /pay/orders {plan, months, coupon?}`. The server fixes
    the price and adds **1-999 toman**, so the amount is unique among the
    orders of the last 48 hours. That unique amount is what automatic matching
-   uses. The answer has the amount, `card: {number, holder}`, and `expiresAt`
+   uses. (An order nobody claimed, once expired or cancelled, gives its amount
+   back after 6 hours, so a few accounts can't use up all 999 amounts of a
+   price.) The answer has the amount, `card: {number, holder}`, and `expiresAt`
    (30 minutes).
    - An account has one live order. Asking again for the same choice returns
      the same order. A different choice cancels the open order and makes a new
@@ -245,8 +248,10 @@ shop's sale `ref`. The shop takes the money itself.
 
 ## Security
 
-- Every listener route needs the app's sign-in token, and admin routes need the
-  master token. The webhook and the shop use HMAC with a timestamp; repeats
+- Every listener route needs the listener's own sign-in token: a server key
+  (even one with the `user` scope and `X-MP-User`) gets `403 listener_only`.
+  Admin routes need a key with the `admin` scope. Every `/pay` answer has
+  `Cache-Control: no-store`. The webhook and the shop use HMAC with a timestamp; repeats
   are recognised by id or ref.
 - Prices are decided on the server only. The client sends just plan, period
   and coupon.
@@ -255,7 +260,7 @@ shop's sale `ref`. The shop takes the money itself.
 - Every state change goes into `events`, which SQLite triggers make
   append-only.
 - Rate limits (per account, in memory):
-  - orders: 8 an hour
+  - orders: 8 an hour, 20 a day
   - claims: 10 an hour
   - quotes: 60 an hour
   - redeems: 10 an hour (and 30 per IP)

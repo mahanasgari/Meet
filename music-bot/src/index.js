@@ -5637,6 +5637,7 @@ const server = http.createServer(async (req, res) => {
         ip: clientIp(req),
         sendJson,
         authUser: () => (requireApiToken(req, res) ? req.mpUser || null : false),
+        serverCaller: () => req.mpServer || null,
       });
       return;
     }

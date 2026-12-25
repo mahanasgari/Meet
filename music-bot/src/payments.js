@@ -27,6 +27,12 @@ export const ORDER_MINUTES = 30;
 const CLAIM_WAIT_MS = 72 * HOUR;
 /** Amounts stay reserved (and transfers match) this long after an order is made. */
 const MATCH_MS = 48 * HOUR;
+/**
+ * An order nobody said they paid for (expired or cancelled without a claim)
+ * gives its amount back after this long, so a few accounts making orders
+ * can't use up all 999 amounts of a price for two days.
+ */
+const UNCLAIMED_HOLD_MS = 6 * HOUR;
 const INVITE_MS = 7 * DAY;
 const SIG_SKEW_S = 300;
 // No 0/O/1/I/L: codes are read out and typed by hand.
@@ -249,6 +255,7 @@ export class Payments {
     this.log = log;
     this.limits = {
       order: new Limiter(8, HOUR),
+      orderDay: new Limiter(20, DAY),
       claim: new Limiter(10, HOUR),
       redeemUser: new Limiter(10, HOUR),
       redeemIp: new Limiter(30, HOUR),
@@ -257,6 +264,12 @@ export class Payments {
     };
     // The launch (when pay_prices.json gives no start) starts when payments first go on.
     if (this.card && !this.meta("went_live")) this.setMeta("went_live", String(this.now()));
+    // The two keys sign the same way; one key for both would let a signed
+    // body for one route be sent to the other.
+    if (this.shopKey && this.shopKey === this.approveKey) {
+      log.warn?.("[pay] PAY_SHOP_KEY is the same as PAY_APPROVE_KEY: the shop API stays off until it has its own key");
+      this.shopKey = "";
+    }
   }
 
   get on() {
@@ -416,20 +429,29 @@ export class Payments {
 
   /** Plan checks before money changes hands, so a payment can always be applied. */
   #canBuy(uid, plan) {
-    const fam = this.accounts.family(uid, this.now());
-    if (fam?.role === "member") throw new PayError("in_family", 409);
+    // Only a family still in force blocks: one that ended holds nothing
+    // (extendPlan takes the account out of it when the payment is applied).
+    if (this.accounts.inActiveFamily(uid, this.now())) throw new PayError("in_family", 409);
     const own = this.accounts.access(uid, this.now()).plan;
     // A plan with no end has nothing to add to: never take money for it.
     if (own.id !== "free" && !own.until) throw new PayError("no_end_plan", 409);
   }
 
-  /** Picks 1-999 so price + extra is not the amount of any order made in the last 48 h. */
+  /**
+   * Picks 1-999 so price + extra is not the amount of a live order or of one
+   * made in the last 48 h (6 h for one nobody claimed or paid).
+   */
   #uniqueExtra(price) {
-    const since = this.now() - MATCH_MS;
+    const now = this.now();
     const taken = new Set(
       this.db
-        .prepare("SELECT amount FROM orders WHERE kind = 'card' AND amount BETWEEN ? AND ? AND (status IN ('open','claimed') OR created_at > ?)")
-        .all(price + 1, price + 999, since)
+        .prepare(
+          `SELECT amount FROM orders WHERE kind = 'card' AND amount BETWEEN ? AND ? AND (
+             status IN ('open','claimed')
+             OR (created_at > ? AND (claimed_at IS NOT NULL OR status NOT IN ('expired','cancelled')))
+             OR created_at > ?)`,
+        )
+        .all(price + 1, price + 999, now - MATCH_MS, now - UNCLAIMED_HOLD_MS)
         .map((r) => r.amount - price),
     );
     if (taken.size >= 999) throw new PayError("busy", 503);
@@ -462,7 +484,7 @@ export class Payments {
     const couponName = coupon ? cleanCoupon(coupon) : null;
     if (live?.status === "claimed") throw new PayError("pending_claim", 409, { order: this.view(live) });
     if (live && live.plan === plan && live.months === months && (live.coupon || null) === couponName) return { order: this.view(live), existing: true };
-    if (!this.limits.order.hit(uid, this.now())) throw new PayError("slow_down", 429);
+    if (!this.limits.order.hit(uid, this.now()) || !this.limits.orderDay.hit(uid, this.now())) throw new PayError("slow_down", 429);
     const q = this.quote(uid, { plan, months, coupon: couponName });
     const now = this.now();
     const id = `o_${randomBytes(8).toString("hex")}`;
@@ -577,8 +599,19 @@ export class Payments {
       });
       this.#event("job", out.already ? "applied_before" : "applied", { orderId: o.id, uid: o.uid, detail: { plan: out.plan, until } });
     } catch (e) {
-      this.#event("job", "apply_failed", { orderId: o.id, uid: o.uid, detail: { error: String(e.message) } });
-      Promise.resolve(this.notify.review?.(`Paid order ${o.id} could not be applied (${e.message}). Dashboard → Payments`)).catch(() => {});
+      // tick() retries every minute: write it down and tell the admin only
+      // when the reason is new, not 1,440 times a day.
+      const error = String(e.message);
+      const last = this.db.prepare("SELECT detail FROM events WHERE order_id = ? AND event = 'apply_failed' ORDER BY id DESC LIMIT 1").get(o.id);
+      let lastError = null;
+      try {
+        lastError = last ? JSON.parse(last.detail || "{}").error : null;
+      } catch {
+        // a cut-off detail: treat as new
+      }
+      if (last && lastError === error) return;
+      this.#event("job", "apply_failed", { orderId: o.id, uid: o.uid, detail: { error } });
+      Promise.resolve(this.notify.review?.(`Paid order ${o.id} could not be applied (${error}). Dashboard → Payments`)).catch(() => {});
     }
   }
 
@@ -635,7 +668,7 @@ export class Payments {
     let access = null;
     if (o.applied_at) {
       try {
-        access = this.accounts.removePlanDays(o.uid, { orderId: o.id, ms: o.applied_ms }, now);
+        access = this.accounts.removePlanDays(o.uid, { orderId: o.id, ms: o.applied_ms, plan: o.applied_plan, ratio: familyRatio(this.prices) }, now);
       } catch (e) {
         this.#event(actor, "refund_remove_failed", { orderId: id, uid: o.uid, detail: { error: e.message } });
       }
@@ -683,12 +716,32 @@ export class Payments {
       .prepare("SELECT * FROM orders WHERE kind = 'card' AND amount = ? AND status IN ('open','claimed','expired','cancelled') AND created_at > ? AND created_at <= ?")
       .all(dep.amount, atMs - MATCH_MS, atMs + 10 * MIN);
     const last4Of = (o) => (o.claim ? JSON.parse(o.claim).last4 : null);
+    if (cands.length > 1) {
+      // An amount comes back for new orders 6 h after an order nobody
+      // claimed: such an old one doesn't compete with a newer order.
+      const fresh = cands.filter((o) => o.claimed_at != null || LIVE.includes(o.status) || o.created_at > atMs - UNCLAIMED_HOLD_MS);
+      if (fresh.length) cands = fresh;
+    }
     if (dep.last4 && cands.length > 1) {
       const same = cands.filter((o) => last4Of(o) === dep.last4);
       if (same.length) cands = same;
     }
     let result = "unmatched";
     let order = null;
+    if (!cands.length) {
+      // Approved by hand before the transfer was reported: this is its
+      // money. Linked (nothing applied again) instead of an alarm and a
+      // stray transfer a later claim could pick up.
+      const done = this.db
+        .prepare("SELECT id FROM orders WHERE kind = 'card' AND amount = ? AND status = 'paid' AND deposit_id IS NULL AND created_at > ? AND created_at <= ? ORDER BY created_at DESC")
+        .all(dep.amount, atMs - MATCH_MS, atMs + 10 * MIN);
+      if (done.length === 1) {
+        this.db.prepare("UPDATE orders SET deposit_id = ?, updated_at = ? WHERE id = ? AND deposit_id IS NULL").run(dep.id, now, done[0].id);
+        this.db.prepare("UPDATE deposits SET result = 'matched', order_id = ? WHERE id = ?").run(done[0].id, dep.id);
+        this.#event("job", "deposit_linked", { orderId: done[0].id, detail: { id: dep.id, why: "approved_before" } });
+        return { result: "matched", order: done[0].id };
+      }
+    }
     if (cands.length === 1) {
       const o = cands[0];
       const l4 = last4Of(o);
@@ -814,7 +867,7 @@ export class Payments {
       this.#event("user", "family_joined", { uid, detail: { owner: c.owner, by: "link" } });
       return { kind: "family", family: fam, plan: this.accounts.access(uid, now).plan };
     }
-    if (this.accounts.family(uid, now)?.role === "member") throw new PayError("in_family", 409);
+    if (this.accounts.inActiveFamily(uid, now)) throw new PayError("in_family", 409);
     // Taken first: two devices typing the same code can't both use it.
     if (this.db.prepare("UPDATE codes SET redeemed_by = ?, redeemed_at = ? WHERE hash = ? AND redeemed_at IS NULL").run(uid, now, c.hash).changes !== 1) throw new PayError("code_used", 409);
     let out;
@@ -892,6 +945,7 @@ export class Payments {
   }
 
   #ownerCheck(owner) {
+    this.expire(); // invites past 7 days free their seats
     const { fam, used } = this.#seatsTaken(owner);
     if (!fam || fam.role !== "owner" || !fam.active) throw new PayError("no_family", 409);
     if (used >= fam.seats - 1) throw new PayError("family_full", 409);
@@ -1127,7 +1181,13 @@ export class Payments {
     if (path === "/pay/shop/codes") {
       const had = this.db.prepare("SELECT hint, batch FROM codes WHERE shop_ref = ?").get(ref);
       if (had) throw new PayError("ref_used", 409, { hint: had.hint });
-      const out = this.createGiftCodes({ plan: b.plan, days, count: 1, note: `shop ${ref}` }, "shop", { shopRef: ref });
+      let out;
+      try {
+        out = this.createGiftCodes({ plan: b.plan, days, count: 1, note: `shop ${ref}` }, "shop", { shopRef: ref });
+      } catch (e) {
+        if (/UNIQUE/i.test(String(e.message))) throw new PayError("ref_used", 409);
+        throw e;
+      }
       return { ref, code: out.codes[0], plan: b.plan, days, expiresAt: out.expiresAt };
     }
     if (path === "/pay/shop/grant") {
@@ -1140,12 +1200,19 @@ export class Payments {
       const price = Number.isInteger(b.price) && b.price > 0 ? b.price : P.list;
       const id = `o_${randomBytes(8).toString("hex")}`;
       const now = this.now();
-      this.db
-        .prepare(
-          `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, status, created_at, expires_at, updated_at, shop_ref)
-           VALUES (?, ?, 'shop', ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?, ?)`,
-        )
-        .run(id, uid, b.plan, months, days, P.list, price, price, now, now, now, ref);
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, status, created_at, expires_at, updated_at, shop_ref)
+             VALUES (?, ?, 'shop', ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?, ?)`,
+          )
+          .run(id, uid, b.plan, months, days, P.list, price, price, now, now, now, ref);
+      } catch (e) {
+        // The same sale sent twice at once: the first one made it.
+        const first = /UNIQUE/i.test(String(e.message)) && this.db.prepare("SELECT * FROM orders WHERE shop_ref = ?").get(ref);
+        if (first) return { ref, duplicate: true, order: this.adminView(first) };
+        throw e;
+      }
       this.#event("shop", "created", { orderId: id, uid, detail: { ref, plan: b.plan, months, price } });
       this.#markPaid(id, `shop:${ref}`, { from: ["open"] });
       return { ref, duplicate: false, order: this.adminView(this.#row(id)) };

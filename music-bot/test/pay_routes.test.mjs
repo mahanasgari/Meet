@@ -42,8 +42,10 @@ async function start() {
       ip: "1.2.3.4",
       sendJson,
       log: { error() {} },
+      // "s:<uid>": a server key that may say X-MP-User, speaking for <uid>.
+      serverCaller: () => (auth.startsWith("s:") ? "peer" : null),
       authUser: () => {
-        if (auth.startsWith("u:")) return auth.slice(2);
+        if (auth.startsWith("u:") || auth.startsWith("s:")) return auth.slice(2);
         if (auth === ADMIN) return null; // a server key without a listener
         sendJson(res, 401, { error: "unauthorized" });
         return false;
@@ -54,7 +56,7 @@ async function start() {
   const base = `http://127.0.0.1:${server.address().port}`;
   const call = async (method, path, { token = "u:aaaaaaaaaaaa", body, headers = {} } = {}) => {
     const r = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers }, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
-    return { status: r.status, body: await r.json() };
+    return { status: r.status, body: await r.json(), headers: r.headers };
   };
   return { server, call, payments, accounts };
 }
@@ -164,4 +166,26 @@ test("telegram: payment message and Approve button (linked admin only)", async (
   await bot.handleCallback({ id: "2", data: `pay:a:${order.id}`, from: { id: 42, first_name: "Owner" }, message: { chat: { id: 42, type: "private" }, message_id: 1 } });
   assert.deepEqual(decided[0], ["a", order.id, "telegram:Owner"]);
   assert.match(sent.at(-1).body.text, /Approved by Owner/);
+});
+
+test("routes: a server key never acts as a listener on /pay; answers are not cached", async () => {
+  const { server, call } = await start();
+  try {
+    for (const [m, p, body] of [["GET", "/pay/me"], ["GET", "/pay/prices"], ["POST", "/pay/orders", { plan: "plus", months: 1 }], ["POST", "/pay/redeem", { code: "MP-AAAA-BBBB-CCCC" }], ["POST", "/pay/family/leave", {}]]) {
+      const r = await call(m, p, { token: "s:aaaaaaaaaaaa", body });
+      assert.equal(r.status, 403, p);
+      assert.equal(r.body.error, "listener_only");
+    }
+    const me = await call("GET", "/pay/me");
+    assert.equal(me.status, 200);
+    assert.equal(me.headers.get("cache-control"), "no-store");
+    const o = await call("POST", "/pay/orders", { body: { plan: "plus", months: 1 } });
+    assert.equal(o.status, 201);
+    assert.equal(o.headers.get("cache-control"), "no-store");
+    // The webhook takes no bearer key at all: a server key without the signature is refused.
+    const w = await call("POST", "/pay/approve", { token: "s:aaaaaaaaaaaa", body: { id: "x", amount: o.body.order.amount } });
+    assert.equal(w.status, 401);
+  } finally {
+    server.close();
+  }
 });

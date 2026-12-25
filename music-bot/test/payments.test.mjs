@@ -100,8 +100,9 @@ test("quote: one discount only, the best for the buyer, never below the floor", 
   const b = quote(p, "plus", 1, { now, firstOrder: true, coupon: { code: "BIG", percent: 60 } });
   assert.equal(b.price, 119_000);
   assert.equal(b.discount.kind, "code");
-  // The 12-month launch price (890k) is under its floor (990k).
-  assert.equal(quote(p, "plus", 12, { now }).price, 990_000);
+  // The 12-month launch price (890k) is the owner's: it is what a buyer pays.
+  assert.equal(quote(p, "plus", 12, { now }).price, 890_000);
+  assert.equal(quote(p, "family", 12, { now }).price, 1_780_000);
   // A fixed coupon bigger than the price: still the floor.
   assert.equal(quote(p, "plus", 3, { now: Date.parse("2028-01-01"), coupon: { code: "X", amount_off: 10_000_000 } }).price, 329_000);
   // Nothing: list price.

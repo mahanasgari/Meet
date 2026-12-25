@@ -22,7 +22,8 @@ export const daysFor = (months) => (months === 12 ? 365 : months * 30);
 const plus = {
   1: { list: 250_000, floor: 119_000, launch: 149_000 },
   3: { list: 690_000, floor: 329_000, launch: 379_000 },
-  12: { list: 2_090_000, floor: 990_000, launch: 890_000 },
+  // The owner's launch price wins: the floor sits under it (849k, not 990k).
+  12: { list: 2_090_000, floor: 849_000, launch: 890_000 },
 };
 const times = (t, k) => Object.fromEntries(Object.entries(t).map(([m, p]) => [m, Object.fromEntries(Object.entries(p).map(([n, v]) => [n, v * k]))]));
 
@@ -39,6 +40,7 @@ export const DEFAULT_PRICES = {
   round: 1000,
 };
 
+const warned = new Set();
 const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : null);
 const dateMs = (v) => {
   if (!v) return null;
@@ -58,7 +60,7 @@ export function addMonths(ms, months) {
  * defaults. Bad entries fall back to the default; launch: null in a period
  * means no launch price there.
  */
-export function parsePrices(config = {}) {
+export function parsePrices(config = {}, log = null) {
   const c = config && typeof config === "object" ? config : {};
   const plans = {};
   for (const id of PLAN_IDS) {
@@ -69,8 +71,18 @@ export function parsePrices(config = {}) {
       const d = def.periods[m];
       const g = got.periods?.[m] || got.periods?.[String(m)] || {};
       const list = posInt(g.list) ?? d.list;
-      const floor = Math.min(list, posInt(g.floor) ?? d.floor);
-      const launch = g.launch === null ? null : (posInt(g.launch) ?? d.launch ?? null);
+      const lg = g.launch === null ? null : (posInt(g.launch) ?? d.launch ?? null);
+      const launch = lg == null ? null : Math.min(list, lg);
+      let floor = Math.min(list, posInt(g.floor) ?? d.floor);
+      // The launch price the owner set wins over a floor above it.
+      if (launch != null && floor > launch) {
+        const msg = `[pay] ${id} ${m}-month floor ${floor} is above its launch price ${launch}; using ${launch} as the floor`;
+        if (log && !warned.has(msg)) {
+          warned.add(msg); // once per process, not at every 5-minute reload
+          log.warn?.(msg);
+        }
+        floor = launch;
+      }
       periods[m] = { list, floor, launch };
     }
     plans[id] = { seats: posInt(got.seats) ?? def.seats, periods };
@@ -94,12 +106,12 @@ export function parsePrices(config = {}) {
 
 /** Reads the file (missing or broken: the defaults, with a warning). */
 export function loadPrices(file, log = console) {
-  if (!file) return parsePrices({});
+  if (!file) return parsePrices({}, log);
   try {
-    return parsePrices(JSON.parse(readFileSync(file, "utf8")));
+    return parsePrices(JSON.parse(readFileSync(file, "utf8")), log);
   } catch (e) {
     if (e.code !== "ENOENT") log.warn?.(`[pay] ${file} unreadable (${e.message}); using default prices`);
-    return parsePrices({});
+    return parsePrices({}, log);
   }
 }
 

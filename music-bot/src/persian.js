@@ -11,8 +11,13 @@
 // Home stores them (persian_artists) and their queued songs go to the front:
 // after what listeners asked for, before background prefetch and the crawl.
 
+import { CHART_IDS } from "./persian_chart.js";
+
 /** Crawl jobs at or above this weight are Persian (crawlWeight tops out near 1000). */
 export const PERSIAN_WEIGHT = 100_000;
+
+/** The base weight of a Persian artist's songs: the chart's artists go first. */
+export const persianWeight = (artistId) => (CHART_IDS.has(artistId) ? 2 : 1) * PERSIAN_WEIGHT;
 
 // Persian letters Arabic doesn't have (پ چ ژ گ, Persian ی and ک); letters of
 // Urdu / Pashto / Sindhi (which share the first ones) rule a name out.
@@ -170,5 +175,9 @@ export function findPersianArtists(db, { rounds = 4, minTitles = 3 } = {}) {
     const own = rel.get(id) ?? [];
     if (own.length < 3 || own.filter((x) => found.has(x)).length / own.length >= 0.3) found.set(id, "mb");
   }
+  // Not "seed": onboarding shows those by size, and some here are world stars.
+  // Last, so their similar artists (German rap...) don't come along.
+  // No "exists" check: one we don't know yet must be read (persian_deep.js).
+  for (const id of CHART_IDS) if (!found.has(id)) found.set(id, "chart");
   return found;
 }

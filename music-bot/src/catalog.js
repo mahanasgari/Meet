@@ -7,7 +7,7 @@ import { similarity, splitUploadTitle } from "./song_meta.js";
 import { dirname } from "node:path";
 import { normSearch, cleanTag } from "./search_text.js";
 import { MoodModel, MOOD_FELT, FELT_TAG } from "./mood_model.js";
-import { PERSIAN_WEIGHT } from "./persian.js";
+import { PERSIAN_WEIGHT, persianWeight } from "./persian.js";
 import { LyricTiming } from "./lyric_timing.js";
 import { BlockList } from "./blocked_songs.js";
 
@@ -1669,14 +1669,15 @@ export class Catalog {
       const ins = this.#sql(`INSERT OR IGNORE INTO jobs(video_id,state,reason,created_at,updated_at,weight)
         VALUES(?, 'queued', 'crawl', ?, ?, ?)`);
       for (const id of artistIds) {
-        const w = PERSIAN_WEIGHT + Math.round(100 * Math.log10((artist.get(id)?.subscribers || 0) + 10));
+        const base = persianWeight(id);
+        const w = base + Math.round(100 * Math.log10((artist.get(id)?.subscribers || 0) + 10));
         for (const s of songs.all(id)) {
           if (this.blocked.has(s.video_id)) continue;
           if (s.state == null) {
             if (s.duration_s > maxS) continue;
             this.#ensureSong(s.video_id, now);
             added += Number(ins.run(s.video_id, now, now, w).changes);
-          } else if (s.state === "queued" && (s.reason === "crawl" || s.reason === "prefetch") && s.weight < PERSIAN_WEIGHT) {
+          } else if (s.state === "queued" && (s.reason === "crawl" || s.reason === "prefetch") && s.weight < base) {
             boosted += Number(up.run(w, now, s.video_id).changes);
           }
         }

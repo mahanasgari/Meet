@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Catalog } from "../src/catalog.js";
 import { PERSIAN_WEIGHT, findPersianArtists, isPersianText } from "../src/persian.js";
+import { CHART_IDS } from "../src/persian_chart.js";
 
 const NOW = Date.UTC(2026, 10, 30, 12);
 const open = () => new Catalog(join(mkdtempSync(join(tmpdir(), "fa-")), "catalog.db"));
@@ -76,5 +77,21 @@ test("nextArtistPages: Persian artists' pages first", () => {
   assert.equal(next[0], "UCfa");
   assert.equal(next.length, 2);
   assert.equal(new Set(next).size, 2);
+  c.close();
+});
+
+test("the chart's artists: always on the list, their songs before the other Persian ones", () => {
+  const c = open();
+  const [chart] = CHART_IDS;
+  assert.ok([...CHART_IDS].every((id) => /^UC[\w-]{22}$/.test(id)));
+  assert.equal(findPersianArtists(c.db).get(chart), "chart");
+  c.saveArtistPage("UCfa1", { name: "Big", subscribers: 5e6, songs: [song("bigbigbig01", "a")] }, NOW);
+  c.saveArtistPage(chart, { name: "Small", subscribers: 5, songs: [song("chartsong01", "b")] }, NOW);
+  c.boostPersian(["UCfa1"], NOW);
+  // Waiting as an ordinary Persian song: moved up.
+  c.enqueue(["chartsong01"], "crawl", NOW, new Map([["chartsong01", PERSIAN_WEIGHT + 5]]));
+  assert.equal(c.boostPersian([chart], NOW).boosted, 1);
+  c.enqueue(["listener001"], "interest", NOW);
+  assert.deepEqual(c.nextJobs("s", 3, NOW + 1), ["listener001", "chartsong01", "bigbigbig01"]);
   c.close();
 });

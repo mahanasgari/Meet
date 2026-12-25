@@ -7,7 +7,7 @@
 // boost (after what listeners asked for, before everything else). One
 // request every few seconds; each artist again after a month (new releases).
 import { parseArtistPage, parseSongList, crawlWeight } from "./artist_crawl.js";
-import { PERSIAN_WEIGHT } from "./persian.js";
+import { persianWeight } from "./persian.js";
 
 const MAX_SONG_S = 15 * 60; // not concerts, mixes or full albums
 const MAX_PAGES = 40; // song list pages (~100 each)
@@ -88,7 +88,7 @@ export class PersianDeepCrawler {
       keep.map((s) => s.videoId),
       "crawl",
       this.now(),
-      new Map(keep.map((s, i) => [s.videoId, PERSIAN_WEIGHT + crawlWeight(page.subscribers, i)])),
+      new Map(keep.map((s, i) => [s.videoId, persianWeight(id) + crawlWeight(page.subscribers, i)])),
     );
     return { songs: list.length, albums, queued };
   }

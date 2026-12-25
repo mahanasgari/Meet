@@ -21,7 +21,7 @@ export const FAQ = {
         id: "sign-in",
         title: "Sign-in",
         items: [
-          ["What do I need to get in?", "An invite code from a friend or from the person who sent you the app: with a valid code you’re in right away. You then use a username and password, Google or email."],
+          ["What do I need to get in?", "With an invite code from a friend you’re in right away. No code? Sign up with Google or email and we’ll approve you by hand, usually within a day."],
           ["How do I sign in on a second device?", "Use the same account: your username and password, or the same Google or email sign-in you used before."],
           ["My code or password doesn’t work", "Check the letters and try again. After many wrong tries you have to wait a while. Still stuck? Write to us."],
         ],

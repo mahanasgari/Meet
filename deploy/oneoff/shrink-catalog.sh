@@ -24,7 +24,7 @@ down() {
   [ -z "$PRUNER" ] || docker stop -t 60 "$PRUNER" >/dev/null 2>&1 || true
   [ -z "$BOT" ] || docker stop -t 30 "$BOT" >/dev/null
 }
-sql() { docker run --rm -i --network none --user node --memory 700m -v "$DIR:/c" --entrypoint node "$IMG" --no-warnings --input-type=module -; }
+sql() { docker run --rm -i --name "${SQLNAME:-mp-shrink}" --network none --user node --memory 700m -v "$DIR:/c" --entrypoint node "$IMG" --no-warnings --input-type=module -; }
 
 case "${1:-}" in
   --finish)

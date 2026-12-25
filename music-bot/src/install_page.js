@@ -8,7 +8,7 @@ export const GUIDE = {
   en: {
     dir: "ltr",
     title: "Install MiniPlayer",
-    intro: "Choose your device. It takes about two minutes, and you need an invite code from a friend.",
+    intro: "Choose your device. It takes about two minutes. With an invite code you’re in right away; without one, sign up and we’ll approve you, usually within a day.",
     download: "Go to the downloads",
     web: "Open the web app",
     devices: [
@@ -21,7 +21,7 @@ export const GUIDE = {
           "Open the downloaded file, from the browser’s downloads or from the Files app.",
           "The first time, the phone says it can’t install apps from this source. Tap **Settings** in that message, turn on **Allow from this source**, then go back.",
           "Tap **Install**. If **Google Play Protect** says it doesn’t know the app, tap **Scan app** or **Install anyway**.",
-          "Open MiniPlayer and enter your invite code.",
+          "Open MiniPlayer and sign up, or enter your invite code.",
         ],
         help: [
           ["“App not installed”", "Your phone may be an older 32-bit one: use the link **For older phones** on the download page. Also check that the phone has some free space."],
@@ -64,7 +64,7 @@ export const GUIDE = {
           "Open **miniplayer.ir** in **Safari**.",
           "Tap the **Share** button. On newer versions it is behind the three dots **•••** next to the address.",
           "Scroll down and tap **Add to Home Screen**. If you see **Open as Web App**, keep it on. Then tap **Add**.",
-          "Open MiniPlayer from its new icon and enter your invite code there.",
+          "Open MiniPlayer from its new icon and sign up there, or enter your invite code.",
         ],
         help: [
           ["Is there an App Store app?", "Not now. The web app opens full screen from its own icon."],
@@ -78,7 +78,7 @@ export const GUIDE = {
         steps: [
           "On the download page, click **Download installer** and open the file.",
           "If Windows says **Windows protected your PC**, click **More info**, then **Run anyway**. It says this about apps it hasn’t seen often.",
-          "Follow the installer, open MiniPlayer and enter your invite code.",
+          "Follow the installer, open MiniPlayer and sign up, or enter your invite code.",
         ],
         help: [
           ["I’m not allowed to install apps on this computer", "Use **Portable (no install)**: unzip it anywhere and open **mini_player.exe**. Or use the web app."],
@@ -91,7 +91,7 @@ export const GUIDE = {
         steps: [
           "Ubuntu, Debian and Mint: download the **.deb** and open it. Or, in a terminal in the same folder: `sudo apt install ./` followed by the file’s name.",
           "Other systems: download the **.tar.gz**, unpack it and run **mini_player**.",
-          "Open MiniPlayer and enter your invite code.",
+          "Open MiniPlayer and sign up, or enter your invite code.",
         ],
         help: [],
       },
@@ -99,7 +99,7 @@ export const GUIDE = {
         id: "other",
         name: "Mac and other computers",
         link: "web",
-        steps: ["Open **miniplayer.ir** in Chrome, Edge, Safari or Firefox and enter your invite code. There is nothing to install."],
+        steps: ["Open **miniplayer.ir** in Chrome, Edge, Safari or Firefox and sign up, or enter your invite code. There is nothing to install."],
         help: [],
       },
     ],

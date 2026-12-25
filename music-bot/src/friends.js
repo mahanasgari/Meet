@@ -116,6 +116,7 @@ export class Friends {
       photo: main && album.mainAt > face.at ? main : null,
       photos: main ? [main, ...ids.filter((x) => x !== main)] : ids,
       public: open,
+      plus: !blocked && this.accounts.access(uid).plan.id !== "free", // the ring around their picture
       at,
     };
   }

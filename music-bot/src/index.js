@@ -62,12 +62,13 @@ import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
 import { LastfmClient, LastfmEnricher } from "./lastfm.js";
 import { MusicBrainzClient, ListenBrainzClient, MusicBrainzEnricher } from "./musicbrainz.js";
 import { PlayHistory } from "./play_history.js";
-import { Connect } from "./connect.js";
+import { Connect, cleanState } from "./connect.js";
 import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from "./song_links.js";
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
+import { FriendsNow, renderRoomPage } from "./friends_now.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { DeviceSessions, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
@@ -268,6 +269,7 @@ const codeLimiter = new RateLimiter(LIMITS.codeRoutes, TEN_MIN);
 // What a signed-in account may do to itself (password, deletion, invites), per account.
 const accountLimiter = new RateLimiter(10, TEN_MIN);
 const friendPageLimiter = new RateLimiter(120, 10 * 60_000);
+const roomPageLimiter = new RateLimiter(120, 10 * 60_000);
 // Changing the username: availability checks while typing, and the change.
 const usernameCheckLimiter = new RateLimiter(120, 10 * 60_000);
 const usernameChangeLimiter = new RateLimiter(5, 60 * 60_000);
@@ -1643,6 +1645,7 @@ const safety = new AccountSafety({
     ["playlists", (uid) => publicPlaylists?.removeOwner(uid)],
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["friends", (uid) => friends?.removeAll(uid)],
+    ["friends now", (uid) => friendsNow.removeAll(uid)],
     ["support", (uid) => support?.removeAll(uid)],
     ["usage", (uid) => {
       delete usage.data[uid];
@@ -1808,6 +1811,7 @@ const songLinks = sharedDocs
   : null;
 // "Play on my other device": an account's open apps, in memory on home.
 const connect = new Connect();
+const friendsNow = new FriendsNow({ hosts: (room, uid) => jamSessions.get(room)?.host === uid });
 
 // Every song each account played (History), on all servers.
 const playHistory = sharedDocs ? new PlayHistory(sharedDocs) : null;
@@ -5022,7 +5026,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: "device_gone" });
         return;
       }
-      connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state });
+      const device = connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state });
+      if (device && friends && photosOn(req.mpUser)) {
+        friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends, room: body.room });
+        for (const invite of friendsNow.take(req.mpUser)) connect.push(req.mpUser, "invite", invite);
+      }
       let gone = false;
       req.on("close", () => (gone = true));
       const r = await connect.poll(req.mpUser, body.device, {
@@ -5822,7 +5830,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // The account's photo album (its friends see it too, with ?user=) and friends.
-      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "photo/report") {
+      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "friends/now" || sub === "friends/invite" || sub === "photo/report") {
         if (!requireApiToken(req, res)) return;
         const uid = req.mpUser;
         if (!uid || !accounts.usernameOf(uid)) {
@@ -5834,6 +5842,48 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         res.setHeader("Cache-Control", "private, no-store");
+        // Friends listening now, and asking one of them into a room.
+        if (sub === "friends/now") {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          const list = [];
+          for (const id of friends.ids(uid)) {
+            const now = photosOn(id) && friendsNow.of(id);
+            const username = now && accounts.usernameOf(id);
+            if (username) list.push({ username, ...now, track: blocks.flag([now.track])[0] });
+          }
+          sendJson(res, 200, { friends: list });
+          return;
+        }
+        if (sub === "friends/invite") {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          const body = await readBody(req, 2_000).catch(() => null);
+          const to = friends.friendUid(uid, body?.user);
+          const room = typeof body?.room === "string" ? getJam(body.room) : null;
+          // Only into a room one is in.
+          const inside = room && (room.host === uid || (room.seats && Object.hasOwn(room.seats, uid) && room.seats[uid].at > 0));
+          if (!to || !photosOn(to) || !inside) {
+            sendJson(res, 404, { error: to ? "room_not_found" : "not_found" });
+            return;
+          }
+          const username = accounts.usernameOf(uid);
+          try {
+            friendsNow.invite(uid, to, { room: room.roomId, user: username, name: accounts.profile(username).displayName || null });
+          } catch {
+            sendJson(res, 429, { error: "too_many" });
+            return;
+          }
+          // Now, if an app of theirs is waiting; else when one next checks in
+          // (a resting phone's queue is dropped after a while).
+          if (connect.listening(to)) for (const i of friendsNow.take(to)) connect.push(to, "invite", i);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
         if (sub === "friends" || sub === "friends/find") {
           const find = sub === "friends/find";
           try {
@@ -6727,6 +6777,21 @@ const server = http.createServer(async (req, res) => {
       const who = friendPageLimiter.hit(clientIp(req)) ? friends.owner(friendLink[1]) : null;
       res.writeHead(who ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(req.method === "HEAD" ? undefined : renderFriendPage(who, { base: SONG_LINK_BASE, code: friendLink[1].toUpperCase() }));
+      return;
+    }
+    // A Listen Together room's link.
+    const roomLink = url.pathname.match(/^(?:\/web)?\/j\/([a-z0-9]{8,40})\/?$/i);
+    if ((req.method === "GET" || req.method === "HEAD") && roomLink) {
+      const code = roomLink[1].toLowerCase();
+      if (HOME_URL) {
+        res.writeHead(302, { Location: `${SONG_LINK_BASE}/j/${code}` });
+        res.end();
+        return;
+      }
+      const room = roomPageLimiter.hit(clientIp(req)) ? getJam(code) : null;
+      const song = room && blocks.flag(room.queue.slice(room.index, room.index + 1))[0];
+      res.writeHead(room ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : renderRoomPage(room && { song: song && !song.blocked ? song : null }, { code }));
       return;
     }
     // An invite link's page: who invited them, the code, the way into the app.

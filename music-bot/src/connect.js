@@ -16,7 +16,7 @@ export const CONNECT_COMMANDS = new Set(["transfer", "handback", "play", "pause"
 
 const str = (v, n) => (typeof v === "string" ? v.trim().slice(0, n) : "");
 
-function cleanState(s) {
+export function cleanState(s) {
   if (!s || typeof s !== "object") return null;
   const t = s.track && typeof s.track === "object" ? s.track : null;
   return {
@@ -52,7 +52,9 @@ export class Connect {
   #user(uid) {
     let u = this.users.get(uid);
     if (!u) {
-      u = { devices: new Map(), queues: new Map(), waiters: new Set(), seq: 0 };
+      // Numbers go on from the clock: after a restart, apps still hold the last
+      // number they got and drop anything lower.
+      u = { devices: new Map(), queues: new Map(), waiters: new Set(), seq: this.now() };
       this.users.set(uid, u);
     }
     return u;
@@ -117,6 +119,25 @@ export class Connect {
     u.queues.set(target, q);
     this.#wake(u);
     return true;
+  }
+
+  /** True while an app of [uid] waits on a poll: what is pushed now arrives. */
+  listening(uid) {
+    return Boolean(this.users.get(uid)?.waiters.size);
+  }
+
+  /** From the server itself: [cmd] for every device of [uid] online now. How many got it. */
+  push(uid, cmd, args = {}) {
+    const online = this.devices(uid);
+    const u = this.users.get(uid);
+    for (const d of online) {
+      const q = u.queues.get(d.id) || [];
+      q.push({ seq: ++u.seq, cmd, args, from: "", at: this.now() });
+      if (q.length > MAX_QUEUED) q.splice(0, q.length - MAX_QUEUED);
+      u.queues.set(d.id, q);
+    }
+    if (online.length) this.#wake(u);
+    return online.length;
   }
 
   /**

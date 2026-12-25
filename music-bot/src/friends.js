@@ -124,6 +124,17 @@ export class Friends {
     return Boolean(this.#get("SELECT 1 FROM friends WHERE uid = ? AND friend = ?", a, b));
   }
 
+  /** The uids of [uid]'s friends. */
+  ids(uid) {
+    return this.#all("SELECT friend AS id FROM friends WHERE uid = ?", uid).map((r) => r.id);
+  }
+
+  /** The uid behind [user] when they are [uid]'s friend, or null. */
+  friendUid(uid, user) {
+    const other = this.#uidOf(user);
+    return other && this.are(uid, other) ? other : null;
+  }
+
   #blocks(a, b) {
     return Boolean(this.#get("SELECT 1 FROM blocks WHERE uid = ? AND blocked = ?", a, b));
   }

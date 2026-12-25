@@ -282,3 +282,24 @@ test("an approved Google user is in the Users list, can't be redeemed, and can b
   t.signups.approve(r.id, "again");
   assert.equal(t.invites.list().filter((e) => e.uid === r.uid).length, 1);
 });
+
+test("someone already in with a friend's invite signs up with Google on that uid, even in approval mode", async () => {
+  const t = setup("approval");
+  const inviter = "999999999999";
+  const inv = t.invites.createForUser(inviter, "Friend");
+  t.invites.redeem(inv.code); // the friend's device now holds a token for inv.uid
+  const r = await t.signIn({ holderUid: inv.uid });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.uid, inv.uid);
+  assert.equal(r.body.created, true);
+  assert.equal(t.created.length, 0, "no approval request");
+  // An unknown uid (no invite) still waits for the admin.
+  const t2 = setup("approval");
+  assert.equal((await t2.signIn({ holderUid: "123456789abc" })).status, 202);
+  // A blocked invite does not let them in.
+  const t3 = setup("approval");
+  const inv3 = t3.invites.createForUser(inviter, "Friend");
+  t3.invites.redeem(inv3.code);
+  t3.invites.setDisabled(inv3.code, true);
+  assert.equal((await t3.signIn({ holderUid: inv3.uid })).status, 202);
+});

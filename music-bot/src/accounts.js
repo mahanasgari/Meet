@@ -31,11 +31,45 @@ const normalizeRecovery = (c) => {
 
 const cleanName = (u) => String(u || "").trim().toLowerCase();
 
+const DAY_MS = 86_400_000;
+
+/** What a username may look like (signing up and changing it). */
+export const USERNAME_RE = /^[a-z0-9_.]{3,24}$/;
+
+/**
+ * Names nobody gets: they would read as the app or its staff, or as a
+ * part of a link. Checked on sign-up and on a change (old accounts keep theirs).
+ */
+export const RESERVED_USERNAMES = new Set([
+  "admin", "administrator", "root", "system", "support", "help", "helpdesk", "staff", "team", "official",
+  "moderator", "mod", "security", "abuse", "info", "contact", "feedback", "billing", "payments", "pay",
+  "miniplayer", "mini_player", "mini.player", "mini", "bitchord", "music", "player", "app", "api", "www",
+  "account", "accounts", "settings", "profile", "me", "you", "user", "users", "username", "login", "logout",
+  "signup", "signin", "register", "invite", "invites", "friends", "friend", "share", "download", "downloads",
+  "explore", "search", "home", "null", "undefined", "anonymous", "everyone", "nobody", "test", "tester",
+]);
+
+/** Why [name] can't be a new username ("bad_username", "reserved"), or null. */
+export function usernameShapeProblem(name) {
+  const n = cleanName(name);
+  if (!USERNAME_RE.test(n)) return "bad_username";
+  if (RESERVED_USERNAMES.has(n) || RESERVED_USERNAMES.has(n.replace(/[._]/g, ""))) return "reserved";
+  return null;
+}
+
 export class AccountStore {
   /** [backend] (shared_docs): accounts kept in the synced store, shared by every server. */
   /** [dataDocs] (a SharedDocs): each account's library copy, synced too. */
-  constructor({ dir, backend = null, dataDocs = null, importData = false }) {
+  /**
+   * [renameCooldownDays]: how often a username may change; [aliasDays]: how
+   * long the old one still finds the account (sign-in, friends) and stays
+   * closed to everyone else.
+   */
+  constructor({ dir, backend = null, dataDocs = null, importData = false, renameCooldownDays = 30, aliasDays = 30, now = Date.now }) {
     this.dir = dir;
+    this.renameCooldownMs = Math.max(0, Number(renameCooldownDays) || 0) * DAY_MS;
+    this.aliasMs = Math.max(0, Number(aliasDays) || 0) * DAY_MS;
+    this.now = now;
     this.file = join(dir, "accounts.json");
     this.data = { users: {} };
     try {
@@ -78,6 +112,113 @@ export class AccountStore {
 
   usernameOf(uid) {
     return Object.keys(this.data.users).find((n) => this.data.users[n].uid === uid) || null;
+  }
+
+  /** An account's old usernames that still lead to it ({ name, until }). */
+  #liveAliases(u, now = this.now()) {
+    return (Array.isArray(u?.aliases) ? u.aliases : []).filter((a) => a && typeof a.name === "string" && Date.parse(a.until) > now);
+  }
+
+  /**
+   * The account key for [username]: the username itself, or the account
+   * that had it until lately (its alias window). Null: nobody.
+   */
+  #keyOf(username) {
+    const n = cleanName(username).replace(/^@/, "");
+    if (!n) return null;
+    if (Object.hasOwn(this.data.users, n)) return n;
+    const now = this.now();
+    for (const [k, u] of Object.entries(this.data.users)) {
+      if (this.#liveAliases(u, now).some((a) => a.name === n)) return k;
+    }
+    return null;
+  }
+
+  #entry(username) {
+    const k = this.#keyOf(username);
+    return k ? this.data.users[k] : undefined;
+  }
+
+  /** The uid behind a username or a recent old one, or null. */
+  uidOf(username) {
+    return this.#entry(username)?.uid || null;
+  }
+
+  /** No account has [name], nor had it within the alias window. */
+  #nameFree(name) {
+    return !this.#keyOf(name);
+  }
+
+  /**
+   * Whether [uid] may take [name] now: { ok: true } or { ok: false, error }
+   * (bad_username, reserved, taken, same).
+   */
+  checkUsername(uid, name) {
+    const n = cleanName(name).replace(/^@/, "");
+    const mine = this.usernameOf(uid);
+    if (mine && n === mine) return { ok: false, error: "same" };
+    const shape = usernameShapeProblem(n);
+    if (shape) return { ok: false, error: shape };
+    const holder = this.#keyOf(n);
+    // Their own old name (still held for them) may be taken back.
+    if (holder && holder !== mine) return { ok: false, error: "taken" };
+    return { ok: true };
+  }
+
+  /** When [uid] may change the username next, and which old names still lead to it. */
+  usernameInfo(uid) {
+    const u = this.data.users[this.usernameOf(uid)];
+    if (!u) return null;
+    const now = this.now();
+    const last = Date.parse(u.renamedAt || "");
+    const next = Number.isFinite(last) ? last + this.renameCooldownMs : 0;
+    return {
+      renamedAt: u.renamedAt || null,
+      nextChangeAt: next > now ? new Date(next).toISOString() : null,
+      cooldownDays: Math.round(this.renameCooldownMs / DAY_MS),
+      aliasDays: Math.round(this.aliasMs / DAY_MS),
+      aliases: this.#liveAliases(u, now).map((a) => ({ name: a.name, until: a.until })),
+    };
+  }
+
+  /**
+   * Changes [uid]'s username to [name]. The account (uid, friends, photos,
+   * library) stays; the old name keeps leading to it for the alias window
+   * and nobody else can take it then. At most once per cooldown.
+   * Returns { username, previous, nextChangeAt, aliasUntil }.
+   */
+  rename(uid, name) {
+    const old = this.usernameOf(uid);
+    if (!old) throw new Error("no_account");
+    const u = this.data.users[old];
+    const n = cleanName(name).replace(/^@/, "");
+    const check = this.checkUsername(uid, n);
+    if (!check.ok) throw new Error(check.error);
+    const now = this.now();
+    const last = Date.parse(u.renamedAt || "");
+    if (Number.isFinite(last) && now - last < this.renameCooldownMs) {
+      const e = new Error("too_soon");
+      e.nextChangeAt = new Date(last + this.renameCooldownMs).toISOString();
+      throw e;
+    }
+    const at = new Date(now).toISOString();
+    const aliasUntil = new Date(now + this.aliasMs).toISOString();
+    u.aliases = [
+      ...this.#liveAliases(u, now).filter((a) => a.name !== n && a.name !== old),
+      ...(this.aliasMs > 0 ? [{ name: old, until: aliasUntil }] : []),
+    ].slice(-5);
+    if (!u.aliases.length) delete u.aliases;
+    u.renamedAt = at;
+    u.usernameHistory = [...(Array.isArray(u.usernameHistory) ? u.usernameHistory : []), { from: old, to: n, at }].slice(-20);
+    delete this.data.users[old];
+    this.data.users[n] = u;
+    this.#save();
+    return {
+      username: n,
+      previous: old,
+      nextChangeAt: new Date(now + this.renameCooldownMs).toISOString(),
+      aliasUntil: this.aliasMs > 0 ? aliasUntil : null,
+    };
   }
 
   /** What decides how a deletion is confirmed (no hashes). */
@@ -161,7 +302,7 @@ export class AccountStore {
 
   /** Public profile fields (no hashes). */
   profile(username) {
-    const u = this.data.users[cleanName(username)];
+    const u = this.#entry(username);
     if (!u) return null;
     return {
       uid: u.uid,
@@ -177,13 +318,16 @@ export class AccountStore {
     };
   }
 
-  signup({ username, password, uid }) {
+  /** [system]: a name the server picked (user1234), not typed by someone. */
+  signup({ username, password, uid, system = false }) {
     const name = cleanName(username);
-    if (!/^[a-z0-9_.]{3,24}$/.test(name)) throw new Error("bad_username");
+    if (!USERNAME_RE.test(name)) throw new Error("bad_username");
     const pw = String(password ?? "");
     if (pw.length < 8 || pw.length > 200) throw new Error("bad_password");
     if (this.usernameOf(uid)) throw new Error("has_account");
-    if (this.data.users[name]) throw new Error("taken");
+    // A name someone just left is still theirs for a while.
+    if (!this.#nameFree(name)) throw new Error("taken");
+    if (!system && RESERVED_USERNAMES.has(name)) throw new Error("reserved");
     const recoveryCode = newRecoveryCode();
     const salt = randomBytes(16).toString("hex");
     const recoverySalt = randomBytes(16).toString("hex");
@@ -202,7 +346,7 @@ export class AccountStore {
   }
 
   login({ username, password }) {
-    const u = this.data.users[cleanName(username)];
+    const u = this.#entry(username);
     // Same work for unknown names so timing doesn't reveal them.
     const ok = matches(String(password ?? "").slice(0, 200), u?.salt, u?.hash || "00");
     if (!u || !ok) return null;
@@ -212,7 +356,7 @@ export class AccountStore {
   }
 
   recover({ username, recoveryCode, newPassword }) {
-    const u = this.data.users[cleanName(username)];
+    const u = this.#entry(username);
     const pw = String(newPassword ?? "");
     if (pw.length < 8 || pw.length > 200) return null;
     const ok = matches(normalizeRecovery(recoveryCode), u?.recoverySalt, u?.recoveryHash || "00");
@@ -254,7 +398,7 @@ export class AccountStore {
    * out with no recovery code). Master token only (POST /account/admin/password).
    */
   adminSetPassword({ username, newPassword }) {
-    const u = this.data.users[cleanName(username)];
+    const u = this.#entry(username);
     if (!u) throw new Error("no_account");
     const pw = String(newPassword ?? "");
     if (pw.length < 8 || pw.length > 200) throw new Error("bad_password");
@@ -326,11 +470,11 @@ export class AccountStore {
     if (base.length < 3) base = `g_${base}`;
     let name = base.slice(0, 20);
     let n = 0;
-    while (this.data.users[name] && n < 50) {
+    while ((!this.#nameFree(name) || RESERVED_USERNAMES.has(name)) && n < 50) {
       n++;
       name = `${base.slice(0, 18)}${n}`;
     }
-    if (this.data.users[name]) throw new Error("taken");
+    if (!this.#nameFree(name)) throw new Error("taken");
     const salt = randomBytes(16).toString("hex");
     const recoveryCode = newRecoveryCode();
     const recoverySalt = randomBytes(16).toString("hex");
@@ -409,8 +553,8 @@ export class AccountStore {
     if (!uid) return null;
     if (this.usernameOf(uid)) throw new Error("has_account");
     let name;
-    for (let n = 0; !name || this.data.users[name]; n++) name = `user${randomInt(1000, n < 20 ? 10_000 : 100_000_000)}`;
-    const { recoveryCode } = this.signup({ username: name, password: randomBytes(24).toString("hex"), uid });
+    for (let n = 0; !name || !this.#nameFree(name); n++) name = `user${randomInt(1000, n < 20 ? 10_000 : 100_000_000)}`;
+    const { recoveryCode } = this.signup({ username: name, password: randomBytes(24).toString("hex"), uid, system: true });
     Object.assign(this.data.users[name], { [field]: value, noPassword: true, lastLoginAt: new Date().toISOString() });
     this.#save();
     return { uid, username: name, created: true, recoveryCode };

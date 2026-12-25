@@ -1,5 +1,6 @@
 // Friends (home only): both sides must agree. People are named by username
-// here and in the app, never by uid. What the other side is not told:
+// here and in the app, never by uid; everything is stored by uid, so a
+// changed username changes nothing here (the old one finds them for a while). What the other side is not told:
 //  - declined: the sender keeps seeing "requested" (and can ask again after
 //    30 days);
 //  - blocked: the blocked person's request looks sent and never arrives;
@@ -200,10 +201,11 @@ export class Friends {
 
   #uidOf(user) {
     const name = String(user || "").trim().replace(/^@/, "").toLowerCase();
-    // Own names only: "constructor" is no account.
-    return /^[a-z0-9_.]{1,40}$/.test(name) && Object.hasOwn(this.accounts.data.users, name)
-      ? this.accounts.data.users[name].uid
-      : null;
+    // Own names only: "constructor" is no account. A name changed lately
+    // still finds its person (old links and lists keep working).
+    if (!/^[a-z0-9_.]{1,40}$/.test(name)) return null;
+    if (this.accounts.uidOf) return this.accounts.uidOf(name);
+    return Object.hasOwn(this.accounts.data.users, name) ? this.accounts.data.users[name].uid : null;
   }
 
   /** The uid of [user] when [uid] may see their photo [id], or null. */

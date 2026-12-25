@@ -369,3 +369,95 @@ export class Usage {
     return { today: u.days[today] || 0, last7, lastSeen: u.lastSeen };
   }
 }
+
+// --- What the inviter sees of their invites, and the reward for later.
+
+const ACTIVE_MS = 7 * 86_400_000;
+
+/** "K7P2-QX9M" → "K7P2QX9M" (the form in links: /i/<code>). */
+export const linkCode = (code) => normalizeCode(code).replace(/-/g, "");
+
+/**
+ * The inviter's invites with how far each friend got: "sent" (nobody used
+ * it yet), "joined" (used; [friend] is their username once they made an
+ * account) or "active" (used the app in the last 7 days). Newest first.
+ * [usernameOf](uid) and [lastSeen](uid) (ISO or null) come from the server.
+ */
+export function describeInvites(entries, { usernameOf = () => null, lastSeen = () => null, base = "", now = Date.now() } = {}) {
+  return entries
+    .map((e) => {
+      const used = (e.redeemed || 0) > 0;
+      const seen = used ? Date.parse(lastSeen(e.uid) || "") : NaN;
+      const status = !used ? "sent" : Number.isFinite(seen) && now - seen < ACTIVE_MS ? "active" : "joined";
+      return {
+        code: e.code,
+        name: e.name,
+        created: e.created,
+        redeemed: e.redeemed || 0,
+        status,
+        friend: used ? usernameOf(e.uid) || null : null,
+        joinedAt: used ? e.lastRedeemed || null : null,
+        ...(base ? { link: `${base}/i/${linkCode(e.code)}` } : {}),
+      };
+    })
+    .sort((a, b) => String(b.created).localeCompare(String(a.created)));
+}
+
+/**
+ * The reward for inviting (planned: a week of Plus for each invited friend
+ * who stays active). [on] false: shown as "coming soon", nothing is given.
+ * Nothing here changes a plan.
+ */
+export function inviteReward(described, { on = false, daysPerFriend = 7 } = {}) {
+  const active = described.filter((d) => d.status === "active").length;
+  return { on: Boolean(on), daysPerFriend, activeFriends: active, earnedDays: on ? active * daysPerFriend : 0 };
+}
+
+const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/**
+ * The page an invite link (/i/<code>) opens: who invited them, the code, and
+ * a button into the app. [who] null: the code is unknown or used up.
+ */
+export function renderInvitePage(who, { base, code }) {
+  const c = escHtml(normalizeCode(code));
+  const plain = escHtml(linkCode(code));
+  const inviter = who ? escHtml(who.name || who.username || "A friend") : "";
+  const title = who ? `${inviter} invited you to MiniPlayer` : "This invite no longer works";
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>${title}</title>
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${who ? "Music, lyrics and your library on every device. Your invite code is inside." : "Ask your friend for a new one."}">
+<meta property="og:url" content="${escHtml(base)}/i/${plain}">
+<meta name="robots" content="noindex"><meta name="theme-color" content="#0b0b0d">
+<link rel="icon" href="/favicon.png">
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0b0d; color: #f4f4f6;
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Vazirmatn, Tahoma, sans-serif; text-align: center; }
+  main { padding: 24px; max-width: 380px; }
+  .mark { width: 76px; height: 76px; margin: 0 auto 18px; border-radius: 22px; background: #ff2d55; color: #fff;
+    display: grid; place-items: center; font-size: 38px; }
+  h1 { margin: 0 0 6px; font-size: 24px; line-height: 1.25; unicode-bidi: plaintext; overflow-wrap: anywhere; }
+  p { margin: 0; color: #a0a0a8; }
+  .code { margin: 22px auto 0; padding: 14px 18px; border-radius: 16px; background: #1c1c20; font-size: 26px;
+    font-weight: 700; letter-spacing: 4px; color: #fff; user-select: all; }
+  a.open { display: inline-block; margin: 22px 0 14px; padding: 13px 28px; border-radius: 999px; background: #ff2d55;
+    color: #fff; text-decoration: none; font-weight: 600; }
+  small { display: block; color: #74747c; margin-top: 8px; }
+</style></head>
+<body><main>
+<div class="mark" aria-hidden="true">&#9835;</div>
+${who ? `<h1>${title}</h1><p>Music, lyrics and your library on every device.</p>
+<div class="code" aria-label="Invite code">${c}</div>
+<small>Your invite code. It works once.</small>
+<a class="open" id="open" href="miniplayer://i/${plain}">Open MiniPlayer</a>
+<p id="note">No app yet? <a href="/?i=${plain}" style="color:#ff6b88">Use it in the browser</a> and enter the code.</p>
+<script>
+  var open = document.getElementById('open'), ua = navigator.userAgent;
+  if (/Android/i.test(ua)) open.href = 'intent://i/${plain}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;S.browser_fallback_url=' + encodeURIComponent(location.origin + '/?i=${plain}') + ';end';
+  else if (/iPhone|iPad|iPod/.test(ua)) open.href = '/?i=${plain}';
+</script>` : `<h1>${title}</h1><p>Ask your friend for a new one.</p>`}
+</main></body></html>`;
+}

@@ -161,6 +161,11 @@ export class PublicPlaylists {
     return true;
   }
 
+  /** The owner changed their username: their playlists show the new one. */
+  renameOwner(owner, ownerName) {
+    return this.db.prepare("UPDATE playlists SET owner_name=? WHERE owner=?").run(String(ownerName), String(owner)).changes;
+  }
+
   /** A deleted account: its playlists, saves and reports. */
   removeOwner(uid) {
     for (const r of this.db.prepare("SELECT id FROM playlists WHERE owner=?").all(uid)) this.remove(r.id, uid);

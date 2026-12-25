@@ -147,11 +147,21 @@ export class SignupStore {
  * returns { status, body }. A mirror ([isMirror], answering because home is
  * down) only logs existing accounts in: home decides who gets a new one.
  */
-export function googleSignIn({ verified, inviteCode, accounts, invites, signups, isMirror, isBlocked, makeToken }) {
+export function googleSignIn({ verified, inviteCode, holderUid = null, accounts, invites, signups, isMirror, isBlocked, makeToken }) {
   const fail = (status, error) => ({ status, body: { error } });
   const existing = accounts.findByGoogleSub(verified.sub);
   let uidForNew = null;
-  if (!existing) {
+  // Someone who already came in with a friend's invite (this device holds
+  // its token, no account yet) was let in: Google makes their account on
+  // that uid (their invite shows as joined) instead of queueing them.
+  const held = !existing && holderUid && !accounts.usernameOf(holderUid)
+    ? invites.list?.().find((e) => e.uid === holderUid && !e.disabled && (e.redeemed || 0) > 0 && e.maxRedeems !== 0)
+    : null;
+  if (!existing && held && !isBlocked(holderUid)) {
+    if (isMirror) return fail(503, "home_unreachable");
+    if (invites.registrationMode() === "disabled") return fail(403, "registration_disabled");
+    uidForNew = holderUid;
+  } else if (!existing) {
     if (isMirror) return fail(503, "home_unreachable");
     const mode = invites.registrationMode();
     if (mode === "disabled") return fail(403, "registration_disabled");

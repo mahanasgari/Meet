@@ -111,6 +111,10 @@ import {
   InviteStore,
   RateLimiter,
   Usage,
+  describeInvites,
+  inviteReward,
+  linkCode,
+  renderInvitePage,
 } from "./invites.js";
 import {
   AudioFrame,
@@ -238,6 +242,12 @@ const signupPollLimiter = new RateLimiter(150, 10 * 60_000);
 // Asking for and typing SMS / email codes (sends have their own limits).
 const codeLimiter = new RateLimiter(40, 10 * 60_000);
 const friendPageLimiter = new RateLimiter(120, 10 * 60_000);
+// Changing the username: availability checks while typing, and the change.
+const usernameCheckLimiter = new RateLimiter(120, 10 * 60_000);
+const usernameChangeLimiter = new RateLimiter(5, 60 * 60_000);
+// The reward for inviting friends (a week of Plus per active friend): shown
+// as "coming soon" until INVITE_REWARDS=1; nothing gives a plan yet.
+const INVITE_REWARDS = process.env.INVITE_REWARDS === "1";
 const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 // Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
@@ -1466,6 +1476,9 @@ const accounts = sharedDocs
       dir: joinPath(SHARES, "accounts"),
       dataDocs: sharedDocs,
       importData: !HOME_URL,
+      // How often a username may change, and how long the old one still leads to the account.
+      renameCooldownDays: Number(process.env.USERNAME_COOLDOWN_DAYS ?? 30),
+      aliasDays: Number(process.env.USERNAME_ALIAS_DAYS ?? 30),
       backend: docsBackend(sharedDocs, "accounts", {
         legacyLoad: HOME_URL ? null : () => {
           try {
@@ -5347,6 +5360,7 @@ const server = http.createServer(async (req, res) => {
           const r = googleSignIn({
             verified,
             inviteCode: body.inviteCode,
+            holderUid: req.mpUser || null,
             accounts,
             invites,
             signups,
@@ -5388,10 +5402,17 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (req.method === "GET") {
+          const described = describeInvites(invites.listByCreator(req.mpUser), {
+            usernameOf: (uid) => accounts.usernameOf(uid),
+            lastSeen: (uid) => usage.summary(uid).lastSeen,
+            base: SONG_LINK_BASE,
+          });
           sendJson(res, 200, {
             quota: invites.quotaOf(req.mpUser),
             remaining: invites.remainingQuota(req.mpUser),
-            invites: invites.listByCreator(req.mpUser),
+            mode: invites.registrationMode(),
+            invites: described,
+            reward: inviteReward(described, { on: INVITE_REWARDS }),
           });
           return;
         }
@@ -5402,7 +5423,8 @@ const server = http.createServer(async (req, res) => {
           }
           const body = await readBody(req, 2_000).catch(() => ({}));
           try {
-            sendJson(res, 200, invites.createForUser(req.mpUser, body.name));
+            const made = invites.createForUser(req.mpUser, body.name);
+            sendJson(res, 200, { ...made, link: `${SONG_LINK_BASE}/i/${linkCode(made.code)}` });
           } catch (e) {
             const code = String(e.message);
             sendJson(res, code === "quota_exhausted" ? 403 : 400, { error: code });
@@ -5416,6 +5438,54 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, e ? 200 : 404, e || { error: "not_found" });
         } catch (e) {
           sendJson(res, 409, { error: String(e.message) });
+        }
+        return;
+      }
+      // The username: when it may change, whether a name is free, the change.
+      if (sub === "username" && (req.method === "GET" || req.method === "POST")) {
+        if (!requireApiToken(req, res)) return;
+        const uid = req.mpUser;
+        if (!uid || !accounts.usernameOf(uid)) {
+          sendJson(res, 403, { error: "no_account" });
+          return;
+        }
+        res.setHeader("Cache-Control", "private, no-store");
+        if (req.method === "GET") {
+          const name = url.searchParams.get("name");
+          if (name == null) {
+            sendJson(res, 200, { username: accounts.usernameOf(uid), ...accounts.usernameInfo(uid) });
+            return;
+          }
+          if (!usernameCheckLimiter.hit(uid)) {
+            sendJson(res, 429, { error: "too_many_attempts" });
+            return;
+          }
+          sendJson(res, 200, { name: String(name).trim().toLowerCase().replace(/^@/, "").slice(0, 40), ...accounts.checkUsername(uid, String(name).slice(0, 40)) });
+          return;
+        }
+        if (!usernameChangeLimiter.hit(uid)) {
+          sendJson(res, 429, { error: "too_many_attempts" });
+          return;
+        }
+        const body = await readBody(req, 2_000).catch(() => null);
+        if (!body || typeof body.username !== "string") {
+          sendJson(res, 400, { error: "bad_body" });
+          return;
+        }
+        try {
+          const r = accounts.rename(uid, body.username.slice(0, 40));
+          try {
+            publicPlaylists?.renameOwner(uid, r.username);
+          } catch (e) {
+            console.error("[accounts] rename playlists", e.message);
+          }
+          console.log(`[accounts] ${uid} changed username @${r.previous} -> @${r.username}`);
+          sendJson(res, 200, { ...r, ...accounts.usernameInfo(uid) });
+        } catch (e) {
+          const code = String(e.message);
+          const status = { bad_username: 400, reserved: 409, taken: 409, same: 400, too_soon: 429, no_account: 403 }[code];
+          if (!status) console.error("[accounts] rename", e);
+          sendJson(res, status || 500, { error: status ? code : "failed", ...(e.nextChangeAt ? { nextChangeAt: e.nextChangeAt } : {}) });
         }
         return;
       }
@@ -5445,6 +5515,7 @@ const server = http.createServer(async (req, res) => {
             build: url.searchParams.get("build"),
             platform: url.searchParams.get("platform"),
           }),
+          ...(username ? { usernameChange: accounts.usernameInfo(req.mpUser) } : {}),
         });
         return;
       }
@@ -5621,8 +5692,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "empty" });
         return;
       }
+      // The account's @name first: invite names are often just "Friend".
+      const handle = req.mpUser ? accounts?.usernameOf(req.mpUser) : null;
       const who = req.mpUser
-        ? invites.list().find((e) => e.uid === req.mpUser)?.name || req.mpUser
+        ? (handle ? `@${handle}` : invites.list().find((e) => e.uid === req.mpUser)?.name || req.mpUser)
         : "owner";
       const entry = {
         at: new Date().toISOString(),
@@ -6312,6 +6385,22 @@ const server = http.createServer(async (req, res) => {
       const who = friendPageLimiter.hit(clientIp(req)) ? friends.owner(friendLink[1]) : null;
       res.writeHead(who ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(req.method === "HEAD" ? undefined : renderFriendPage(who, { base: SONG_LINK_BASE, code: friendLink[1].toUpperCase() }));
+      return;
+    }
+    // An invite link's page: who invited them, the code, the way into the app.
+    const inviteLink = url.pathname.match(/^(?:\/web)?\/i\/([A-Za-z2-9]{8})\/?$/);
+    if ((req.method === "GET" || req.method === "HEAD") && inviteLink) {
+      if (HOME_URL || !accounts) {
+        res.writeHead(302, { Location: `${SONG_LINK_BASE}/i/${inviteLink[1]}` });
+        res.end();
+        return;
+      }
+      const entry = friendPageLimiter.hit(clientIp(req)) ? invites.peek(inviteLink[1]) : null;
+      const open = entry && !entry.disabled && entry.createdBy && (entry.redeemed || 0) < (entry.maxRedeems ?? Infinity);
+      const inviter = open ? accounts.usernameOf(entry.createdBy) : null;
+      const who = inviter ? { username: inviter, name: accounts.profile(inviter)?.displayName || null } : null;
+      res.writeHead(who ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : renderInvitePage(who, { base: SONG_LINK_BASE, code: inviteLink[1].toUpperCase() }));
       return;
     }
     const songLink = url.pathname.match(/^(?:\/web)?\/s\/([A-Za-z2-9]{8})(?:\/(audio|cover|info))?\/?$/);

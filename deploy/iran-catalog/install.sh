@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 SRC=music-bot/src
-FILES="iran_catalog_main.mjs iran_catalog.js catalog.js song_meta.js search_text.js mood_model.js lastfm.js persian.js lyric_timing.js http_common.js invites.js sessions.js google_auth.js smart_search.js catalog_reads.js discover.js mood_songs.js recommend.js song_related.js"
+FILES="iran_catalog_main.mjs iran_catalog.js catalog.js song_meta.js search_text.js mood_model.js lastfm.js persian.js lyric_timing.js http_common.js invites.js sessions.js google_auth.js smart_search.js catalog_reads.js discover.js mood_songs.js recommend.js song_related.js rec_neighbors.js rec_signals.js recommend_v2.js server_keys.js"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for f in $FILES; do cp "$SRC/$f" "$tmp/"; done
 cp deploy/iran-catalog/mp-iran-catalog.service deploy/iran-catalog/mp-iran-catalog.nginx.conf "$tmp/"

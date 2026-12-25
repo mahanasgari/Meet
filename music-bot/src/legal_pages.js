@@ -28,6 +28,8 @@ export function legalConfig(env = process.env) {
     vars[k] = v;
   }
   vars.REFUND_DAYS = String(refundDays(env));
+  // The Persian pages are shown only once the owner publishes Persian.
+  vars.FA = env.LEGAL_FA === "1" ? "1" : "";
   return vars;
 }
 
@@ -147,7 +149,7 @@ export function renderPage(page, lang, vars, { values = {}, error = null, sent =
 <title>${/<h1>(.*?)<\/h1>/.exec(body)?.[1] || "MiniPlayer"} · MiniPlayer</title>
 <style>${STYLE}</style></head>
 <body><main>
-<header><strong>MiniPlayer</strong><a href="${page}${lang === "fa" ? "" : "?lang=fa"}">${t.other}</a></header>
+<header><strong>MiniPlayer</strong>${vars.FA ? `<a href="${page}${lang === "fa" ? "" : "?lang=fa"}">${t.other}</a>` : ""}</header>
 ${body}
 <nav>${PAGES.map((p, i) => `<a href="${p}${q}">${t.nav[i]}</a>`).join("")}</nav>
 </main></body></html>`;
@@ -253,7 +255,7 @@ function readForm(req) {
 export async function handleLegal({ req, res, url, vars, reports, ip, notify = async () => {} }) {
   const page = LEGAL_PATH.exec(url.pathname)?.[1];
   if (!page || !vars) return false;
-  const lang = url.searchParams.get("lang") === "fa" ? "fa" : "en";
+  const lang = vars.FA && url.searchParams.get("lang") === "fa" ? "fa" : "en";
   const send = (status, opts) => {
     const html = renderPage(page, lang, vars, opts); // a throw here can still become a 500
     res.writeHead(status, {

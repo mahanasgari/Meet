@@ -75,6 +75,8 @@ export function renderDownloadPage(manifest) {
   ${rows || '<p class="muted">Nothing to download yet.</p>'}
   ${web}
 
+  <p style="margin:22px 0 0"><a href="../install" style="color:var(--accent,#ff2d55)">Step by step for your phone (Samsung, Xiaomi, iPhone) or computer</a></p>
+
   <h2>Installing on Android</h2>
   <ol>
     <li>Open the downloaded file. If Android asks, allow installing apps from your browser (or Telegram).</li>

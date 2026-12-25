@@ -11,7 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const ENV = { LEGAL_PAGES: "1", LEGAL_PROVIDER_NAME: "Test <Person>", LEGAL_CONTACT: "help@example.org", LEGAL_REFUND_DAYS: "3", LEGAL_TAKEDOWN_DAYS: "5" };
+const ENV = { LEGAL_PAGES: "1", LEGAL_FA: "1", LEGAL_PROVIDER_NAME: "Test <Person>", LEGAL_CONTACT: "help@example.org", LEGAL_REFUND_DAYS: "3", LEGAL_TAKEDOWN_DAYS: "5" };
 const GOOD = { kind: "offensive", type: "song", target: "Some song", details: "Why it is wrong" };
 
 async function serve(t, opts) {
@@ -51,6 +51,13 @@ test("every page renders in both languages with no placeholder left", () => {
   const dir = new URL("../src/legal/", import.meta.url);
   assert.equal(readdirSync(dir).length, PAGES.length * 2);
   for (const f of readdirSync(dir)) assert.match(readFileSync(new URL(f, dir), "utf8"), /(Version 1\.0|نسخهٔ ۱٫۰) · /);
+});
+
+test("Persian stays hidden until LEGAL_FA=1", async (t) => {
+  const on = await serve(t, { vars: legalConfig({ ...ENV, LEGAL_FA: "" }), reports: new ContentReports({ file: ":memory:" }) });
+  const html = await (await on.get("/terms?lang=fa")).text();
+  assert.match(html, /<html lang="en"/);
+  assert.doesNotMatch(html, /[\u0600-\u06ff]/);
 });
 
 test("pages are served, and nothing is when off", async (t) => {

@@ -4,6 +4,7 @@ export const FAQ = {
   en: {
     dir: "ltr",
     title: "MiniPlayer help",
+    guide: "Install guide for every device",
     intro: "Answers to the questions people ask most.",
     sections: [
       {
@@ -11,7 +12,7 @@ export const FAQ = {
         title: "Install",
         items: [
           ["How do I get the app?", "Open the download page you were sent. Android, Windows and Linux have an app; iPhone, iPad and Mac use the web app."],
-          ["Android says the app isn’t safe or won’t install", "Allow installing apps from your browser (or Telegram) when asked. If Google Play Protect says it hasn’t seen the app, tap Scan app or Install anyway."],
+          ["Android says the app isn’t safe or won’t install", "Allow installing apps from your browser (or Telegram) when asked. If Google Play Protect says it hasn’t seen the app, tap Scan app or Install anyway. On Samsung, Auto Blocker may have to be off while you install. The install guide has every step."],
           ["How do I put it on my iPhone?", "Open the web app link in Safari, sign in, then tap Share and Add to Home Screen. It opens full screen and keeps playing with the screen locked."],
           ["How do I update?", "The app updates itself and tells you when there is a new version."],
         ],
@@ -101,6 +102,7 @@ export function renderFaq({ lang = "en", bot = null } = {}) {
 <main>
 <h1>${esc(t.title)}</h1>
 <p class="muted">${esc(t.intro)}</p>
+<p><a href="install">${esc(t.guide)}</a></p>
 ${sections}
 <h2 id="contact">${esc(t.contact.title)}</h2>
 <p>${esc(t.contact.app)}</p>

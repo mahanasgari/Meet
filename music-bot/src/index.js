@@ -37,6 +37,7 @@ import { Support } from "./support.js";
 import { handleSupport, handleSupportAdmin } from "./support_routes.js";
 import { SupportBot } from "./support_bot.js";
 import { renderFaq } from "./faq.js";
+import { INSTALL_PATH, renderInstall } from "./install_page.js";
 import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
@@ -4954,6 +4955,12 @@ const server = http.createServer(async (req, res) => {
       if (done) return;
     }
 
+    // The install guide (before /web/, whose app would answer /web/install).
+    if ((req.method === "GET" || req.method === "HEAD") && INSTALL_PATH.test(url.pathname)) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+      res.end(req.method === "HEAD" ? undefined : renderInstall({ lang: url.searchParams.get("lang") || "en" }));
+      return;
+    }
     if (await handleLegal({ req, res, url, vars: legalVars, reports: contentReports, ip: clientIp(req), notify: notifyTelegram })) return;
 
     // The content reports: list them, and write down what was done.
@@ -6999,7 +7006,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // --- Help: the public FAQ, and the support chat (home only; mirrors forward it).
-    if (req.method === "GET" && (url.pathname === "/faq" || url.pathname === "/faq/")) {
+    if (req.method === "GET" && /^(?:\/web)?\/faq\/?$/.test(url.pathname)) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
       res.end(renderFaq({ lang: url.searchParams.get("lang") || "en", bot: supportBot?.username }));
       return;

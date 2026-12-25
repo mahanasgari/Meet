@@ -428,13 +428,13 @@ test("gift codes: random, single use, rate-limited, and only shown once", () => 
 
 test("grant testers: Team and Beta get 90 days of Gift, once", () => {
   const { pay, user, accounts } = setup();
-  const t = user("tester");
-  const b = user("betaone");
-  const e = user("everyone1");
+  const t = user("tina");
+  const b = user("bobby");
+  const e = user("evie1");
   accounts.setAccess(t, { group: "team" });
   accounts.setAccess(b, { group: "beta" });
   const out = pay.grantTesters({ days: 90 });
-  assert.deepEqual(out.granted.sort(), ["betaone", "tester"]);
+  assert.deepEqual(out.granted.sort(), ["bobby", "tina"]);
   assert.equal(accounts.access(t, T0).plan.id, "gift");
   assert.equal(accounts.access(t, T0).plan.until, new Date(T0 + 90 * DAY).toISOString());
   assert.equal(accounts.access(e, T0).plan.id, "free");

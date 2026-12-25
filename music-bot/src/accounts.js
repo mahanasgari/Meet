@@ -508,11 +508,6 @@ export class AccountStore {
     return this.access(memberUid, now);
   }
 
-  /** The uid of a username (null if none). */
-  uidOf(username) {
-    return this.data.users[cleanName(username)]?.uid || null;
-  }
-
   /** Every account's uid with [group] (team / beta). */
   uidsInGroup(groups) {
     return Object.values(this.data.users).filter((u) => groups.includes(u.group)).map((u) => u.uid);

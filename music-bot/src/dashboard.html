@@ -2132,7 +2132,8 @@ function payLoad() {
 /* Receipts: each waiting order as a card with its picture. Pictures are kept
    in memory by receipt id (they never change). */
 var PAY_WHY = { already_paid: "it was approved already", already_rejected: "it was rejected already", cancelled: "the listener cancelled it", refunded: "it was refunded",
-  receipt_changed: "the listener sent a newer picture. Look at that one", no_account: "the account was deleted. Send the money back by card", need_reason: "write a reason" };
+  receipt_changed: "the listener sent a newer picture. Look at that one", no_account: "the account was deleted. Send the money back by card", need_reason: "write a reason",
+  bad_card: "this card number isn't right. Check the 16 digits", need_holder: "write the name on the card", card_exists: "this card is in the list already", card_in_use: "choose another card first" };
 var payImg = {}, payImgWait = {};
 function payPic(id) {
   if (payImg[id]) return Promise.resolve(payImg[id]);
@@ -2171,7 +2172,7 @@ function payWaitCard(o) {
     '<div style="flex:1;min-width:220px"><div style="font-size:22px;font-weight:700">' + toman(o.amount) + "</div>" +
     "<div>" + esc(payPlan(o)) + ' · <a href="#users" data-act="openuser" data-uid="' + esc(o.uid) + '">@' + esc(o.username || o.uid) + "</a></div>" +
     '<div class="muted">' + (r ? "Sent " : "Claimed ") + esc(fullTime(r ? r.uploadedAt : o.claimedAt)) + " (" + esc(rel(r ? r.uploadedAt : o.claimedAt)) + ")" + (r && r.uploads > 1 ? " · picture " + fmt(r.uploads) : "") + " · order made " + esc(fullTime(o.createdAt)) + "</div>" +
-    "<div>" + (c.ref ? "Tracking no. " + esc(c.ref) : "No tracking number") + (c.last4 ? " · card …" + esc(c.last4) : "") + "</div>" +
+    "<div>" + (c.ref ? "Tracking no. " + esc(c.ref) : "No tracking number") + (c.last4 ? " · from card …" + esc(c.last4) : "") + (o.toCard ? " · to your card …" + esc(o.toCard) : "") + "</div>" +
     '<div style="margin-top:6px">' + payEarlier(o) + "</div>" + payWarn(o) + payDecide(o) + "</div></div>";
 }
 function payFind(id) { var P = state.pay || {}; return arr(P.wait).concat(arr(P.orders)).filter(function (o) { return o.id === id; })[0]; }
@@ -2195,11 +2196,28 @@ function payRejectModal(id, receipt) {
     '<textarea id="rjText" rows="2" maxlength="200" placeholder="Or write a reason" style="width:100%;margin-top:8px"></textarea>' +
     '<div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn danger" data-act="payreject" data-id="' + esc(id) + '" data-r="' + esc(receipt || "") + '">Reject</button></div>');
 }
+function payCards(cs) {
+  var rows = cs.length ? "<table><tr><th>Card</th><th>Name on it</th><th>Note</th><th>Orders</th><th></th></tr>" + cs.map(function (c) {
+    var b = function (act, label, cls) { return ' <button class="btn sm ' + (cls || "") + '" data-act="' + act + '" data-id="' + c.id + '">' + label + "</button>"; };
+    return "<tr><td><b>…" + esc(c.last4) + "</b>" + (c.active ? ' <span class="badge good">in use</span>' : "") + "</td><td>" + esc(c.holder) + "</td><td>" + esc(c.label) + '</td><td class="muted">' + fmt(c.liveOrders) + " open · " + fmt(c.paidOrders) + " paid</td><td>" +
+      (c.active ? "" : b("paycarduse", "Use this card", "primary")) + b("paycardedit", "Edit") + (c.active && cs.length > 1 ? "" : b("paycardoff", "Remove", "danger")) + "</td></tr>";
+  }).join("") + "</table>" : empty("No card yet: payments are off until you add one");
+  return card("Your cards", '<div class="muted" style="margin-bottom:8px">Listeners see the card in use. An order already open keeps the card it started with. You get a Telegram message for every change.</div>' + rows,
+    '<button class="btn sm primary" data-act="paycardadd">Add a card</button>');
+}
+function payCardModal(c) {
+  var f = function (id, label, more) { return '<label for="' + id + '" style="display:block;margin-top:10px">' + label + '</label><input id="' + id + '" style="width:100%;margin-top:4px" autocomplete="off" ' + more + ">"; };
+  modal("<h3>" + (c ? "Card …" + esc(c.last4) : "Add a card") + "</h3>" + (c ? '<div class="muted">For another number, add a new card.</div>' : f("pcNum", "Card number (16 digits)", 'inputmode="numeric" maxlength="30"')) +
+    f("pcName", "Name on the card (listeners see it)", 'maxlength="60" value="' + esc(c ? c.holder : "") + '"') + f("pcNote", "Note, only for you (optional)", 'maxlength="40" value="' + esc(c ? c.label : "") + '"') +
+    (c ? "" : '<label style="display:block;margin-top:12px"><input type="checkbox" id="pcUse" checked style="width:auto"> Use this card for new orders</label>') +
+    '<div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="paycardsave"' + (c ? ' data-id="' + c.id + '"' : "") + ">Save</button></div>");
+  $(c ? "pcName" : "pcNum").focus();
+}
 function pagePayments() {
   var P = state.pay;
   if (!P || !P.sum) { if (!P || !P.loading) { state.pay = state.pay || { st: "claimed", q: "" }; state.pay.loading = true; setTimeout(payLoad, 0); } return P && P.err ? empty("Failed: " + P.err) : empty("Loading…"); }
   var S = P.sum, h = '<div class="grid kpis">';
-  h += kpi("Payments", S.on ? "On" : "Off", S.card ? "card …" + esc(S.card.last4) + " · " + esc(S.card.holder || "") : "set PAY_CARD_NUMBER", S.on ? "good" : "warn");
+  h += kpi("Payments", S.on ? "On" : "Off", S.card ? "card …" + esc(S.card.last4) + " · " + esc(S.card.holder || "") : "add your card below", S.on ? "good" : "warn");
   h += kpi("Auto-approve", S.autoApprove ? "On" : "Off", S.autoApprove ? "POST /pay/approve" : "set PAY_APPROVE_KEY", S.autoApprove ? "good" : "");
   h += kpi("Today", toman(S.today.total), fmt(S.today.n) + " paid");
   h += kpi("30 days", toman(S.days30.total), fmt(S.days30.n) + " paid");
@@ -2207,6 +2225,7 @@ function pagePayments() {
   h += kpi("To look at", fmt(S.review + S.unapplied), fmt(S.review) + " transfers · " + fmt(S.unapplied) + " not applied", S.review + S.unapplied ? "bad" : "");
   h += "</div>";
   if (arr(P.wait).length) { h += '<div style="height:12px"></div>' + card("To check (" + fmt(P.wait.length) + ")", P.wait.map(payWaitCard).join(""), '<a href="#payments" data-act="payreload">Reload</a>'); setTimeout(payPics, 0); }
+  h += '<div style="height:12px"></div>' + payCards(arr(S.cards));
   var chips = PAY_ST.map(function (t) { return '<button class="chip' + (P.st === t[0] ? " on" : "") + '" data-act="paystatus" data-s="' + t[0] + '">' + t[1] + (t[0] && P.counts[t[0]] ? " (" + fmt(P.counts[t[0]]) + ")" : "") + "</button>"; }).join(" ");
   var rows = P.orders.length ? '<table><tr><th>Made</th><th>Account</th><th>Plan</th><th class="r">Amount</th><th>Discount</th><th>Status</th><th>Payer said</th><th></th></tr>' + P.orders.map(payOrderRow).join("") + "</table>" : empty("No orders here");
   h += '<div style="height:12px"></div>' + card("Orders", '<div class="toolbar">' + chips + ' <input type="search" id="payQ" placeholder="Username, amount, last 4, order id, coupon" value="' + esc(P.q) + '"><button class="btn" data-act="paysearch">Search</button></div>' + rows, '<a href="#payments" data-act="payreload">Reload</a>');
@@ -2268,6 +2287,20 @@ function payAct(act, a) {
     modal("<h3>" + toman(o.amount) + " · " + esc(payPlan(o)) + " · @" + esc(o.username || o.uid) + '</h3><img data-receipt="' + esc(o.receipt.id) + '" alt="Receipt" style="max-width:100%;max-height:65vh;object-fit:contain;display:block;margin:auto">' +
       payWarn(o) + (o.status === "claimed" ? payDecide(o) : "") + '<div class="row"><button class="btn" data-act="close">Close</button></div>');
     payPics();
+  } else if (/^paycard/.test(act)) {
+    var cid = a.getAttribute("data-id"), pc = arr((P.sum || {}).cards).filter(function (x) { return String(x.id) === cid; })[0];
+    if (act === "paycardadd") payCardModal(null);
+    else if (act === "paycardedit") { if (pc) payCardModal(pc); }
+    else if (act === "paycardsave") {
+      var cb = { holder: $("pcName").value.trim(), label: $("pcNote").value.trim() };
+      if (!cid) { cb.number = $("pcNum").value; cb.use = $("pcUse").checked; }
+      a.disabled = true;
+      api("api/pay/cards" + (cid ? "/" + cid + "/edit" : ""), { body: cb }).then(function () { closeModal(); done("Saved")(); }, function (e) { a.disabled = false; toast("Not saved: " + (PAY_WHY[e.code] || e.message)); });
+    } else if (act === "paycarduse") {
+      if (pc && confirm("New orders will show card …" + pc.last4 + " (" + pc.holder + "). Go on?")) api("api/pay/cards/" + cid + "/use", { body: {} }).then(done("New orders use …" + pc.last4)).catch(bad);
+    } else if (act === "paycardoff") {
+      if (pc && confirm("Remove card …" + pc.last4 + "?" + (pc.active ? " It is your only card: payments go off." : ""))) api("api/pay/cards/" + cid + "/remove", { body: {} }).then(done("Removed")).catch(bad);
+    }
   } else if (act === "paylink") {
     var oid = prompt("Order id (o_…) this transfer pays for:", ""); if (!oid) return;
     api("api/pay/deposits/link", { body: { deposit: a.getAttribute("data-id"), order: oid.trim() } }).then(done("Linked and approved")).catch(bad);

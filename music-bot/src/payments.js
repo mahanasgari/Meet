@@ -240,6 +240,15 @@ CREATE TABLE IF NOT EXISTS family_invites (
   created_at INTEGER NOT NULL,
   decided_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS cards (  -- the owner's cards listeners transfer to (dashboard > Payments > Cards)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  number TEXT NOT NULL UNIQUE,     -- 16 digits
+  holder TEXT NOT NULL,
+  label TEXT,
+  active INTEGER NOT NULL DEFAULT 0, -- 1: the one new orders show (at most one)
+  created_at INTEGER NOT NULL,
+  removed_at INTEGER               -- kept while an open order may still show it
+);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,6 +263,23 @@ CREATE INDEX IF NOT EXISTS events_order ON events(order_id, id);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'append_only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'append_only'); END;
 `;
+
+const cardDigits = (v) =>
+  String(v || "")
+    .replace(/[۰-۹]/g, (d) => d.charCodeAt(0) - 0x06f0)
+    .replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 0x0660)
+    .replace(/[\s\-\u200c-\u200f]/g, "");
+/** The check digit every bank card has: catches a mistyped number. */
+function luhnOk(n) {
+  let sum = 0;
+  for (let i = 0; i < n.length; i++) {
+    let d = Number(n[n.length - 1 - i]);
+    if (i % 2 && (d *= 2) > 9) d -= 9;
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+const cleanLine = (v, max) => String(v || "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
 export class PayError extends Error {
   constructor(code, status = 400, extra = {}) {
@@ -271,7 +297,7 @@ export class Payments {
    * @param {string} [o.receiptsDir]   where receipt pictures are kept (default: pay-receipts beside its folder)
    * @param {import("./accounts.js").AccountStore} o.accounts
    * @param {() => object} o.prices    the price table (pay_prices.js parsePrices)
-   * @param {{number?: string, holder?: string}} [o.card]  PAY_CARD_NUMBER / PAY_CARD_HOLDER
+   * @param {{number?: string, holder?: string}} [o.card]  PAY_CARD_NUMBER / PAY_CARD_HOLDER: only the first card, while none was ever added in the dashboard
    * @param {string} [o.approveKey]    PAY_APPROVE_KEY
    * @param {string} [o.shopKey]       PAY_SHOP_KEY
    * @param {object} [o.notify]        { claim(view), paid(view), review(text) } (Telegram)
@@ -286,8 +312,8 @@ export class Payments {
     this.files = new ReceiptFiles(receiptsDir);
     this.accounts = accounts;
     this.pricesFn = typeof prices === "function" ? prices : () => prices;
-    const number = String(card.number || "").replace(/\D/g, "");
-    this.card = number.length === 16 ? { number, holder: String(card.holder || "").trim().slice(0, 60) } : null;
+    // Which card an order was made with: it keeps showing that one when the card in use changes.
+    if (!this.db.prepare("PRAGMA table_info(orders)").all().some((c) => c.name === "card_id")) this.db.exec("ALTER TABLE orders ADD COLUMN card_id INTEGER");
     this.approveKey = approveKey || "";
     this.shopKey = shopKey || "";
     this.notify = notify;
@@ -304,8 +330,12 @@ export class Payments {
       quote: new Limiter(60, HOUR),
       invite: new Limiter(20, DAY),
     };
-    // The launch (when pay_prices.json gives no start) starts when payments first go on.
-    if (this.card && !this.meta("went_live")) this.setMeta("went_live", String(this.now()));
+    const number = String(card.number || "").replace(/\D/g, "");
+    if (number.length === 16 && !this.db.prepare("SELECT 1 FROM cards LIMIT 1").get()) {
+      this.db.prepare("INSERT INTO cards (number, holder, active, created_at) VALUES (?, ?, 1, ?)").run(number, cleanLine(card.holder, 60), this.now());
+    }
+    this.card = null;
+    this.#loadCard();
     // The two keys sign the same way; one key for both would let a signed
     // body for one route be sent to the other.
     if (this.shopKey && this.shopKey === this.approveKey) {
@@ -316,6 +346,100 @@ export class Payments {
 
   get on() {
     return Boolean(this.card);
+  }
+
+  // ----------------------------------------------------------------- cards
+
+  /** Reads the card in use. The launch (when pay_prices.json gives no start) starts when payments first go on. */
+  #loadCard() {
+    this.card = this.db.prepare("SELECT id, number, holder FROM cards WHERE active = 1 AND removed_at IS NULL").get() || null;
+    if (this.card && !this.meta("went_live")) this.setMeta("went_live", String(this.now()));
+  }
+
+  /** The card an order shows: the one it was made with. */
+  #cardOf(o) {
+    return (o.card_id && this.db.prepare("SELECT id, number, holder FROM cards WHERE id = ?").get(o.card_id)) || this.card;
+  }
+
+  #cardRow(id) {
+    const c = this.db.prepare("SELECT * FROM cards WHERE id = ? AND removed_at IS NULL").get(Number(id) || 0);
+    if (!c) throw new PayError("not_found", 404);
+    return c;
+  }
+
+  #useCard(id) {
+    this.db.prepare("UPDATE cards SET active = 0 WHERE active = 1").run();
+    this.db.prepare("UPDATE cards SET active = 1 WHERE id = ?").run(id);
+  }
+
+  /** The owner hears of every change, so a card nobody meant to set is noticed. */
+  #cardChanged(text) {
+    this.#loadCard();
+    Promise.resolve(this.notify.review?.(text)).catch(() => {});
+    return this.listCards();
+  }
+
+  /** For the dashboard: last 4 digits only. */
+  listCards() {
+    return this.db
+      .prepare(
+        `SELECT c.*, (SELECT COUNT(*) FROM orders o WHERE o.card_id = c.id AND o.status IN ('open','claimed')) live,
+           (SELECT COUNT(*) FROM orders o WHERE o.card_id = c.id AND o.status = 'paid') paid
+         FROM cards c WHERE removed_at IS NULL ORDER BY active DESC, id`,
+      )
+      .all()
+      .map((c) => ({ id: c.id, last4: c.number.slice(-4), holder: c.holder, label: c.label || "", active: c.active === 1, liveOrders: c.live, paidOrders: c.paid, createdAt: iso(c.created_at) }));
+  }
+
+  /** Adds a card (a removed one comes back). The first one, or [use], is shown to listeners from now on. */
+  addCard({ number, holder, label = "", use = false } = {}, actor = "admin") {
+    const n = cardDigits(number);
+    if (!/^\d{16}$/.test(n) || /^(\d)\1+$/.test(n) || !luhnOk(n)) throw new PayError("bad_card");
+    const h = cleanLine(holder, 60);
+    if (!h) throw new PayError("need_holder");
+    const old = this.db.prepare("SELECT id, removed_at FROM cards WHERE number = ?").get(n);
+    if (old && !old.removed_at) throw new PayError("card_exists", 409);
+    const first = !this.card;
+    this.#tx(() => {
+      let id = old?.id;
+      if (old) this.db.prepare("UPDATE cards SET holder = ?, label = ?, removed_at = NULL, active = 0 WHERE id = ?").run(h, cleanLine(label, 40) || null, id);
+      else id = Number(this.db.prepare("INSERT INTO cards (number, holder, label, created_at) VALUES (?, ?, ?, ?)").run(n, h, cleanLine(label, 40) || null, this.now()).lastInsertRowid);
+      if (first || use === true) this.#useCard(id);
+      this.#event(actor, "card_added", { detail: { card: id, last4: n.slice(-4), inUse: first || use === true } });
+    });
+    return this.#cardChanged(`Payment card …${n.slice(-4)} added${first || use === true ? " and now shown to listeners" : ""}.`);
+  }
+
+  /** New orders show this card. Orders already made keep theirs. */
+  useCard(id, actor = "admin") {
+    const c = this.#cardRow(id);
+    if (c.active) return this.listCards();
+    this.#tx(() => {
+      this.#useCard(c.id);
+      this.#event(actor, "card_in_use", { detail: { card: c.id, last4: c.number.slice(-4) } });
+    });
+    return this.#cardChanged(`Listeners now pay to card …${c.number.slice(-4)}.`);
+  }
+
+  /** The name and the note; another number is another card. */
+  editCard(id, { holder, label } = {}, actor = "admin") {
+    const c = this.#cardRow(id);
+    const h = holder === undefined ? c.holder : cleanLine(holder, 60);
+    if (!h) throw new PayError("need_holder");
+    this.db.prepare("UPDATE cards SET holder = ?, label = ? WHERE id = ?").run(h, label === undefined ? c.label : cleanLine(label, 40) || null, c.id);
+    this.#event(actor, "card_edited", { detail: { card: c.id, last4: c.number.slice(-4) } });
+    return this.#cardChanged(`The name or note of payment card …${c.number.slice(-4)} was changed.`);
+  }
+
+  /** The card in use can only go when it is the last one: then payments are off. */
+  removeCard(id, actor = "admin") {
+    const c = this.#cardRow(id);
+    if (c.active && this.listCards().length > 1) throw new PayError("card_in_use", 409);
+    this.#tx(() => {
+      this.db.prepare("UPDATE cards SET removed_at = ?, active = 0 WHERE id = ?").run(this.now(), c.id);
+      this.#event(actor, "card_removed", { detail: { card: c.id, last4: c.number.slice(-4) } });
+    });
+    return this.#cardChanged(`Payment card …${c.number.slice(-4)} removed${c.active ? ". No card is left: payments are off" : ""}.`);
   }
 
   get prices() {
@@ -441,6 +565,7 @@ export class Payments {
     if (!o) return null;
     const live = LIVE.includes(o.status);
     const receipt = this.#receipt(o.id);
+    const card = live && o.kind === "card" ? this.#cardOf(o) : null;
     return {
       id: o.id,
       kind: o.kind,
@@ -461,7 +586,7 @@ export class Payments {
       reason: o.reason || null,
       receipt: receipt ? { uploadedAt: iso(receipt.uploaded_at), status: receipt.status } : null,
       canUpload: this.#canUpload(o),
-      ...(live && this.card ? { card: { number: groupCard(this.card.number), holder: this.card.holder } } : {}),
+      ...(card ? { card: { number: groupCard(card.number), holder: card.holder } } : {}),
     };
   }
 
@@ -469,6 +594,8 @@ export class Payments {
   adminView(o) {
     const v = this.view(o);
     delete v.card;
+    // Which of the owner's cards the money should be on.
+    if (o.kind === "card" && o.card_id) v.toCard = this.#cardOf(o)?.number.slice(-4) || null;
     const r = this.#receipt(o.id);
     if (r) {
       v.receipt = {
@@ -560,10 +687,10 @@ export class Payments {
       const extra = this.#uniqueExtra(q.price);
       this.db
         .prepare(
-          `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, discount, coupon, status, created_at, expires_at, updated_at, ip)
-           VALUES (?, ?, 'card', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, discount, coupon, status, created_at, expires_at, updated_at, ip, card_id)
+           VALUES (?, ?, 'card', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
         )
-        .run(id, uid, plan, months, q.days, q.list, q.price, q.price + extra, extra, q.discount ? JSON.stringify(q.discount) : null, q.discount?.kind === "code" ? couponName : null, now, now + ORDER_MINUTES * MIN, now, ip ? String(ip).slice(0, 64) : null);
+        .run(id, uid, plan, months, q.days, q.list, q.price, q.price + extra, extra, q.discount ? JSON.stringify(q.discount) : null, q.discount?.kind === "code" ? couponName : null, now, now + ORDER_MINUTES * MIN, now, ip ? String(ip).slice(0, 64) : null, this.card.id);
       this.#event("user", "created", { orderId: id, uid, detail: { plan, months, list: q.list, price: q.price, amount: q.price + extra, discount: q.discount } });
     });
     return { order: this.view(this.#row(id)), existing: false };
@@ -1412,6 +1539,7 @@ export class Payments {
     return {
       on: this.on,
       card: this.card ? { last4: this.card.number.slice(-4), holder: this.card.holder } : null,
+      cards: this.listCards(),
       autoApprove: this.approveKey.length >= 16,
       shop: this.shopKey.length >= 16,
       today: sum(dayStart),

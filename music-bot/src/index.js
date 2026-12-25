@@ -1682,7 +1682,7 @@ if (payments) {
   }, 60_000).unref();
   // Prices change with the file (checked every 5 minutes; no restart needed).
   setInterval(() => (payPrices = loadPrices(PAY_PRICES_FILE)), 5 * 60_000).unref();
-  console.log(`[pay] payments ${payments.on ? "on" : "off (no PAY_CARD_NUMBER)"}; auto-approve ${process.env.PAY_APPROVE_KEY ? "on" : "off"}`);
+  console.log(`[pay] payments ${payments.on ? "on" : "off (no card: add one in the dashboard)"}; auto-approve ${process.env.PAY_APPROVE_KEY ? "on" : "off"}`);
 }
 // SMS / email codes, sent by the relay on the Iran server (verify_codes.js).
 const verify = accounts && !HOME_URL

@@ -31,8 +31,8 @@ discounts), `src/pay_routes.js` (HTTP), and `accounts.js` (`extendPlan`,
 
 | Variable | What it is |
 |---|---|
-| `PAY_CARD_NUMBER` | The 16-digit card listeners transfer to. Payments are **off** until it is set (`/pay/prices` says `on:false`). Gift codes work either way. |
-| `PAY_CARD_HOLDER` | The name shown under the card number. |
+| `PAY_CARD_NUMBER` | Optional: the first card, read only while no card was ever added. Normally cards are added in the dashboard (Payments > Your cards). Payments are **off** until there is one (`/pay/prices` says `on:false`). Gift codes work either way. |
+| `PAY_CARD_HOLDER` | The name shown under that card number. |
 | `PAY_APPROVE_KEY` | The secret for the auto-approve webhook, at least 16 characters (use 32+ random ones). Unset = the webhook answers `503 not_configured`. |
 | `PAY_SHOP_KEY` | The secret for the shop website (server to server). Unset = off. Must differ from `PAY_APPROVE_KEY` (the same key turns the shop off, with a warning). |
 | `PAY_PRICES_FILE` | Optional path of the price file (default `SHARES/pay/pay_prices.json`). |
@@ -283,6 +283,10 @@ shop's sale `ref`. The shop takes the money itself.
 - **To check**: waiting orders, the longest wait first, each with its picture,
   exact amount, plan, username, time, earlier orders and warnings. The menu
   shows how many wait. The bot's `/payments` lists them too.
+- **Your cards**: add cards, choose the one new orders show, edit the name or
+  note, remove. An open order keeps the card it was made with; "to your card"
+  on a waiting order says which card to look at. Every change is sent to the
+  owner's Telegram. The card in use can't be removed while there are others.
 - **Orders**: filter by state; search by username, amount, card's last 4,
   order id or coupon. Actions: Approve, Reject, Refund, and Timeline (the
   append-only event log). "Apply again" shows on a paid order whose days could
@@ -302,7 +306,8 @@ shop's sale `ref`. The shop takes the money itself.
 - Prices are decided on the server only. The client sends just plan, period
   and coupon.
 - Payer card numbers are never stored, only the last 4 digits they type. The
-  owner's card number lives only in the environment.
+  owner's card numbers are in payments.db (table `cards`); the dashboard, the
+  event log and the messages show the last 4 digits.
 - Every state change goes into `events`, which SQLite triggers make
   append-only.
 - Rate limits (per account, in memory):

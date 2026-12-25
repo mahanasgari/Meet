@@ -210,6 +210,12 @@ export async function handlePayAdmin({ req, res, url, payments, sendJson, log = 
       log.log?.(`[pay] admin ${om[2]} ${om[1]}`);
       return sendJson(res, 200, { order });
     }
+    const cm = /^\/cards\/(\d{1,9})\/(use|edit|remove)$/.exec(path);
+    if (path === "/cards" || cm) {
+      const cards = !cm ? payments.addCard(b, actor) : cm[2] === "use" ? payments.useCard(cm[1], actor) : cm[2] === "edit" ? payments.editCard(cm[1], b, actor) : payments.removeCard(cm[1], actor);
+      log.log?.(`[pay] admin card ${cm ? cm[2] : "add"}`);
+      return sendJson(res, 200, { cards });
+    }
     if (path === "/deposits/link") return sendJson(res, 200, { order: payments.linkDeposit(b.deposit, b.order, actor) });
     if (path === "/codes") return sendJson(res, 200, payments.createGiftCodes(b, actor));
     if (path === "/codes/disable") return sendJson(res, 200, { disabled: payments.disableBatch(b.batch, actor) });

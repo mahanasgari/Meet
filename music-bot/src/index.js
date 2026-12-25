@@ -5607,8 +5607,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "empty" });
         return;
       }
+      // The account's @name first: invite names are often just "Friend".
+      const handle = req.mpUser ? accounts?.usernameOf(req.mpUser) : null;
       const who = req.mpUser
-        ? invites.list().find((e) => e.uid === req.mpUser)?.name || req.mpUser
+        ? (handle ? `@${handle}` : invites.list().find((e) => e.uid === req.mpUser)?.name || req.mpUser)
         : "owner";
       const entry = {
         at: new Date().toISOString(),

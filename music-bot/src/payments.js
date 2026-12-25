@@ -419,7 +419,8 @@ export class Payments {
     const fam = this.accounts.family(uid, this.now());
     if (fam?.role === "member") throw new PayError("in_family", 409);
     const own = this.accounts.access(uid, this.now()).plan;
-    if (own.id !== "free" && !own.until && !(own.id === plan || (own.id === "gift" && plan === "plus"))) throw new PayError("no_end_plan", 409);
+    // A plan with no end has nothing to add to: never take money for it.
+    if (own.id !== "free" && !own.until) throw new PayError("no_end_plan", 409);
   }
 
   /** Picks 1-999 so price + extra is not the amount of any order made in the last 48 h. */

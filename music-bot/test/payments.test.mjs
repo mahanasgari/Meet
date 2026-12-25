@@ -215,6 +215,16 @@ test("orders: amount is unique among live orders; card details only while live; 
   assert.throws(() => pay.createOrder(u, { plan: "plus", months: 2 }), /bad_plan/);
 });
 
+test("a plan with no end date can't be bought for or extended by a code", () => {
+  const { pay, user, accounts } = setup({ prices: NO_LAUNCH });
+  const u = user("forever");
+  accounts.setAccess(u, { plan: "plus" });
+  assert.throws(() => pay.createOrder(u, { plan: "plus", months: 1 }), (e) => e.code === "no_end_plan" && e.status === 409);
+  const code = pay.createGiftCodes({ plan: "plus", days: 30 }).codes[0];
+  assert.throws(() => pay.redeem(u, code), /no_end_plan/);
+  assert.equal(pay.redeem(user("other"), code).kind, "gift"); // the code was given back
+});
+
 test("orders: payments are off without a card number", () => {
   const { pay, user } = setup({ card: "" });
   assert.equal(pay.on, false);

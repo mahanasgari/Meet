@@ -217,7 +217,7 @@ export class AccountStore {
     const cur = activePlan(u.plan, now, { graceMs: GRACE_MS });
     let final = plan;
     if (cur.id !== "free" && (tier(cur.id) > tier(plan) || (tier(cur.id) === tier(plan) && plan === "gift"))) final = cur.id;
-    if (cur.id !== "free" && !cur.until && tier(final) !== tier(cur.id)) throw new Error("no_end_plan");
+    if (cur.id !== "free" && !cur.until) throw new Error("no_end_plan");
     const addedMs = Math.round((days * DAY * tier(plan)) / tier(final));
     let until = null;
     if (cur.id === "free" || cur.until) {

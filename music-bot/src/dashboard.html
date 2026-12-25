@@ -188,7 +188,8 @@ tr:last-child td{border-bottom:0}
 .srow:hover td{background:var(--hover)}
 .scorebar{display:inline-block;vertical-align:middle;width:80px;height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}
 .scorebar i{display:block;height:100%;background:var(--c3)}
-.ffform{display:flex;flex-direction:column;gap:12px;overflow:auto}
+.ffform{display:flex;flex-direction:column;gap:12px;overflow-y:auto;overflow-x:hidden;padding:2px}
+.ffform input[type=text],.ffform textarea{width:100%}
 .ffform label{display:flex;flex-direction:column;gap:4px;font-size:13px}
 .ffform label.chip{flex-direction:row}
 .ffform .muted{font-size:12px}
@@ -1520,7 +1521,7 @@ function ffRow(f) {
     return '<button class="chip' + (f.audience === x[0] ? " on" : "") + '" data-act="ffaud" data-k="' + esc(f.key) + '" data-v="' + x[0] + '"' + ro + ">" + x[1] + "</button>";
   }).join("");
   return "<tr><td class=\"wrap\"><b>" + esc(f.key) + '</b><div class="muted">' + esc(f.description || "") + "</div></td>" +
-    "<td>" + ffState(f) + "</td><td><div class=\"pchips\">" + chips + "</div></td><td>" + ffWhen(f) + "</td>" +
+    "<td>" + ffState(f) + "</td><td><div class=\"pchips\" style=\"flex-wrap:nowrap\">" + chips + "</div></td><td>" + ffWhen(f) + "</td>" +
     '<td class="muted" title="' + esc(f.updatedAt ? fullTime(new Date(f.updatedAt).toISOString()) : "") + '">' + esc(f.updatedAt ? rel(new Date(f.updatedAt).toISOString()) : "–") + (f.updatedBy ? " · " + esc(f.updatedBy) : "") + "</td>" +
     '<td class="r"><button class="btn sm' + (f.killed ? "" : " danger") + '" data-act="ffkill" data-k="' + esc(f.key) + '"' + ro + ">" + (f.killed ? "Unkill" : "Kill") + '</button> <button class="btn sm" data-act="ffedit" data-k="' + esc(f.key) + '">' + (ro ? "View" : "Edit") + "</button></td></tr>";
 }
@@ -1544,7 +1545,7 @@ function ffHistory() {
   if (!h.length) return empty("No changes yet");
   return '<div class="tw"><table><thead><tr><th>When</th><th>Who</th><th>Switch</th><th>Change</th></tr></thead><tbody>' + h.map(function (e) {
     var iso = new Date(e.at).toISOString();
-    return '<tr><td title="' + esc(fullTime(iso)) + '">' + esc(rel(iso)) + "</td><td>" + esc(e.by) + "</td><td><b>" + esc(e.key) + '</b></td><td class="wrap">' + esc(ffChange(e)) + "</td></tr>";
+    return '<tr><td title="' + esc(fullTime(iso)) + '">' + esc(rel(iso)) + "</td><td>" + esc(e.by) + "</td><td><b>" + esc(e.key) + '</b></td><td style="white-space:normal;min-width:160px;overflow-wrap:anywhere">' + esc(ffChange(e)) + "</td></tr>";
   }).join("") + "</tbody></table></div>";
 }
 function loadFeatures() {
@@ -1583,7 +1584,7 @@ function ffEditor(f) {
     (isNew ? '<label>Key<input type="text" id="ffKey" placeholder="e.g. lyrics_v2" autocomplete="off" pattern="[a-z][a-z0-9_]{1,47}"><span class="muted">Lower case, digits, _ . The app checks it with Feature.isOn(\'key\').</span></label>' : "") +
     '<label>What it is<input type="text" id="ffDesc" maxlength="300" value="' + esc(f.description) + '"></label>' +
     '<div><div class="sub-h">On for</div><div class="pchips">' + aud + "</div></div>" +
-    '<label>Share of that group: <b id="ffPctV">' + esc(f.percent) + '%</b><input type="range" id="ffPct" min="0" max="100" step="1" value="' + esc(f.percent) + '"></label>' +
+    '<label><span>Share of that group: <b id="ffPctV">' + esc(f.percent) + '%</b></span><input type="range" id="ffPct" min="0" max="100" step="1" value="' + esc(f.percent) + '"></label>' +
     '<label>Lowest app build<input type="text" id="ffMin" inputmode="numeric" placeholder="any" value="' + esc(f.minBuild || "") + '"><span class="muted">Builds without the code never get it.</span></label>' +
     '<div><div class="sub-h">Only on (none ticked: every device)</div><div class="pchips">' + plats + "</div></div>" +
     '<label>Always on for these usernames<textarea id="ffAllow" rows="2" placeholder="sara, ali">' + esc(arr(f.allow).join(", ")) + "</textarea></label>" +

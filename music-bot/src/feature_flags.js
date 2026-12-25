@@ -161,9 +161,13 @@ export class FeatureFlags {
     return out;
   }
 
+  #seq = 0;
+
   #log(key, action, changes, by) {
     const at = this.now();
-    const id = `${String(at).padStart(14, "0")}-${randomBytes(4).toString("hex")}`;
+    // Sorts by time, then by order within the same millisecond; the random
+    // part keeps ids from two servers apart.
+    const id = `${String(at).padStart(14, "0")}-${String(++this.#seq % 1e6).padStart(6, "0")}-${randomBytes(3).toString("hex")}`;
     this.docs.put(LOG, id, { at, by: String(by || "admin").slice(0, 40), key, action, changes }, at);
   }
 

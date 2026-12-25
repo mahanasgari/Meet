@@ -12,7 +12,7 @@ import { SEAT_HOLD_MS, leaveSeat, refusal, restoreSeats, sit } from "../src/jam_
 import { handleUploads } from "../src/upload_routes.js";
 import { Uploads } from "../src/uploads.js";
 
-const FREE = { keepOffline: 100, uploadsSongs: 200, jamListeners: 2 };
+const FREE = { keepOffline: 100, uploadsSongs: 200, jamListeners: 2, skipsPerHour: 15, allTimeStats: 0 };
 const PLUS = { uploadsSongs: 1000, jamListeners: 10 };
 
 test("limits: nothing while the switch is off, the plan's numbers when on", () => {

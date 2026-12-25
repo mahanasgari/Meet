@@ -113,7 +113,7 @@ export function supportText(thread, m) {
   const where = thread.source === "bot" ? "support bot" : [m.platform, m.version].filter(Boolean).join(" ");
   const extras = [m.hasImage ? "screenshot" : null, m.hasLog ? "error log (on the dashboard)" : null].filter(Boolean);
   return [
-    `🛟 <b>${escClip(thread.name || "Listener", 200)}</b>${where ? ` · ${escHtml(where)}` : ""}`,
+    `🛟 <b>${escClip(thread.name || "Listener", 200)}</b>${thread.plan ? " · ⭐ Plus" : ""}${where ? ` · ${escHtml(where)}` : ""}`,
     escClip(m.text || "(no text)", 3200),
     ...(extras.length ? [`<i>Attached: ${extras.join(", ")}</i>`] : []),
     "<i>Reply to this message to answer.</i>",

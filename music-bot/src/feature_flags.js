@@ -23,14 +23,15 @@ export const KNOWN_FLAGS = {
   payments: "Plans page, paying and receipts (branch plans-payments)",
   username_change: "Changing the account's username / ID in Settings (branch premium-settings)",
   premium_settings: "The new Settings pages (branch premium-settings)",
-  invite_rewards: "Rewards for inviting friends",
+  invite_rewards: "Rewards for inviting friends: Plus days and a new invite per friend who really listens (numbers: GIFTS in plan_gifts.js)",
+  welcome_plus: "Free Plus days for every account, once (numbers: GIFTS in plan_gifts.js). They start when the switch first reaches the account",
   recommender_v2_params: "Picks for you sends languages, moods and familiar/new to /recommend v2",
   support_chat: "Help & support chat in the app",
   ads: "Ad slots for Free users (Home, Now Playing, a card every N songs); no ad network, they show house cards",
   house_promos: "House cards (Promos tab) on Home and Now Playing for Free users",
   upsell: "A short Plus sheet when a Free user reaches a limit (at most one a day)",
   signup_queue: "Username sign-up without an invite code waits for approval (registration mode Approval). People signing up have no account: only audience Everyone at 100% reaches them",
-  free_limits: "Plan limits: offline songs, uploads, Listen Together guests (numbers: PLAN_LIMITS in app_channels.js). Off = nothing is limited",
+  free_limits: "Plan limits: offline songs, uploads, Listen Together guests, skips an hour, all-time stats (numbers: PLAN_LIMITS in app_channels.js). Off = nothing is limited",
 };
 
 // How wide each group is: an account in a narrower group than the flag's

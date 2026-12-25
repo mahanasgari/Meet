@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InviteStore, describeInvites, inviteReward, linkCode, renderInvitePage } from "../src/invites.js";
+import { InviteStore, describeInvites, linkCode, renderInvitePage } from "../src/invites.js";
 
 const NOW = Date.parse("2026-12-25T12:00:00Z");
 
@@ -32,8 +32,6 @@ test("invites show how far each friend got: sent, joined, active", () => {
   assert.equal(by[c.code].status, "joined");
   assert.equal(by[a.code].link, `https://music.example/i/${a.code.replace("-", "")}`);
   assert.ok(!JSON.stringify(d).includes(b.uid), "no uids leave the server");
-  assert.deepEqual(inviteReward(d), { on: false, daysPerFriend: 7, activeFriends: 1, earnedDays: 0 });
-  assert.equal(inviteReward(d, { on: true }).earnedDays, 7);
 });
 
 test("the invite link page shows the inviter and the code, escaped", () => {

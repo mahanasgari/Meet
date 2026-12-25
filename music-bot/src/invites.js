@@ -429,16 +429,6 @@ export function describeInvites(entries, { usernameOf = () => null, lastSeen = (
     .sort((a, b) => String(b.created).localeCompare(String(a.created)));
 }
 
-/**
- * The reward for inviting (planned: a week of Plus for each invited friend
- * who stays active). [on] false: shown as "coming soon", nothing is given.
- * Nothing here changes a plan.
- */
-export function inviteReward(described, { on = false, daysPerFriend = 7 } = {}) {
-  const active = described.filter((d) => d.status === "active").length;
-  return { on: Boolean(on), daysPerFriend, activeFriends: active, earnedDays: on ? active * daysPerFriend : 0 };
-}
-
 const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** What the page of a launch code that can't be used says, by LaunchCodes.refusal. */

@@ -63,10 +63,14 @@ export function activePlan(plan, now = Date.now(), { graceMs = 0 } = {}) {
  *   uploadsSongs  uploaded songs (home refuses more: uploads.js)
  *   jamListeners  guests in a Listen Together room, without its host (home
  *                 refuses more: jam_seats.js)
+ *   skipsPerHour  taps on Next in an hour (the app counts them). Choosing a
+ *                 song from any list is never limited
+ *   allTimeStats  0: the You page shows this week, month and year; the rest
+ *                 (all time, hours, moods, languages) comes with a plan
  */
 const PAID = { uploadsSongs: 1000, jamListeners: 10 };
 export const PLAN_LIMITS = {
-  free: { keepOffline: 100, uploadsSongs: 200, jamListeners: 2 },
+  free: { keepOffline: 100, uploadsSongs: 200, jamListeners: 2, skipsPerHour: 15, allTimeStats: 0 },
   plus: PAID,
   family: PAID,
   gift: PAID,

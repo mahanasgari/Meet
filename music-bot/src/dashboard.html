@@ -2473,7 +2473,7 @@ function supState() { return state.sup || (state.sup = { list: null, bot: null, 
 function supRow(t) {
   var s = supState(), on = s.open && s.open.thread.id === t.id;
   return '<div class="card" data-act="supopen" data-id="' + esc(t.id) + '" style="margin-bottom:8px;cursor:pointer' + (on ? ";border-color:var(--accent)" : "") + '">' +
-    "<div><b>" + esc(t.name || "Listener") + "</b> " + (t.source === "bot" ? '<span class="badge info">bot</span> ' : "") +
+    "<div><b>" + esc(t.name || "Listener") + "</b> " + (t.source === "bot" ? '<span class="badge info">bot</span> ' : "") + (t.plan ? '<span class="badge ok">Plus</span> ' : "") +
     (t.unread ? '<span class="badge bad">' + fmt(t.unread) + " new</span> " : "") + (t.blocked ? '<span class="badge warn">blocked</span> ' : "") +
     '<span class="muted">' + esc(rel(new Date(t.updated).toISOString())) + "</span></div>" +
     '<div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (t.lastFrom === "support" ? "You: " : "") + esc(t.last || "(attachment)") + "</div></div>";

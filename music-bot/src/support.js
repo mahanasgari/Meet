@@ -44,6 +44,7 @@ export class Support {
   /**
    * [onUserMessage](thread, message): tell the admin (never awaited).
    * [sendToChat](chat, text): deliver a reply to a support bot chat.
+   * [planOf](uid): their plan's id; people with a plan are answered first.
    */
   constructor({
     file,
@@ -54,8 +55,9 @@ export class Support {
     attachmentBytes = ATTACHMENT_BYTES,
     onUserMessage = null,
     sendToChat = null,
+    planOf = null,
   }) {
-    Object.assign(this, { now, perHour, newBotThreads, botPerDay, attachmentBytes, onUserMessage, sendToChat });
+    Object.assign(this, { now, perHour, newBotThreads, botPerDay, attachmentBytes, onUserMessage, sendToChat, planOf });
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     // One file at rest (no WAL): the nightly backup copies the folder as it is.
@@ -90,7 +92,9 @@ export class Support {
 
   #thread(row) {
     if (!row) return null;
+    const plan = (row.uid && this.planOf?.(row.uid)) || "free";
     return {
+      ...(plan !== "free" ? { plan } : {}),
       id: row.id,
       source: row.uid ? "app" : "bot",
       uid: row.uid,
@@ -244,14 +248,16 @@ export class Support {
     return this.#get("SELECT unread_user AS n FROM threads WHERE uid = ?", uid)?.n ?? 0;
   }
 
-  /** Threads for the dashboard, waiting ones first, then newest. */
+  /** Threads for the dashboard: waiting ones first (Plus before Free), then newest. */
   list({ limit = 200 } = {}) {
     return this.#all(
       `SELECT t.*, m.text AS last_text, m.admin AS last_admin FROM threads t
        LEFT JOIN messages m ON m.id = (SELECT max(id) FROM messages WHERE thread = t.id)
        ORDER BY t.unread_admin > 0 DESC, t.updated DESC LIMIT ?`,
       limit,
-    ).map((r) => ({ ...this.#thread(r), last: clip(r.last_text, 160), lastFrom: r.last_admin ? "support" : "user" }));
+    )
+      .map((r) => ({ ...this.#thread(r), last: clip(r.last_text, 160), lastFrom: r.last_admin ? "support" : "user" }))
+      .sort((a, b) => Number(Boolean(b.unread && b.plan)) - Number(Boolean(a.unread && a.plan)));
   }
 
   /** Threads waiting for an answer to be read. */

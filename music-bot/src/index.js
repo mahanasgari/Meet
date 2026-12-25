@@ -72,6 +72,7 @@ import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
 import { FriendsNow, renderRoomPage } from "./friends_now.js";
 import { monthsOf, topArtists } from "./friend_songs.js";
+import { PlanGifts } from "./plan_gifts.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { DeviceSessions, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
@@ -129,7 +130,6 @@ import {
   RateLimiter,
   Usage,
   describeInvites,
-  inviteReward,
   linkCode,
   renderInvitePage,
 } from "./invites.js";
@@ -279,9 +279,6 @@ const usernameChangeLimiter = new RateLimiter(5, 60 * 60_000);
 // "Your devices", per account: looking at the list, and signing devices out.
 const deviceListLimiter = new RateLimiter(60, 10 * 60_000);
 const deviceSignOutLimiter = new RateLimiter(30, 10 * 60_000);
-// The reward for inviting friends (a week of Plus per active friend): shown
-// as "coming soon" until INVITE_REWARDS=1; nothing gives a plan yet.
-const INVITE_REWARDS = process.env.INVITE_REWARDS === "1";
 const googleVerifier = new GoogleVerifier();
 let remoteBlocked = new Set();
 // Signs u2 session tokens (sessions.js); unset: logins keep giving u1.
@@ -1565,6 +1562,17 @@ const featureFlags = new FeatureFlags({ docs: sharedDocs });
 if (!HOME_URL) featureFlags.seed();
 /** The plan limits [uid] is held to ({} = none): see app_channels.js. */
 const limitsOf = (uid, opts = {}) => limitsFor(uid, { ...opts, accounts, flags: featureFlags });
+// Free Plus days (home only): the welcome gift and the reward for inviting.
+const planGifts = accounts && !HOME_URL ? new PlanGifts({ dir: joinPath(SHARES, "pay"), accounts, invites, docs: sharedDocs }) : null;
+/** Gives [uid] what is due to them now, as far as their switches are on. */
+function giveGifts(uid, asker = {}) {
+  const username = planGifts && uid ? accounts.usernameOf(uid) : null;
+  if (!username) return;
+  const on = featureFlags.evaluate({ ...asker, uid, username, group: accounts.access(uid).group });
+  if (on.welcome_plus) planGifts.welcome(uid);
+  if (on.invite_rewards) planGifts.reward(uid);
+}
+const inviteRewardsOn = (uid) => Boolean(planGifts && accounts.usernameOf(uid) && featureFlags.evaluate({ uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }).invite_rewards);
 // House cards for the app's ad slots (promos.js): synced like the switches.
 const promos = new Promos({ docs: sharedDocs });
 /**
@@ -1606,7 +1614,7 @@ const friends = profilePhotos
 // SUPPORT_BOT_TOKEN, the public support bot's (docs/support.md).
 const support = HOME_URL
   ? null
-  : new Support({ file: joinPath(SHARES, "support", "support.db"), onUserMessage: (t, m) => tgBot?.notifySupport(t, m) });
+  : new Support({ file: joinPath(SHARES, "support", "support.db"), onUserMessage: (t, m) => tgBot?.notifySupport(t, m), planOf: (uid) => accounts?.access(uid).plan.id });
 let supportBot = null;
 if (support) {
   if (tgBot) tgBot.support = support;
@@ -5744,7 +5752,7 @@ const server = http.createServer(async (req, res) => {
             remaining: invites.remainingQuota(req.mpUser),
             mode: invites.registrationMode(),
             invites: described,
-            reward: inviteReward(described, { on: INVITE_REWARDS }),
+            reward: planGifts?.summary(req.mpUser, { on: inviteRewardsOn(req.mpUser) }) || { on: false },
           });
           return;
         }
@@ -5826,6 +5834,7 @@ const server = http.createServer(async (req, res) => {
         const username = req.mpUser ? accounts.usernameOf(req.mpUser) : null;
         const u = username ? accounts.profile(username) : null;
         const asker = { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") };
+        giveGifts(req.mpUser, asker);
         sendJson(res, 200, {
           username,
           googleEmail: u?.googleEmail || null,
@@ -5840,6 +5849,7 @@ const server = http.createServer(async (req, res) => {
           limits: limitsOf(req.mpUser, asker), // {} while free_limits is off
           // What Plus would give, so the app never states a number of its own.
           plusLimits: limitsOf(req.mpUser, { ...asker, plan: "plus" }),
+          freeLimits: limitsOf(req.mpUser, { ...asker, plan: "free" }),
           ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
           // Only the switches that are on (?build=&platform= from the app).

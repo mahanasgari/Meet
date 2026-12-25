@@ -188,6 +188,15 @@ tr:last-child td{border-bottom:0}
 .srow:hover td{background:var(--hover)}
 .scorebar{display:inline-block;vertical-align:middle;width:80px;height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}
 .scorebar i{display:block;height:100%;background:var(--c3)}
+.ffform{display:flex;flex-direction:column;gap:12px;overflow:auto}
+.ffform label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.ffform label.chip{flex-direction:row}
+.ffform .muted{font-size:12px}
+textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;outline:none;resize:vertical}
+textarea:focus{border-color:var(--accent)}
+input[type=range]{accent-color:var(--accent);width:100%}
+.chip input{margin:0;accent-color:var(--accent)}
+button.chip:disabled{opacity:.55;cursor:default}
 </style>
 </head>
 <body>
@@ -237,7 +246,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["features", "Features"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
 
@@ -1489,6 +1498,141 @@ function pagePhotos() {
   return card("Reported photos", '<div id="phList">' + photosList() + "</div>", '<a href="#photos" data-act="phreload">Reload</a>');
 }
 
+/* Feature switches: hidden features turned on per audience (docs/feature-flags.md). */
+var FF_AUD = [["off", "Off"], ["team", "Team"], ["beta", "Beta"], ["everyone", "Everyone"]];
+var FF_PLAT = ["android", "windows", "linux", "web"];
+function ffState(f) {
+  if (f.killed) return '<span class="badge bad">Killed</span>';
+  if (f.audience === "off") return '<span class="badge">Off</span>';
+  var cls = f.audience === "everyone" ? "good" : f.audience === "beta" ? "warn" : "info";
+  return '<span class="badge ' + cls + '">' + esc(f.audience === "team" ? "Team" : f.audience === "beta" ? "Team + Beta" : "Everyone") + (f.percent < 100 ? " · " + esc(f.percent) + "%" : "") + "</span>";
+}
+function ffWhen(f) {
+  var w = [];
+  if (f.minBuild) w.push("build ≥ " + f.minBuild);
+  if (arr(f.platforms).length) w.push(arr(f.platforms).join(", "));
+  if (arr(f.allow).length) w.push("+" + arr(f.allow).length + " named");
+  return w.length ? esc(w.join(" · ")) : '<span class="muted">any</span>';
+}
+function ffRow(f) {
+  var ro = state.ff && !state.ff.home ? " disabled" : "";
+  var chips = FF_AUD.map(function (x) {
+    return '<button class="chip' + (f.audience === x[0] ? " on" : "") + '" data-act="ffaud" data-k="' + esc(f.key) + '" data-v="' + x[0] + '"' + ro + ">" + x[1] + "</button>";
+  }).join("");
+  return "<tr><td class=\"wrap\"><b>" + esc(f.key) + '</b><div class="muted">' + esc(f.description || "") + "</div></td>" +
+    "<td>" + ffState(f) + "</td><td><div class=\"pchips\">" + chips + "</div></td><td>" + ffWhen(f) + "</td>" +
+    '<td class="muted" title="' + esc(f.updatedAt ? fullTime(new Date(f.updatedAt).toISOString()) : "") + '">' + esc(f.updatedAt ? rel(new Date(f.updatedAt).toISOString()) : "–") + (f.updatedBy ? " · " + esc(f.updatedBy) : "") + "</td>" +
+    '<td class="r"><button class="btn sm' + (f.killed ? "" : " danger") + '" data-act="ffkill" data-k="' + esc(f.key) + '"' + ro + ">" + (f.killed ? "Unkill" : "Kill") + '</button> <button class="btn sm" data-act="ffedit" data-k="' + esc(f.key) + '">' + (ro ? "View" : "Edit") + "</button></td></tr>";
+}
+function ffList() {
+  if (!state.ff) return empty("Loading…");
+  var fl = arr(state.ff.flags);
+  if (!fl.length) return empty("No switches yet");
+  return '<div class="tw"><table><thead><tr><th>Switch</th><th>On for</th><th>Audience</th><th>Needs</th><th>Changed</th><th></th></tr></thead><tbody>' + fl.map(ffRow).join("") + "</tbody></table></div>";
+}
+function ffChange(e) {
+  if (e.action === "delete") return "deleted";
+  if (e.action === "create") return "created" + (e.changes && e.changes.audience ? " (" + e.changes.audience + ")" : "");
+  return Object.keys(e.changes || {}).map(function (k) {
+    var c = e.changes[k], s = function (v) { return Array.isArray(v) ? (v.length ? v.join(", ") : "none") : v == null ? "none" : String(v); };
+    return k + ": " + s(c[0]) + " → " + s(c[1]);
+  }).join("; ");
+}
+function ffHistory() {
+  if (!state.ff) return empty("Loading…");
+  var h = arr(state.ff.history);
+  if (!h.length) return empty("No changes yet");
+  return '<div class="tw"><table><thead><tr><th>When</th><th>Who</th><th>Switch</th><th>Change</th></tr></thead><tbody>' + h.map(function (e) {
+    var iso = new Date(e.at).toISOString();
+    return '<tr><td title="' + esc(fullTime(iso)) + '">' + esc(rel(iso)) + "</td><td>" + esc(e.by) + "</td><td><b>" + esc(e.key) + '</b></td><td class="wrap">' + esc(ffChange(e)) + "</td></tr>";
+  }).join("") + "</tbody></table></div>";
+}
+function loadFeatures() {
+  api("api/features").then(function (r) { state.ff = r || { flags: [], history: [] }; ffPaint(); })
+    .catch(function (e) { var x = $("ffList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function ffPaint() {
+  var l = $("ffList"); if (l) l.innerHTML = ffList();
+  var h = $("ffHist"); if (h) h.innerHTML = ffHistory();
+  var b = $("ffRo"); if (b) b.classList.toggle("hidden", !state.ff || state.ff.home !== false);
+}
+function pageFeatures() {
+  if (!state.ff) setTimeout(loadFeatures, 0);
+  return '<div id="ffRo" class="banner' + (state.ff && state.ff.home === false ? "" : " hidden") + '">This is a mirror: switches are read only here. Change them on the home server\'s dashboard.</div>' +
+    '<div class="grid" style="margin-bottom:12px">' +
+    card("Feature switches", '<div id="ffList">' + ffList() + '</div><div class="note">Team gets a switch first, then Beta (with Team), then Everyone. The percentage picks the same accounts every time, out of the widest group chosen; narrower groups always have it. Named accounts get it whatever the audience. Kill turns it off for everyone at once and keeps the settings.</div>',
+      '<span><button class="btn sm primary" data-act="ffnew">New switch</button> <a href="#features" data-act="ffreload">Reload</a></span>') +
+    "</div>" +
+    '<div class="grid cols2">' +
+    card("Who gets what", '<div class="toolbar"><input type="text" id="ffWho" placeholder="Username (empty: signed out)" autocomplete="off"><input type="text" id="ffBuild" placeholder="Build" style="max-width:90px" autocomplete="off"><select id="ffPlat"><option value="">Any device</option>' + FF_PLAT.map(function (p) { return '<option value="' + p + '">' + p + "</option>"; }).join("") + '</select><button class="btn" data-act="ffpreview">Check</button></div><div id="ffPrev" class="muted">What the app of that account would see.</div>') +
+    card("History", '<div id="ffHist">' + ffHistory() + "</div>") +
+    "</div>";
+}
+function ffFind(k) { return arr(state.ff && state.ff.flags).filter(function (f) { return f.key === k; })[0] || null; }
+function ffSave(body, okMsg) {
+  return api("api/features", { body: body }).then(function () { toast(okMsg || "Saved"); loadFeatures(); return true; })
+    .catch(function (e) { toast("Failed: " + e.message); return false; });
+}
+function ffEditor(f) {
+  var isNew = !f, ro = state.ff && !state.ff.home;
+  f = f || { key: "", description: "", audience: "off", percent: 100, minBuild: null, platforms: [], allow: [], killed: false };
+  var aud = FF_AUD.map(function (x) { return '<label class="chip" style="cursor:pointer"><input type="radio" name="ffAud" value="' + x[0] + '"' + (f.audience === x[0] ? " checked" : "") + "> " + x[1] + "</label>"; }).join("");
+  var plats = FF_PLAT.map(function (p) { return '<label class="chip" style="cursor:pointer"><input type="checkbox" name="ffPlat" value="' + p + '"' + (arr(f.platforms).indexOf(p) >= 0 ? " checked" : "") + "> " + p + "</label>"; }).join("");
+  var m = modal("<h3>" + (isNew ? "New switch" : esc(f.key)) + "</h3>" +
+    '<div class="ffform">' +
+    (isNew ? '<label>Key<input type="text" id="ffKey" placeholder="e.g. lyrics_v2" autocomplete="off" pattern="[a-z][a-z0-9_]{1,47}"><span class="muted">Lower case, digits, _ . The app checks it with Feature.isOn(\'key\').</span></label>' : "") +
+    '<label>What it is<input type="text" id="ffDesc" maxlength="300" value="' + esc(f.description) + '"></label>' +
+    '<div><div class="sub-h">On for</div><div class="pchips">' + aud + "</div></div>" +
+    '<label>Share of that group: <b id="ffPctV">' + esc(f.percent) + '%</b><input type="range" id="ffPct" min="0" max="100" step="1" value="' + esc(f.percent) + '"></label>' +
+    '<label>Lowest app build<input type="text" id="ffMin" inputmode="numeric" placeholder="any" value="' + esc(f.minBuild || "") + '"><span class="muted">Builds without the code never get it.</span></label>' +
+    '<div><div class="sub-h">Only on (none ticked: every device)</div><div class="pchips">' + plats + "</div></div>" +
+    '<label>Always on for these usernames<textarea id="ffAllow" rows="2" placeholder="sara, ali">' + esc(arr(f.allow).join(", ")) + "</textarea></label>" +
+    '<label class="chip" style="cursor:pointer;align-self:flex-start"><input type="checkbox" id="ffKilled"' + (f.killed ? " checked" : "") + "> Kill switch: off for everyone</label>" +
+    "</div>" +
+    '<div class="row">' + (!isNew && !ro ? '<button class="btn danger" data-act="ffdel" data-k="' + esc(f.key) + '" style="margin-right:auto">Delete</button>' : "") +
+    '<button class="btn" data-act="close">' + (ro ? "Close" : "Cancel") + "</button>" + (ro ? "" : '<button class="btn primary" data-act="ffsave" data-k="' + esc(isNew ? "" : f.key) + '">Save</button>') + "</div>");
+  if (ro) m.querySelectorAll("input,textarea").forEach(function (i) { i.disabled = true; });
+  setTimeout(function () { var i = $(isNew ? "ffKey" : "ffDesc"); if (i) i.focus(); }, 30);
+}
+function ffAct(act, a) {
+  var k = a.getAttribute("data-k");
+  if (act === "ffreload") { state.ff = null; ffPaint(); loadFeatures(); }
+  else if (act === "ffnew") ffEditor(null);
+  else if (act === "ffedit") ffEditor(ffFind(k));
+  else if (act === "ffaud") {
+    var f = ffFind(k), v = a.getAttribute("data-v"); if (!f || f.audience === v) return;
+    if (v === "everyone" && f.percent >= 100 && !confirm("Turn " + k + " on for everyone?")) return;
+    ffSave(Object.assign({}, f, { audience: v }), k + ": " + v);
+  } else if (act === "ffkill") {
+    var g = ffFind(k); if (!g) return;
+    if (!g.killed && !confirm("Kill " + k + "? It goes off for everyone at once.")) return;
+    ffSave(Object.assign({}, g, { killed: !g.killed }), g.killed ? k + " is back" : k + " killed");
+  } else if (act === "ffsave") {
+    var aud = document.querySelector('input[name="ffAud"]:checked');
+    var body = {
+      key: k || ($("ffKey").value || "").trim(), create: !k,
+      description: $("ffDesc").value, audience: aud ? aud.value : "off", percent: +$("ffPct").value,
+      minBuild: ($("ffMin").value || "").trim() || null,
+      platforms: Array.prototype.map.call(document.querySelectorAll('input[name="ffPlat"]:checked'), function (i) { return i.value; }),
+      allow: $("ffAllow").value, killed: $("ffKilled").checked
+    };
+    if (body.minBuild !== null) body.minBuild = Number(body.minBuild);
+    ffSave(body).then(function (ok) { if (ok) closeModal(); });
+  } else if (act === "ffdel") {
+    if (!confirm("Delete " + k + "? The app treats it as off. Remove the code that reads it first.")) return;
+    api("api/features/delete", { body: { key: k } }).then(function () { closeModal(); toast("Deleted"); loadFeatures(); })
+      .catch(function (e) { toast("Failed: " + e.message); });
+  } else if (act === "ffpreview") {
+    var out = $("ffPrev"); out.textContent = "Checking…";
+    api("api/features/preview", { body: { username: ($("ffWho").value || "").trim().replace(/^@/, ""), build: +$("ffBuild").value || 0, platform: $("ffPlat").value } })
+      .then(function (r) {
+        var on = Object.keys((r && r.features) || {});
+        out.innerHTML = (r.who && r.who.username ? "<b>@" + esc(r.who.username) + "</b> (" + esc(r.who.group) + ")" : "Signed out") + ": " +
+          (on.length ? on.map(function (x) { return '<span class="badge good">' + esc(x) + "</span>"; }).join(" ") : "nothing on");
+      }).catch(function (e) { out.textContent = e.message.indexOf("404") >= 0 ? "No such account" : "Failed: " + e.message; });
+  }
+}
+
 /* Lyric timing: listeners' fixes (shift or tapped line by line). Accept =
    everyone gets it; reject = only its sender keeps it; undo = back to before. */
 function msLabel(ms) { if (!isNum(ms)) return "–"; var s = Math.abs(ms) / 1000; return (ms < 0 ? "-" : "") + Math.floor(s / 60) + ":" + ("0" + (s % 60).toFixed(1)).slice(-4); }
@@ -1816,6 +1960,7 @@ function openGraph(id) {
 }
 function handleAct(a) {
   var act = a.getAttribute("data-act");
+  if (/^ff[a-z]+$/.test(act)) { ffAct(act, a); return; }
   if (/^(openuser|userback|userrefresh|accesssave|uprange|upsess|upmoresess|upmoreplays)$/.test(act)) { upAct(act, a); return; }
   if (act === "invite") {
     var m = modal('<h3>New invite</h3><input type="text" id="invName" placeholder="Name (e.g. Ali)" autocomplete="off"><div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="invitego">Create</button></div>');
@@ -1915,6 +2060,7 @@ function handleAct(a) {
 document.addEventListener("input", function (e) {
   if (e.target.id === "userQ") { state.userQ = e.target.value; var t = $("usersTbl"); if (t) t.innerHTML = usersTable(); }
   else if (e.target.id === "upQ") { var ud = state.userData[state.userUid]; if (ud) { state.up.q = e.target.value; state.up.playN = 100; var up = $("upPlays"); if (up) up.innerHTML = upPlaysHtml(ud); } }
+  else if (e.target.id === "ffPct") { var pv = $("ffPctV"); if (pv) pv.textContent = e.target.value + "%"; }
   else if (e.target.id === "fbQ") { state.fbQ = e.target.value; var f = $("fbList"); if (f) f.innerHTML = fbList(); }
 });
 document.addEventListener("keydown", function (e) {
@@ -1923,7 +2069,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, features: pageFeatures, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";

@@ -38,6 +38,7 @@ import { start as startStorePush, storePushStatus } from "./store_push.js";
 import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
+import { FeatureFlags, describeFlag, handleFeatureRoutes, telegramFeature } from "./feature_flags.js";
 import { updateFor } from "./app_channels.js";
 import { ProfilePhotos } from "./profile_photos.js";
 import { StoreReads } from "./store_reads.js";
@@ -432,6 +433,13 @@ const ago = (iso) => {
 };
 const tehranTime = (iso) => new Date(Date.parse(iso) + 3.5 * 3600_000).toISOString().slice(5, 16).replace("T", " ");
 const botCommands = {
+  features() {
+    const list = featureFlags.list();
+    return list.length ? `<b>Feature switches</b>\n${list.map((f) => escHtml(describeFlag(f))).join("\n")}` : "No feature switches yet.";
+  },
+  feature(arg) {
+    return escHtml(telegramFeature(featureFlags, arg, { isHome: !HOME_URL }));
+  },
   status() {
     const d = dashboardData(7);
     if (!d.servers.length) return "No checks yet — give it two minutes.";
@@ -1476,6 +1484,17 @@ const signups = accounts
     })
   : null;
 if (tgBot && !HOME_URL) tgBot.signups = signups;
+// Feature switches (docs/feature-flags.md): synced, so mirrors answer the
+// same; only home changes them and makes the known ones (off) once.
+const featureFlags = new FeatureFlags({ docs: sharedDocs });
+if (!HOME_URL) featureFlags.seed();
+/** Who asks for /features: anonymous without a token, null when a bad one was answered. */
+function featureCaller(req, res) {
+  if (!extractBearerOrHeader(req)) return { uid: null, username: null, group: "everyone" };
+  if (!requireApiToken(req, res)) return null;
+  const uid = req.mpUser || null;
+  return { uid, username: uid ? accounts?.usernameOf(uid) || null : null, group: uid && accounts ? accounts.access(uid).group : "everyone" };
+}
 if (sharedDocs) {
   const fetched = revocations.remote;
   revocations = new Revocations({ docs: sharedDocs });
@@ -4710,6 +4729,27 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Feature switches: /features (the app) and /admin/api/features* (dashboard).
+    if (url.pathname === "/features" || url.pathname.startsWith("/admin/api/features")) {
+      const done = await handleFeatureRoutes({
+        req,
+        res,
+        url,
+        flags: featureFlags,
+        sendJson,
+        readBody,
+        caller: featureCaller,
+        admin: (r) => (isMasterToken(r) ? { id: serverAuth.identify(extractBearerOrHeader(r))?.id || "admin" } : null),
+        lookup: (who) => {
+          const uid = /^[a-f0-9]{12}$/.test(who) ? who : accounts?.profile(who)?.uid;
+          const username = uid ? accounts?.usernameOf(uid) : null;
+          return username ? { uid, username, group: accounts.access(uid).group } : null;
+        },
+        isHome: !HOME_URL,
+      });
+      if (done) return;
+    }
+
     // Token check for edge caches (the Iran relay serves stored songs
     // itself and asks here, with a short cache, whether a listener may).
     if (req.method === "GET" && url.pathname === "/auth/check") {
@@ -5360,6 +5400,14 @@ const server = http.createServer(async (req, res) => {
           ...accounts.access(req.mpUser), // group and plan
           ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
+          // Only the switches that are on (?build=&platform= from the app).
+          features: featureFlags.evaluate({
+            uid: req.mpUser || null,
+            username,
+            group: req.mpUser && accounts ? accounts.access(req.mpUser).group : "everyone",
+            build: url.searchParams.get("build"),
+            platform: url.searchParams.get("platform"),
+          }),
         });
         return;
       }

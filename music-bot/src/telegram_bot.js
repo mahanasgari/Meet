@@ -298,6 +298,8 @@ export class TelegramBot {
           "/week — weekly digest now",
           "/reports off · /reports on — daily and weekly digests",
           "/mute 2h · /mute off — pause alerts",
+          "/features — feature switches",
+          "/feature key team|beta|everyone|off|kill|unkill|25% — change one",
           "/dashboard — open the dashboard",
           "/unlink — stop alerts in this chat",
         ].join("\n"),

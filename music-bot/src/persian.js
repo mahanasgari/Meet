@@ -50,6 +50,57 @@ export const SEED_NAMES = [
 ];
 
 /**
+ * Persian artists the names and similar artists don't settle (another artist
+ * has the name, or YouTube Music lists few similar ones): the exact ids,
+ * checked by their songs (2026-12-25).
+ */
+export const SEED_IDS = [
+  "UCf0ZrFvu4ku8P55cnuXHUDw", "UChf_4Als-PftZUUe3DqnMBg", // Black Cats, Blackcats Edvin
+  "UCbv7Ogi5uwo13RwlLanrspg", "UCnVlcKVC9DTchwIWm2h5QAQ", // Mansour
+  "UCZikxIBTmZj73GcbfdgFduQ", "UCUJD9BxSElGBaawGR_Y5ceA", // Mehrshad
+  "UCPiu0vAw2RVMze9F62KNEQQ", // Afshin
+  "UCWXWIbSLfgaB-DLKSDwdUxg", // Valy
+  "UCv7LK8Kr2DQB2POpgfXgP4Q", "UCeH6hDDFKVDQD1n-tC1cMYw", // Andy
+  "UCjNt9nMbnjJJ2rSmrBwiJ1w", "UC2LBLqHHAT0s0KtwYodyljw", // Miras
+  "UCDkr7y_H2RFrOVDve6mZ5BA", // Khashayar
+  "UC6WCkh6KEU0tY7LTDIyB5Kg", // Farshid Amin
+  "UCIVsOzLkqLyvv7SVycKg8Vg", // Babak Amini
+  "UC7Hs0659Yc82h7Snhjnfd4g", // Avang Music
+  "UC-KJH5zoP2xBsCZ_8kykKTA", "UCQ1OoCIIwIOY6LUcdstKs_g", // Barad, Emad Talebzadeh
+  "UCyUmMuNuwugC2Ik_OwX3kBA", // Shayan Asphalt
+  "UCQptxOl4QipB_ysNSc3aZtQ", // Dang Show
+  "UCCe0HdjqwaU263dSYGXSRBw", // Aslikid
+  "UCPVgYWNCKyQizofMWhUUWQw", "UCjDoERr3AimabhcoIkLQLmg", // Reza Rohani
+  "UCSfTPR7Czs-Ie3-54tZ4Gog", "UCOW2_UYzjaqtdKZ0mHcZCqA", // Sara Naeini
+];
+
+/**
+ * { id: "fa" | null } for [songs] ({ id: "yt_…", a: artist }): "fa" when one
+ * of the song's artists is Persian. A song the catalog doesn't have goes by
+ * its artist names, each the most followed artist of that name.
+ */
+export function songLanguages(db, songs) {
+  const seeds = new Set(SEED_IDS);
+  const artists = db.prepare(`SELECT sa.artist_id id, p.artist_id fa FROM song_artists sa
+    LEFT JOIN persian_artists p ON p.artist_id=sa.artist_id WHERE sa.video_id=?`);
+  const named = db.prepare(`SELECT a.id, p.artist_id fa FROM artists a LEFT JOIN persian_artists p ON p.artist_id=a.id
+    WHERE a.name=? COLLATE NOCASE ORDER BY a.subscribers DESC LIMIT 1`);
+  const persian = (r) => Boolean(r && (r.fa || seeds.has(r.id)));
+  const out = {};
+  for (const s of songs) {
+    const video = /^yt_([A-Za-z0-9_-]{11})$/.exec(typeof s?.id === "string" ? s.id : "")?.[1];
+    if (!video) continue;
+    let rows = artists.all(video);
+    if (!rows.length) {
+      const names = String(s.a ?? "").slice(0, 200).split(/,|&|،|\bfeat\.?|\s[xX]\s/).map((n) => n.trim()).filter(Boolean);
+      rows = names.slice(0, 5).map((n) => named.get(n));
+    }
+    out[s.id] = rows.some(persian) ? "fa" : null;
+  }
+  return out;
+}
+
+/**
  * Persian artists: id → why ("name", "mb", "seed", "titles", "related").
  * [db]: a node:sqlite connection to the catalog (read-only is enough).
  */
@@ -67,6 +118,8 @@ export function findPersianArtists(db, { rounds = 4, minTitles = 3 } = {}) {
     }
   }
   for (const [id] of bestByName.values()) if (!found.has(id)) found.set(id, "seed");
+  const exists = db.prepare("SELECT 1 FROM artists WHERE id=?");
+  for (const id of SEED_IDS) if (!found.has(id) && exists.get(id)) found.set(id, "seed");
   // MusicBrainz country IR: checked against similar artists below (a wrong
   // match once made Tech N9ne Iranian).
   const mb = [];

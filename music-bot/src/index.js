@@ -62,6 +62,8 @@ import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
 import { LastfmClient, LastfmEnricher } from "./lastfm.js";
 import { MusicBrainzClient, ListenBrainzClient, MusicBrainzEnricher } from "./musicbrainz.js";
 import { PlayHistory } from "./play_history.js";
+import { songLanguages } from "./persian.js";
+import { hostOnly, hostSeen, locate, mayControl, publicTrack, stamp, vote } from "./jam_room.js";
 import { Connect, cleanState } from "./connect.js";
 import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from "./song_links.js";
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
@@ -4230,8 +4232,9 @@ function publicJamStatus(session) {
     roomId: session.roomId,
     status: session.status,
     index: session.index,
-    current: current && blocks.flag([current])[0],
-    queue: blocks.flag(session.queue),
+    current: current && blocks.flag([publicTrack(current)])[0],
+    queue: blocks.flag(session.queue.map(publicTrack)),
+    hostOnly: hostOnly(session),
     positionMs: jamPositionMs(session),
     serverTime: Date.now(),
     messages: (session.messages || []).slice(-JAM_MAX_MESSAGES),
@@ -5050,7 +5053,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const jamMatch = url.pathname.match(
-      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react|leave))?$/,
+      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react|leave|vote|control))?$/,
     );
     if (jamMatch) {
       if (!requireApiToken(req, res)) return;
@@ -5067,6 +5070,7 @@ const server = http.createServer(async (req, res) => {
       const who = req.mpUser || (req.mpServer ? `server:${req.mpServer}` : null);
       if (room && action === "leave" && req.method === "POST") {
         if (who) leaveSeat(room, who);
+        if (who && who === room.host) room.hostAt = 0; // nobody is left without controls
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -5083,7 +5087,9 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (seat.added) saveJamSoon();
+        hostSeen(room, who);
       }
+      const answer = (status) => sendJson(res, 200, { ...status, ...(room.host && who === room.host ? { isHost: true } : {}) });
 
       if (action === "status" && req.method === "GET") {
         const existing = room;
@@ -5093,7 +5099,7 @@ const server = http.createServer(async (req, res) => {
         }
         existing.updatedAt = Date.now(); // a poll keeps the room, no save
         jamSeen(existing, url.searchParams.get("name"));
-        sendJson(res, 200, {
+        answer({
           ...publicJamStatus(existing),
           // The host's app says that a friend didn't fit.
           ...(existing.refusedAt && req.mpUser === existing.host ? { refusedAt: existing.refusedAt } : {}),
@@ -5111,46 +5117,65 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const body = (await readBody(req).catch(() => null)) || {};
+      if (!mayControl(session, who, action, body, { positionMs: jamPositionMs(session) })) {
+        sendJson(res, 403, { error: "host_only", message: "Only the host controls the music in this room." });
+        return;
+      }
+      if (action === "vote") {
+        if (!vote(session, who, body)) {
+          sendJson(res, 400, { error: "invalid_index" });
+          return;
+        }
+        touchJam(session);
+        answer(publicJamStatus(session));
+        return;
+      }
+      if (action === "control") {
+        if (who !== session.host) {
+          sendJson(res, 403, { error: "host_only", message: "Only the host can change this." });
+          return;
+        }
+        session.hostOnly = body.hostOnly === true;
+        touchJam(session);
+        answer(publicJamStatus(session));
+        return;
+      }
       if (action === "enqueue") {
-        const body = await readBody(req);
         const track = parseJamTrack(body);
         if (!track) {
           sendJson(res, 400, { error: "invalid_track" });
           return;
         }
-        sendJson(res, 200, jamEnqueue(session, track));
+        answer(jamEnqueue(session, stamp(session, track, { uid: who, by: jamName(body.name) })));
         return;
       }
       if (action === "pause") {
-        sendJson(res, 200, jamPause(session));
+        answer(jamPause(session));
         return;
       }
       if (action === "resume") {
-        sendJson(res, 200, jamResume(session));
+        answer(jamResume(session));
         return;
       }
       if (action === "skip") {
-        const body = await readBody(req).catch(() => ({}));
-        sendJson(res, 200, jamSkip(session, Number.isInteger(body?.from) ? body.from : undefined));
+        answer(jamSkip(session, Number.isInteger(body?.from) ? body.from : undefined));
         return;
       }
       if (action === "stop") {
-        sendJson(res, 200, jamStop(session));
+        answer(jamStop(session));
         return;
       }
       if (action === "seek") {
-        const body = await readBody(req);
-        sendJson(res, 200, jamSeek(session, Number(body.positionMs)));
+        answer(jamSeek(session, Number(body.positionMs)));
         return;
       }
       if (action === "playAt") {
-        const body = await readBody(req);
-        const index = Number(body.index);
-        sendJson(res, 200, jamPlayAt(session, index));
+        const index = locate(session, body);
+        answer(jamPlayAt(session, index));
         return;
       }
       if (action === "chat") {
-        const body = await readBody(req);
         const text = typeof body.text === "string" ? body.text.trim() : "";
         if (!text) {
           sendJson(res, 400, { error: "empty_message" });
@@ -5168,11 +5193,10 @@ const server = http.createServer(async (req, res) => {
         if (msgs.length > JAM_MAX_MESSAGES) msgs.splice(0, msgs.length - JAM_MAX_MESSAGES);
         jamSeen(session, body.name);
         touchJam(session);
-        sendJson(res, 200, publicJamStatus(session));
+        answer(publicJamStatus(session));
         return;
       }
       if (action === "react") {
-        const body = await readBody(req);
         if (!JAM_REACTIONS.has(body.emoji)) {
           sendJson(res, 400, { error: "invalid_reaction" });
           return;
@@ -5187,13 +5211,12 @@ const server = http.createServer(async (req, res) => {
         if (list.length > 30) list.splice(0, list.length - 30);
         jamSeen(session, body.name);
         touchJam(session);
-        sendJson(res, 200, publicJamStatus(session));
+        answer(publicJamStatus(session));
         return;
       }
       if (action === "remove") {
-        const body = await readBody(req);
-        const index = Number(body.index);
-        sendJson(res, 200, jamRemove(session, index));
+        const index = locate(session, body);
+        answer(jamRemove(session, index));
         return;
       }
 
@@ -7168,6 +7191,23 @@ const server = http.createServer(async (req, res) => {
         }
       }
       sendJson(res, 200, blocks.mark(songInfoAnswer(catalog, id, () => req.mpUser || (isMasterToken(req) ? ownerUid() : null)), id));
+      return;
+    }
+
+    // --- Which of these songs are Persian, whatever letters their titles use
+    // (the language bars of the listener's own page).
+    if (req.method === "POST" && url.pathname === "/songs/language") {
+      if (!requireApiToken(req, res)) return;
+      if (!catalog) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      const body = await readBody(req, 100_000).catch(() => null);
+      if (!Array.isArray(body?.songs) || body.songs.length > 300) {
+        sendJson(res, 400, { error: "bad_body" });
+        return;
+      }
+      sendJson(res, 200, { languages: songLanguages(catalog.db, body.songs) });
       return;
     }
 

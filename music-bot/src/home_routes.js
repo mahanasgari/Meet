@@ -13,6 +13,7 @@ const HOME_ONLY = [
   /^\/chords$/,
   /^\/song\/info$/,
   /^\/song\/related$/,
+  /^\/songs\/language$/,
   /^\/artists\/search$/,
   /^\/search\/smart$/,
   /^\/song\/links$/,

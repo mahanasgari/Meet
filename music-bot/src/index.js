@@ -61,7 +61,7 @@ import { RecBuilder } from "./rec_neighbors.js";
 import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
 import { LastfmClient, LastfmEnricher } from "./lastfm.js";
 import { MusicBrainzClient, ListenBrainzClient, MusicBrainzEnricher } from "./musicbrainz.js";
-import { PlayHistory } from "./play_history.js";
+import { HISTORY_COLL, PlayHistory } from "./play_history.js";
 import { songLanguages } from "./persian.js";
 import { hostOnly, hostSeen, locate, mayControl, publicTrack, stamp, vote } from "./jam_room.js";
 import { Connect, cleanState } from "./connect.js";
@@ -71,6 +71,7 @@ import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
 import { FriendsNow, renderRoomPage } from "./friends_now.js";
+import { monthsOf, topArtists } from "./friend_songs.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { DeviceSessions, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
@@ -5033,6 +5034,7 @@ const server = http.createServer(async (req, res) => {
       if (device && friends && photosOn(req.mpUser)) {
         friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends, room: body.room });
         for (const invite of friendsNow.take(req.mpUser)) connect.push(req.mpUser, "invite", invite);
+        for (const song of friends.songs.take(req.mpUser)) connect.push(req.mpUser, "song", song);
       }
       let gone = false;
       req.on("close", () => (gone = true));
@@ -5838,7 +5840,7 @@ const server = http.createServer(async (req, res) => {
           limits: limitsOf(req.mpUser, asker), // {} while free_limits is off
           // What Plus would give, so the app never states a number of its own.
           plusLimits: limitsOf(req.mpUser, { ...asker, plan: "plus" }),
-          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser) } } : {}),
+          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
           // Only the switches that are on (?build=&platform= from the app).
           features: featureFlags.evaluate({
@@ -5853,7 +5855,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // The account's photo album (its friends see it too, with ?user=) and friends.
-      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "friends/now" || sub === "friends/invite" || sub === "photo/report") {
+      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "friends/now" || sub === "friends/invite" || sub === "friends/songs" || sub === "friends/person" || sub === "friends/show" || sub === "photo/report") {
         if (!requireApiToken(req, res)) return;
         const uid = req.mpUser;
         if (!uid || !accounts.usernameOf(uid)) {
@@ -5905,6 +5907,83 @@ const server = http.createServer(async (req, res) => {
           // (a resting phone's queue is dropped after a while).
           if (connect.listening(to)) for (const i of friendsNow.take(to)) connect.push(to, "invite", i);
           sendJson(res, 200, { ok: true });
+          return;
+        }
+        // Songs friends sent: the list, sending one, and "seen" / "remove".
+        if (sub === "friends/songs") {
+          const songs = friends.songs;
+          if (req.method === "POST") {
+            const body = (await readBody(req, 4_000).catch(() => null)) || {};
+            if (body.action === "send") {
+              const to = friends.friendUid(uid, body.user);
+              if (!to || !photosOn(to)) {
+                sendJson(res, 404, { error: "not_found" });
+                return;
+              }
+              if (blocks.isTrack(body.song)) {
+                sendJson(res, 400, { error: "bad_song" });
+                return;
+              }
+              try {
+                songs.send(uid, to, body.song, body.note);
+              } catch (e) {
+                const status = { bad_song: 400, too_many: 429 }[e.message];
+                if (!status) console.error("[friends] song", e);
+                sendJson(res, status || 500, { error: status ? e.message : "failed" });
+                return;
+              }
+              // As with invites: now if an app waits, else at its next check-in.
+              if (connect.listening(to)) for (const s of songs.take(to)) connect.push(to, "song", s);
+              sendJson(res, 200, { ok: true });
+              return;
+            }
+            if (body.action === "seen") songs.see(uid, body.id);
+            else if (body.action === "remove") songs.remove(uid, body.id);
+            else {
+              sendJson(res, 400, { error: "bad_action" });
+              return;
+            }
+          } else if (req.method !== "GET") {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          const list = songs.list(uid);
+          const tracks = blocks.flag(list.map((s) => s.track));
+          sendJson(res, 200, { songs: list.map((s, i) => ({ ...s, track: tracks[i] })), unseen: songs.unseen(uid) });
+          return;
+        }
+        // What this account shows its friends.
+        if (sub === "friends/show") {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "method" });
+            return;
+          }
+          const body = (await readBody(req, 1_000).catch(() => null)) || {};
+          if (typeof body.artists !== "boolean") sendJson(res, 400, { error: "bad_body" });
+          else sendJson(res, 200, friends.songs.show(uid, { artists: body.artists }));
+          return;
+        }
+        // A friend's page: what plays now, their top artists (null: not
+        // shown to friends) and public playlists.
+        if (sub === "friends/person") {
+          const other = req.method === "GET" ? friends.friendUid(uid, url.searchParams.get("user")) : null;
+          if (!other || !photosOn(other)) {
+            sendJson(res, 404, { error: "not_found" });
+            return;
+          }
+          const now = friendsNow.of(other);
+          let artists = null;
+          if (playHistory && friends.songs.shows(other).artists) {
+            const t = Date.now();
+            const months = Object.fromEntries(monthsOf(t).map((m) => [m, sharedDocs.get(HISTORY_COLL, `${other}:${m}`)?.e || []]));
+            artists = topArtists(months, t);
+          }
+          sendJson(res, 200, {
+            username: accounts.usernameOf(other),
+            now: now && { ...now, track: blocks.flag([now.track])[0] },
+            artists,
+            playlists: (publicPlaylists?.mine(other) || []).filter((p) => !p.hidden).slice(0, 20),
+          });
           return;
         }
         if (sub === "friends" || sub === "friends/find") {

@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomInt } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { FriendSongs } from "./friend_songs.js";
 import { RateLimiter } from "./invites.js";
 
 export const MAX_FRIENDS = 500;
@@ -50,6 +51,7 @@ export class Friends {
         owner TEXT NOT NULL, photo TEXT NOT NULL, reporter TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (owner, photo, reporter)) WITHOUT ROWID;`);
     this.statements = new Map();
+    this.songs = new FriendSongs({ friends: this, now });
   }
 
   #sql(text) {
@@ -180,6 +182,7 @@ export class Friends {
     return {
       max: MAX_FRIENDS,
       code: this.link(uid),
+      shows: this.songs.shows(uid),
       friends: people(this.#all("SELECT friend AS id, at FROM friends WHERE uid = ?", uid), { friend: true }),
       requests: people(this.#waiting(uid)),
       sent: people(this.#all("SELECT target AS id, at FROM requests WHERE sender = ? AND shown = 1 ORDER BY at DESC", uid)),
@@ -328,7 +331,10 @@ export class Friends {
   }
 
   _remove(uid, other) {
-    for (const [a, b] of [[uid, other], [other, uid]]) this.#run("DELETE FROM friends WHERE uid = ? AND friend = ?", a, b);
+    for (const [a, b] of [[uid, other], [other, uid]]) {
+      this.#run("DELETE FROM friends WHERE uid = ? AND friend = ?", a, b);
+      this.#run("DELETE FROM songs WHERE sender = ? AND target = ?", a, b);
+    }
   }
 
   _block(uid, other) {
@@ -353,6 +359,8 @@ export class Friends {
       this.#run("DELETE FROM photo_reports WHERE owner = ? OR reporter = ?", uid, uid);
       this.#run("DELETE FROM links WHERE uid = ?", uid);
       this.#run("DELETE FROM faces WHERE uid = ?", uid);
+      this.#run("DELETE FROM songs WHERE sender = ? OR target = ?", uid, uid);
+      this.#run("DELETE FROM shows WHERE uid = ?", uid);
     });
   }
 }

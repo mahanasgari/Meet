@@ -38,7 +38,7 @@ import { start as startStorePush, storePushStatus } from "./store_push.js";
 import { startUsersPush } from "./users_push.js";
 import { catalogRowIds } from "./catalog_counts.js";
 import { SharedDocs, docsBackend } from "./shared_docs.js";
-import { updateFor } from "./app_channels.js";
+import { planLimits, updateFor } from "./app_channels.js";
 import { ProfilePhotos } from "./profile_photos.js";
 import { StoreReads } from "./store_reads.js";
 import { SongGraph } from "./song_graph.js";
@@ -75,6 +75,9 @@ import { FELT_MOODS, labelName } from "./mood_model.js";
 import { handleAnalysis } from "./analysis_routes.js";
 import { handlePrefill } from "./prefill_routes.js";
 import { handleUploads, handleUploadsAdmin } from "./upload_routes.js";
+import { Payments } from "./payments.js";
+import { loadPrices } from "./pay_prices.js";
+import { handlePay, handlePayAdmin } from "./pay_routes.js";
 import { resolveLink } from "./link_resolve.js";
 import { ytCaptions, ytmLyrics } from "./lyrics_extra.js";
 import { PlatformPlaylists } from "./platform_playlists.js";
@@ -1522,6 +1525,39 @@ const safety = new AccountSafety({
     }],
   ],
 });
+// Paid plans by card-to-card transfer (home only, own database, never
+// synced to mirrors). Card and keys only from the environment; prices from
+// pay_prices.json (docs/payments.md).
+const PAY_PRICES_FILE = process.env.PAY_PRICES_FILE || joinPath(SHARES, "pay", "pay_prices.json");
+let payPrices = loadPrices(PAY_PRICES_FILE);
+const payments = accounts && !HOME_URL && process.env.PAYMENTS !== "0"
+  ? new Payments({
+      file: joinPath(SHARES, "pay", "payments.db"),
+      accounts,
+      prices: () => payPrices,
+      card: { number: process.env.PAY_CARD_NUMBER, holder: process.env.PAY_CARD_HOLDER },
+      approveKey: process.env.PAY_APPROVE_KEY || "",
+      shopKey: process.env.PAY_SHOP_KEY || "",
+      notify: {
+        claim: (o) => tgBot?.notifyPayment(o, "claim"),
+        paid: (o) => tgBot?.notifyPayment(o, "paid"),
+        review: (text) => notifyTelegram(`💳 ${text}`),
+      },
+    })
+  : null;
+if (payments) {
+  if (tgBot) tgBot.payments = payments;
+  setInterval(() => {
+    try {
+      payments.tick();
+    } catch (e) {
+      console.error("[pay] tick:", e.message);
+    }
+  }, 60_000).unref();
+  // Prices change with the file (checked every 5 minutes; no restart needed).
+  setInterval(() => (payPrices = loadPrices(PAY_PRICES_FILE)), 5 * 60_000).unref();
+  console.log(`[pay] payments ${payments.on ? "on" : "off (no PAY_CARD_NUMBER)"}; auto-approve ${process.env.PAY_APPROVE_KEY ? "on" : "off"}`);
+}
 // SMS / email codes, sent by the relay on the Iran server (verify_codes.js).
 const verify = accounts && !HOME_URL
   ? VerifyService.fromEnv({ accounts, invites, signups, safety, isBlocked, alert: notifyTelegram, log: console })
@@ -5358,6 +5394,7 @@ const server = http.createServer(async (req, res) => {
           hasPassword: u ? u.hasPassword : false,
           createdAt: u?.createdAt || null,
           ...accounts.access(req.mpUser), // group and plan
+          limits: planLimits(accounts.access(req.mpUser)), // none yet
           ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
         });
@@ -5587,6 +5624,28 @@ const server = http.createServer(async (req, res) => {
     // workers (MUSIC_API_TOKEN).
     if (url.pathname.startsWith("/analysis/")) {
       await handleAnalysis({ req, res, url, catalog, archive, isMaster: serverHas(req, "analysis"), readBody, sendJson });
+      return;
+    }
+
+    // --- Paid plans (home only; mirrors forward these and never answer them).
+    if (url.pathname === "/pay" || url.pathname.startsWith("/pay/")) {
+      await handlePay({
+        req,
+        res,
+        url,
+        payments,
+        ip: clientIp(req),
+        sendJson,
+        authUser: () => (requireApiToken(req, res) ? req.mpUser || null : false),
+      });
+      return;
+    }
+    if (url.pathname.startsWith("/admin/api/pay/")) {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      await handlePayAdmin({ req, res, url, payments, sendJson });
       return;
     }
 

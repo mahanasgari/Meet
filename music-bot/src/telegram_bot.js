@@ -42,6 +42,33 @@ const signupButtons = (id) => ({
   },
 });
 
+const toman = (n) => `${Number(n || 0).toLocaleString("en-US")} T`;
+
+/** A card-to-card order (adminView of payments.js) as a message. */
+export function paymentText(o, what = "claim") {
+  const head = what === "paid" ? "💳 <b>Payment approved</b>" : "🧾 <b>Payment to check</b>";
+  const c = o.claim || {};
+  const lines = [
+    head,
+    `${escHtml(o.plan === "family" ? "Family" : "Plus")} · ${o.months} ${o.months === 1 ? "month" : "months"} · <b>${toman(o.amount)}</b>`,
+    `@${escHtml(o.username || o.uid)}`,
+  ];
+  if (o.discount) lines.push(`Discount: ${escHtml(o.discount.kind)}${o.discount.code ? ` ${escHtml(o.discount.code)}` : ""}`);
+  if (c.last4 || c.ref) lines.push(`Card …${escHtml(c.last4 || "????")}${c.ref ? ` · ref ${escHtml(c.ref)}` : ""}`);
+  if (what === "paid" && o.paidBy) lines.push(`By ${escHtml(o.paidBy.startsWith("auto:") ? "auto-approve" : o.paidBy)}`);
+  lines.push(`<code>${escHtml(o.id)}</code>`);
+  return lines.join("\n");
+}
+
+const paymentButtons = (id) => ({
+  reply_markup: {
+    inline_keyboard: [[
+      { text: "Money arrived: approve", callback_data: `pay:a:${id}` },
+      { text: "Reject", callback_data: `pay:r:${id}` },
+    ]],
+  },
+});
+
 /** Which scheduled reports are due at `nowMs` (Tehran = UTC+3:30, no DST). */
 export function dueReports(nowMs, state = {}) {
   const t = new Date(nowMs + TEHRAN_MS);
@@ -66,8 +93,9 @@ export class TelegramBot {
    * @param {Record<string, (arg: string) => string | Promise<string>>} o.commands  reply HTML per command
    * @param {string[]} [o.chatIds]  chats linked from the environment
    */
-  constructor({ token, dir, dashboardUrl, commands, chatIds = [], signups = null }) {
+  constructor({ token, dir, dashboardUrl, commands, chatIds = [], signups = null, payments = null }) {
     this.signups = signups; // a SignupStore (home server)
+    this.payments = payments; // payments.js (home server)
     this.api = `https://api.telegram.org/bot${token}`;
     this.dir = dir;
     this.file = join(dir, "telegram.json");
@@ -183,11 +211,43 @@ export class TelegramBot {
     return results.some((r) => r.status === "fulfilled");
   }
 
-  /** Approve / Reject pressed under a sign-up request. */
+  /** A payment claim (with Approve / Reject) or an approved payment, to every linked chat. */
+  async notifyPayment(order, what = "claim") {
+    const extra = what === "claim" ? paymentButtons(order.id) : this.dashButton();
+    const results = await Promise.allSettled(this.state.chats.map((c) => this.send(c, paymentText(order, what), extra)));
+    return results.some((r) => r.status === "fulfilled");
+  }
+
+  /** Approve / Reject pressed under a payment. */
+  async #paymentCallback(cq, chat, m) {
+    const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, text });
+    const who = cq.from.first_name || cq.from.username || "admin";
+    let o;
+    try {
+      o = m[1] === "a" ? this.payments.approve(m[2], `telegram:${who}`) : this.payments.reject(m[2], `telegram:${who}`, "not_received");
+    } catch (e) {
+      await answer(e.code === "not_open" ? "Already decided" : e.code === "not_found" ? "Order not found" : "Failed, try the dashboard").catch(() => undefined);
+      return;
+    }
+    await answer(m[1] === "a" ? "Approved" : "Rejected").catch(() => undefined);
+    await this.call("editMessageText", {
+      chat_id: chat.id,
+      message_id: cq.message.message_id,
+      text: `${paymentText(o, "claim")}\n\n${m[1] === "a" ? `✅ Approved by ${escHtml(who)}` : `⛔ Rejected by ${escHtml(who)}`}`,
+      parse_mode: "HTML",
+    });
+  }
+
+  /** Approve / Reject pressed under a sign-up request or a payment. */
   async handleCallback(cq) {
     const chat = cq?.message?.chat;
     // Only the linked admin, pressing in their own private chat.
     if (chat?.type !== "private" || !this.state.chats.includes(String(chat.id)) || String(cq.from?.id) !== String(chat.id)) return;
+    const pm = /^pay:([ar]):(o_[a-f0-9]{16})$/.exec(String(cq.data || ""));
+    if (pm) {
+      if (this.payments) await this.#paymentCallback(cq, chat, pm);
+      return;
+    }
     const m = /^su:([ar]):([A-Za-z0-9]{1,32})$/.exec(String(cq.data || ""));
     if (!m || !this.signups) return;
     const answer = (text) => this.call("answerCallbackQuery", { callback_query_id: cq.id, text });

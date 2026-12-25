@@ -237,7 +237,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["alerts", "Alerts"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["payments", "Payments"], ["alerts", "Alerts"]
 ];
 var charts = [], tables = {};
 
@@ -1814,8 +1814,123 @@ function openGraph(id) {
     b.innerHTML = '<div class="empty bad">Could not load links (' + esc(e.message) + ").</div>";
   });
 }
+/* Payments: card-to-card orders, transfers the auto-approver reported,
+   coupons (discounts), gift codes. All under api/pay/ (payments.js). */
+var PAY_ST = [["", "All"], ["claimed", "Waiting"], ["open", "Open"], ["paid", "Paid"], ["expired", "Expired"], ["rejected", "Rejected"], ["refunded", "Refunded"], ["cancelled", "Cancelled"]];
+function toman(n) { return isNum(n) ? Math.round(n).toLocaleString("en-US") + " T" : "–"; }
+function payDisc(d) {
+  if (!d) return '<span class="muted">none</span>';
+  var t = { launch: "Launch", new_user: "New member", code: "Code", loyalty: "Price kept" }[d.kind] || d.kind;
+  return esc(t + (d.code ? " " + d.code : "") + (d.percent ? " −" + d.percent + "%" : d.off ? " −" + toman(d.off) : ""));
+}
+function payLoad() {
+  var P = state.pay || (state.pay = { st: "claimed", q: "" });
+  Promise.all([
+    api("api/pay/summary"), api("api/pay/orders?status=" + encodeURIComponent(P.st) + "&q=" + encodeURIComponent(P.q)),
+    api("api/pay/deposits"), api("api/pay/coupons"), api("api/pay/codes")
+  ]).then(function (r) {
+    P.sum = r[0]; P.orders = arr(r[1].orders); P.counts = r[1].counts || {}; P.deps = arr(r[2].deposits); P.coupons = arr(r[3].coupons); P.codes = arr(r[4].codes); P.err = "";
+    if (state.page === "payments") render(true);
+  }).catch(function (e) { P.err = e.message; if (state.page === "payments") render(true); });
+}
+function payOrderRow(o) {
+  var b = function (a, label, cls) { return ' <button class="btn sm ' + (cls || "") + '" data-act="paydo" data-a="' + a + '" data-id="' + esc(o.id) + '">' + label + "</button>"; };
+  var live = /^(open|claimed|expired|cancelled|rejected)$/.test(o.status);
+  var c = o.claim || {};
+  var cls = o.status === "paid" ? "good" : o.status === "claimed" ? "warn" : o.status === "refunded" || o.status === "rejected" ? "bad" : "";
+  return "<tr><td>" + esc(fullTime(o.createdAt)) + '</td><td><a href="#users" data-act="openuser" data-uid="' + esc(o.uid) + '">@' + esc(o.username || o.uid) + "</a></td><td>" +
+    esc((o.plan === "family" ? "Family" : "Plus") + " " + o.months + " mo") + (o.kind === "shop" ? ' <span class="badge">shop</span>' : "") + '</td><td class="r"><b>' + toman(o.amount) + '</b><div class="muted">list ' + toman(o.list) + "</div></td><td>" + payDisc(o.discount) +
+    '</td><td><span class="badge ' + cls + '">' + esc(o.status) + "</span>" + (o.status === "paid" && !o.appliedAt ? ' <span class="badge bad">not applied</span>' : "") + "</td><td>" +
+    (c.last4 ? "…" + esc(c.last4) : "") + (c.ref ? " ref " + esc(c.ref) : "") + (o.paidBy ? '<div class="muted">' + esc(o.paidBy) + "</div>" : "") + "</td><td>" +
+    (live ? b("approve", "Approve", "primary") : "") + (/^(open|claimed|expired)$/.test(o.status) ? b("reject", "Reject") : "") +
+    (o.status === "paid" ? (!o.appliedAt ? b("approve", "Apply again") : "") + b("refund", "Refund", "danger") : "") + b("events", "Timeline") + "</td></tr>";
+}
+function pagePayments() {
+  var P = state.pay;
+  if (!P || !P.sum) { if (!P || !P.loading) { state.pay = state.pay || { st: "claimed", q: "" }; state.pay.loading = true; setTimeout(payLoad, 0); } return P && P.err ? empty("Failed: " + P.err) : empty("Loading…"); }
+  var S = P.sum, h = '<div class="grid kpis">';
+  h += kpi("Payments", S.on ? "On" : "Off", S.card ? "card …" + esc(S.card.last4) + " · " + esc(S.card.holder || "") : "set PAY_CARD_NUMBER", S.on ? "good" : "warn");
+  h += kpi("Auto-approve", S.autoApprove ? "On" : "Off", S.autoApprove ? "POST /pay/approve" : "set PAY_APPROVE_KEY", S.autoApprove ? "good" : "");
+  h += kpi("Today", toman(S.today.total), fmt(S.today.n) + " paid");
+  h += kpi("30 days", toman(S.days30.total), fmt(S.days30.n) + " paid");
+  h += kpi("Waiting", fmt(S.waiting), "claimed, not approved", S.waiting ? "warn" : "");
+  h += kpi("To look at", fmt(S.review + S.unapplied), fmt(S.review) + " transfers · " + fmt(S.unapplied) + " not applied", S.review + S.unapplied ? "bad" : "");
+  h += "</div>";
+  var chips = PAY_ST.map(function (t) { return '<button class="chip' + (P.st === t[0] ? " on" : "") + '" data-act="paystatus" data-s="' + t[0] + '">' + t[1] + (t[0] && P.counts[t[0]] ? " (" + fmt(P.counts[t[0]]) + ")" : "") + "</button>"; }).join(" ");
+  var rows = P.orders.length ? '<table><tr><th>Made</th><th>Account</th><th>Plan</th><th class="r">Amount</th><th>Discount</th><th>Status</th><th>Payer said</th><th></th></tr>' + P.orders.map(payOrderRow).join("") + "</table>" : empty("No orders here");
+  h += '<div style="height:12px"></div>' + card("Orders", '<div class="toolbar">' + chips + ' <input type="search" id="payQ" placeholder="Username, amount, last 4, order id, coupon" value="' + esc(P.q) + '"><button class="btn" data-act="paysearch">Search</button></div>' + rows, '<a href="#payments" data-act="payreload">Reload</a>');
+  var deps = P.deps.filter(function (d) { return d.result !== "matched"; });
+  h += '<div style="height:12px"></div>' + card("Transfers that matched no order", deps.length ? "<table><tr><th>Reported</th><th class=\"r\">Amount</th><th>Card</th><th>Ref</th><th>Result</th><th></th></tr>" + deps.map(function (d) {
+    return "<tr><td>" + esc(fullTime(d.receivedAt)) + '</td><td class="r">' + toman(d.amount) + "</td><td>" + (d.last4 ? "…" + esc(d.last4) : "") + "</td><td>" + esc(d.ref || "") + '</td><td><span class="badge warn">' + esc(d.result) + '</span></td><td><button class="btn sm" data-act="paylink" data-id="' + esc(d.id) + '">Link to order</button></td></tr>';
+  }).join("") + "</table>" : empty("None: every reported transfer found its order"));
+  var cps = P.coupons.length ? "<table><tr><th>Code</th><th>Off</th><th>Used</th><th>For</th><th>Ends</th><th></th></tr>" + P.coupons.map(function (c) {
+    return "<tr><td><b>" + esc(c.code) + "</b>" + (c.note ? '<div class="muted">' + esc(c.note) + "</div>" : "") + "</td><td>" + (c.percent ? c.percent + "%" : toman(c.off)) + "</td><td>" + fmt(c.used) + (c.maxUses ? " / " + fmt(c.maxUses) : "") + "</td><td>" +
+      esc((c.plans || ["all plans"]).join(", ") + " · " + (c.months ? c.months.join("/") + " mo" : "all periods")) + "</td><td>" + (c.expiresAt ? esc(fullTime(c.expiresAt)) : "never") + '</td><td><button class="btn sm" data-act="paycoupon" data-code="' + esc(c.code) + '" data-d="' + (c.disabled ? "0" : "1") + '">' + (c.disabled ? "Turn on" : "Turn off") + "</button></td></tr>";
+  }).join("") + "</table>" : empty("No coupons yet");
+  h += '<div style="height:12px"></div><div class="grid cols2">' + card("Discount codes (coupons)", '<div class="muted" style="margin-bottom:8px">One discount per order: the buyer gets the best of launch, new member, code or kept price, never under the floor price.</div>' +
+    '<div class="toolbar"><input id="cpCode" placeholder="CODE" style="width:110px"><input id="cpPct" placeholder="% off" style="width:70px"><input id="cpOff" placeholder="or toman off" style="width:110px"><input id="cpMax" placeholder="max uses" style="width:80px"><input id="cpEnd" type="date"><select id="cpPlan"><option value="">all plans</option><option value="plus">Plus</option><option value="family">Family</option></select><input id="cpNote" placeholder="note" style="width:110px"><button class="btn primary" data-act="paynewcoupon">Create</button></div>' + cps);
+  var codes = P.codes.length ? "<table><tr><th>Code</th><th>Plan</th><th>Batch</th><th>Used by</th><th>Ends</th><th></th></tr>" + P.codes.slice(0, 100).map(function (c) {
+    return "<tr><td>…" + esc(c.hint) + (c.kind === "family" ? ' <span class="badge">family link</span>' : "") + "</td><td>" + esc(c.kind === "family" ? "@" + (c.owner || "") : (c.plan || "") + " " + c.days + " d") + '</td><td class="muted">' + esc(c.batch || "") + (c.note ? " · " + esc(c.note) : "") + "</td><td>" + (c.redeemedBy ? "@" + esc(c.redeemedBy) : c.disabled ? '<span class="muted">off</span>' : "") + "</td><td>" + esc(c.expiresAt ? fullTime(c.expiresAt) : "") + "</td><td>" +
+      (c.batch && !c.redeemedBy && !c.disabled ? '<button class="btn sm" data-act="paybatchoff" data-b="' + esc(c.batch) + '">Turn off batch</button>' : "") + "</td></tr>";
+  }).join("") + "</table>" : empty("No gift codes yet");
+  h += card("Gift codes (free days)", '<div class="toolbar"><select id="gcPlan"><option value="plus">Plus</option><option value="family">Family</option><option value="gift">Gift</option></select><input id="gcDays" placeholder="days" value="30" style="width:70px"><input id="gcN" placeholder="how many" value="1" style="width:80px"><input id="gcNote" placeholder="note" style="width:120px"><button class="btn primary" data-act="paynewcodes">Create</button></div>' + codes) + "</div>";
+  var pr = S.prices || { plans: {} }, prow = function (id, name) {
+    var p = pr.plans[id]; if (!p) return "";
+    return [1, 3, 12].map(function (m) { var x = p.periods[m]; return "<tr><td>" + name + " " + m + " mo</td><td class=\"r\">" + toman(x.list) + '</td><td class="r">' + toman(x.launch) + '</td><td class="r">' + toman(x.floor) + "</td></tr>"; }).join("");
+  };
+  h += '<div style="height:12px"></div><div class="grid cols2">' + card("Prices (pay_prices.json, read every 5 minutes)", "<table><tr><th>Plan</th><th class=\"r\">List</th><th class=\"r\">Launch</th><th class=\"r\">Floor</th></tr>" + prow("plus", "Plus") + prow("family", "Family") + "</table>" +
+    '<div class="muted" style="margin-top:6px">Launch: ' + (S.launch ? esc(fullTime(S.launch.start)) + " → " + esc(fullTime(S.launch.end)) : "off") + " · New member: " + esc(String((pr.newUser || {}).percent || 0)) + "% off the first order · Price kept on renewal: " + ((pr.loyalty || {}).on ? "yes" : "no") + "</div>");
+  h += card("Testers", '<div class="muted" style="margin-bottom:8px">Team and Beta accounts get 90 days of Gift. Once only.</div>' + (S.testersGranted ? "Done " + esc(fullTime(S.testersGranted)) : '<button class="btn primary" data-act="paytesters">Give Team and Beta 90 days</button>') +
+    '<div class="muted" style="margin-top:10px">Discounts used (30 days): ' + (arr(S.byDiscount).map(function (d) { return esc(d.kind) + " " + fmt(d.n); }).join(" · ") || "none") + "</div>") + "</div>";
+  return h;
+}
+function payAct(act, a) {
+  var P = state.pay || {};
+  var done = function (msg) { return function () { if (msg) toast(msg); payLoad(); }; };
+  var bad = function (e) { toast("Failed: " + e.message); payLoad(); };
+  if (act === "payreload") payLoad();
+  else if (act === "paystatus") { P.st = a.getAttribute("data-s"); payLoad(); }
+  else if (act === "paysearch") { P.q = ($("payQ").value || "").trim(); payLoad(); }
+  else if (act === "paydo") {
+    var what = a.getAttribute("data-a"), id = a.getAttribute("data-id");
+    if (what === "events") {
+      api("api/pay/events?order=" + encodeURIComponent(id)).then(function (r) {
+        modal("<h3>Order " + esc(id) + "</h3><pre>" + esc(arr(r.events).map(function (e) { return fullTime(e.at) + "  " + e.actor + "  " + e.event + (e.detail ? "  " + JSON.stringify(e.detail) : ""); }).join("\n")) + '</pre><div class="row"><button class="btn" data-act="close">Close</button></div>');
+      }).catch(bad);
+      return;
+    }
+    var body = {};
+    if (what === "reject") { var why = prompt("Why? (the listener sees: payment not received)", "not received"); if (why === null) return; body.reason = why; }
+    if (what === "refund") { var note = prompt("Refund: the plan's days for this order are removed. Send the money back by card and note the bank reference here.", ""); if (note === null) return; body.note = note; }
+    if (what === "approve" && !confirm("Has the money arrived on the card? This adds the plan now.")) return;
+    a.disabled = true;
+    api("api/pay/orders/" + id + "/" + what, { body: body }).then(done(what === "approve" ? "Approved" : what === "reject" ? "Rejected" : "Refunded")).catch(bad);
+  } else if (act === "paylink") {
+    var oid = prompt("Order id (o_…) this transfer pays for:", ""); if (!oid) return;
+    api("api/pay/deposits/link", { body: { deposit: a.getAttribute("data-id"), order: oid.trim() } }).then(done("Linked and approved")).catch(bad);
+  } else if (act === "paycoupon") {
+    api("api/pay/coupons/disable", { body: { code: a.getAttribute("data-code"), disabled: a.getAttribute("data-d") === "1" } }).then(done("Saved")).catch(bad);
+  } else if (act === "paynewcoupon") {
+    var b = { code: $("cpCode").value.trim(), percent: $("cpPct").value.trim() ? +$("cpPct").value : null, off: $("cpOff").value.trim() ? +$("cpOff").value.replace(/[,\s]/g, "") : null,
+      maxUses: $("cpMax").value.trim() ? +$("cpMax").value : null, expiresAt: $("cpEnd").value || null, plans: $("cpPlan").value ? [$("cpPlan").value] : null, note: $("cpNote").value.trim() };
+    api("api/pay/coupons", { body: b }).then(done("Coupon made")).catch(bad);
+  } else if (act === "paynewcodes") {
+    api("api/pay/codes", { body: { plan: $("gcPlan").value, days: +$("gcDays").value, count: +$("gcN").value, note: $("gcNote").value.trim() } }).then(function (r) {
+      var list = arr(r.codes).join("\n");
+      modal("<h3>" + r.codes.length + " gift code" + (r.codes.length === 1 ? "" : "s") + " (" + esc(r.plan) + ", " + r.days + " days)</h3><div class=\"muted\">Shown only now: copy them before closing.</div><pre>" + esc(list) + '</pre><div class="row"><button class="btn primary" data-act="copymsg" data-v="' + esc(list) + '">Copy</button><button class="btn" data-act="close">Close</button></div>');
+      payLoad();
+    }).catch(bad);
+  } else if (act === "paybatchoff") {
+    if (!confirm("Turn off every unused code of this batch?")) return;
+    api("api/pay/codes/disable", { body: { batch: a.getAttribute("data-b") } }).then(done("Turned off")).catch(bad);
+  } else if (act === "paytesters") {
+    if (!confirm("Give every Team and Beta account 90 days of Gift? This runs once.")) return;
+    api("api/pay/grant-testers", { body: { days: 90 } }).then(function (r) { toast("Given to " + arr(r.granted).length + (arr(r.skipped).length ? ", skipped " + r.skipped.length : "")); payLoad(); }).catch(bad);
+  }
+}
 function handleAct(a) {
   var act = a.getAttribute("data-act");
+  if (/^pay/.test(act)) { payAct(act, a); return; }
   if (/^(openuser|userback|userrefresh|accesssave|uprange|upsess|upmoresess|upmoreplays)$/.test(act)) { upAct(act, a); return; }
   if (act === "invite") {
     var m = modal('<h3>New invite</h3><input type="text" id="invName" placeholder="Name (e.g. Ali)" autocomplete="off"><div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="invitego">Create</button></div>');
@@ -1923,7 +2038,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, alerts: pageAlerts };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, payments: pagePayments, alerts: pageAlerts };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";

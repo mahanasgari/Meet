@@ -35,9 +35,29 @@ export function updateFor({ dir, group = "everyone", platform = "" }) {
   return best;
 }
 
-/** The plan in force now: a paid or gift plan past its end is "free". */
-export function activePlan(plan, now = Date.now()) {
+/** How long a paid plan keeps working after its end (renew banner shows). */
+export const GRACE_MS = 3 * 86_400_000;
+
+/**
+ * The plan in force now: a paid or gift plan past its end is "free". With
+ * [graceMs], a plan that ended less than that ago is still in force and says
+ * grace: true.
+ */
+export function activePlan(plan, now = Date.now(), { graceMs = 0 } = {}) {
   if (!plan || !PLANS.includes(plan.id) || plan.id === "free") return { id: "free", until: null };
-  if (plan.until && Date.parse(plan.until) <= now) return { id: "free", until: null };
+  const end = plan.until ? Date.parse(plan.until) : null;
+  if (end !== null && end <= now) {
+    if (graceMs > 0 && end + graceMs > now) return { id: plan.id, until: plan.until, grace: true };
+    return { id: "free", until: null };
+  }
   return { id: plan.id, until: plan.until || null };
+}
+
+/**
+ * What an account may not do on its plan, e.g. { keepOffline: 100 }. Empty =
+ * no limits. Every server check and the app read the numbers from here; none
+ * are decided yet, so it is empty for every plan (PLAN_LIMITS_ON is for later).
+ */
+export function planLimits(/* access */) {
+  return {};
 }

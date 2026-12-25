@@ -1,0 +1,1154 @@
+// Paid plans bought by card-to-card transfer (home server only).
+//
+// A listener picks a plan; the server makes an order with a price that is
+// unique among live orders (the price plus 1-999 toman), shows the owner's
+// card, and the listener transfers that exact amount and says "I paid".
+// The order turns paid when
+//   - the owner's own method reports the transfer (POST /pay/approve, HMAC
+//     signed, see docs/payments.md) and it matches by amount (and the payer's
+//     card's last 4 digits when both are known), or
+//   - the admin approves it on the dashboard or in Telegram.
+// A paid order adds its days to the account exactly once (orders.applied_at
+// + accounts.appliedOrders). Gift codes, coupons, Family seats and the shop
+// site's codes live here too. Own SQLite file (pay/payments.db): never synced
+// to mirrors. Every change is written to the append-only events table.
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { GRACE_MS, activePlan } from "./app_channels.js";
+import { PERIODS, PLAN_IDS, daysFor, familyRatio, launchWindow, quote as priceQuote } from "./pay_prices.js";
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+export const ORDER_MINUTES = 30;
+/** A claimed order waits this long for approval before it expires (admin can still approve). */
+const CLAIM_WAIT_MS = 72 * HOUR;
+/** Amounts stay reserved (and transfers match) this long after an order is made. */
+const MATCH_MS = 48 * HOUR;
+const INVITE_MS = 7 * DAY;
+const SIG_SKEW_S = 300;
+// No 0/O/1/I/L: codes are read out and typed by hand.
+const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const LIVE = ["open", "claimed"];
+
+const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
+const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+
+function randomCode(groups) {
+  let s = "";
+  while (s.length < groups * 4) s += ALPHABET[randomInt(ALPHABET.length)];
+  return s.match(/.{4}/g).join("-");
+}
+
+/** "mp xxxx-xxxx xxxx" → "MP-XXXX-XXXX-XXXX" (any spacing or case). */
+export function normalizeCode(c) {
+  const s = String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  // Gift: MP + 12, Family link: MPF + 8 (told apart by length: a gift code may start with F).
+  const m = s.length === 14 && s.startsWith("MP") ? ["MP", s.slice(2)] : s.length === 11 && s.startsWith("MPF") ? ["MPF", s.slice(3)] : null;
+  if (!m) return s;
+  return `${m[0]}-${m[1].match(/.{4}/g).join("-")}`;
+}
+
+/** A coupon name: 3-24 letters, digits, - or _. */
+const cleanCoupon = (c) => String(c || "").trim().toUpperCase();
+const couponOk = (c) => /^[A-Z0-9_-]{3,24}$/.test(c);
+
+/** Simple sliding-window counter per key (in memory). */
+export class Limiter {
+  constructor(max, windowMs) {
+    this.max = max;
+    this.windowMs = windowMs;
+    this.hits = new Map();
+  }
+  hit(key, now = Date.now()) {
+    if (this.hits.size > 20_000) this.hits.clear();
+    const list = (this.hits.get(key) || []).filter((t) => t > now - this.windowMs);
+    if (list.length >= this.max) {
+      this.hits.set(key, list);
+      return false;
+    }
+    list.push(now);
+    this.hits.set(key, list);
+    return true;
+  }
+}
+
+/** "1111222233334444" → "1111-2222-3333-4444". */
+const groupCard = (n) => String(n || "").replace(/\D/g, "").replace(/(\d{4})(?=\d)/g, "$1-");
+
+/**
+ * Checks an HMAC-signed server call: X-MP-Pay-Time (unix seconds) and
+ * X-MP-Pay-Signature = hex(HMAC-SHA256(key, time + "." + raw body)).
+ * Returns null when good, else the error code.
+ */
+export function checkSignature({ key, headers, raw, now = Date.now() }) {
+  if (!key || key.length < 16) return "not_configured";
+  const ts = String(headers["x-mp-pay-time"] || "");
+  const sig = String(headers["x-mp-pay-signature"] || "").replace(/^sha256=/i, "").toLowerCase();
+  if (!/^\d{9,11}$/.test(ts) || !/^[a-f0-9]{64}$/.test(sig)) return "bad_signature";
+  if (Math.abs(now / 1000 - Number(ts)) > SIG_SKEW_S) return "stale";
+  const want = createHmac("sha256", key).update(`${ts}.`).update(raw).digest();
+  const got = Buffer.from(sig, "hex");
+  return got.length === want.length && timingSafeEqual(got, want) ? null : "bad_signature";
+}
+
+/** Signs [raw] for checkSignature (for the docs, tests and the shop site). */
+export function signBody(key, raw, now = Date.now()) {
+  const ts = String(Math.floor(now / 1000));
+  return { "X-MP-Pay-Time": ts, "X-MP-Pay-Signature": createHmac("sha256", key).update(`${ts}.`).update(raw).digest("hex") };
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  kind TEXT NOT NULL,              -- card | shop
+  plan TEXT NOT NULL,              -- plus | family
+  months INTEGER NOT NULL,
+  days INTEGER NOT NULL,
+  list_price INTEGER NOT NULL,     -- toman, before the discount
+  price INTEGER NOT NULL,          -- toman, after the discount
+  amount INTEGER NOT NULL,         -- toman to transfer: price + extra (unique among live orders)
+  extra INTEGER NOT NULL DEFAULT 0,
+  discount TEXT,                   -- JSON {kind, code?, percent?, off?, until?} or null
+  coupon TEXT,
+  status TEXT NOT NULL,            -- open | claimed | paid | rejected | expired | cancelled | refunded
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  claim TEXT,                      -- JSON {last4, ref, paidAt}: what the payer said
+  claimed_at INTEGER,
+  paid_at INTEGER,
+  paid_by TEXT,                    -- auto:<deposit id> | admin | telegram:<name> | shop:<ref>
+  deposit_id TEXT,
+  applied_at INTEGER,              -- when the days were added (null: not yet)
+  applied_ms INTEGER,
+  applied_plan TEXT,
+  until_after TEXT,
+  reason TEXT,                     -- why rejected / refunded
+  shop_ref TEXT UNIQUE,
+  ip TEXT
+);
+CREATE INDEX IF NOT EXISTS orders_uid ON orders(uid, created_at);
+CREATE INDEX IF NOT EXISTS orders_status ON orders(status, created_at);
+CREATE INDEX IF NOT EXISTS orders_amount ON orders(amount, created_at);
+CREATE TABLE IF NOT EXISTS deposits (
+  id TEXT PRIMARY KEY,             -- the sender's id for the transfer (idempotency)
+  amount INTEGER NOT NULL,
+  at INTEGER,
+  last4 TEXT,
+  ref TEXT,
+  received_at INTEGER NOT NULL,
+  order_id TEXT,
+  result TEXT NOT NULL             -- matched | unmatched | review | duplicate
+);
+CREATE TABLE IF NOT EXISTS codes (
+  hash TEXT PRIMARY KEY,           -- sha256 of the code; the code itself is shown once
+  kind TEXT NOT NULL,              -- gift | family
+  hint TEXT NOT NULL,              -- last 4 characters, to tell codes apart
+  plan TEXT,
+  days INTEGER,
+  owner TEXT,                      -- family: whose family it joins
+  batch TEXT,
+  note TEXT,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  redeemed_by TEXT,
+  redeemed_at INTEGER,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  shop_ref TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS coupons (
+  code TEXT PRIMARY KEY,
+  percent INTEGER,
+  amount_off INTEGER,
+  max_uses INTEGER,
+  plans TEXT,                      -- JSON ["plus"] or null = all
+  months TEXT,                     -- JSON [12] or null = all
+  expires_at INTEGER,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS coupon_uses (
+  code TEXT NOT NULL,
+  uid TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (code, uid)
+);
+CREATE TABLE IF NOT EXISTS price_locks (
+  uid TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  months INTEGER NOT NULL,
+  price INTEGER NOT NULL,
+  until INTEGER NOT NULL,          -- the plan's end when it was set (moves with renewals)
+  order_id TEXT NOT NULL,
+  PRIMARY KEY (uid, plan, months)
+);
+CREATE TABLE IF NOT EXISTS family_invites (
+  id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  member TEXT NOT NULL,
+  status TEXT NOT NULL,            -- pending | accepted | declined | cancelled | expired
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  order_id TEXT,
+  uid TEXT,
+  actor TEXT NOT NULL,
+  event TEXT NOT NULL,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS events_order ON events(order_id, id);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'append_only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'append_only'); END;
+`;
+
+export class PayError extends Error {
+  constructor(code, status = 400, extra = {}) {
+    super(code);
+    this.code = code;
+    this.status = status;
+    Object.assign(this, extra);
+  }
+}
+
+export class Payments {
+  /**
+   * @param {object} o
+   * @param {string} o.file            payments.db
+   * @param {import("./accounts.js").AccountStore} o.accounts
+   * @param {() => object} o.prices    the price table (pay_prices.js parsePrices)
+   * @param {{number?: string, holder?: string}} [o.card]  PAY_CARD_NUMBER / PAY_CARD_HOLDER
+   * @param {string} [o.approveKey]    PAY_APPROVE_KEY
+   * @param {string} [o.shopKey]       PAY_SHOP_KEY
+   * @param {object} [o.notify]        { claim(view), paid(view), review(text) } (Telegram)
+   * @param {() => number} [o.now]
+   */
+  constructor({ file, accounts, prices, card = {}, approveKey = "", shopKey = "", notify = {}, now = () => Date.now(), log = console }) {
+    mkdirSync(dirname(file), { recursive: true });
+    this.db = new DatabaseSync(file);
+    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
+    this.db.exec(SCHEMA);
+    this.accounts = accounts;
+    this.pricesFn = typeof prices === "function" ? prices : () => prices;
+    const number = String(card.number || "").replace(/\D/g, "");
+    this.card = number.length === 16 ? { number, holder: String(card.holder || "").trim().slice(0, 60) } : null;
+    this.approveKey = approveKey || "";
+    this.shopKey = shopKey || "";
+    this.notify = notify;
+    this.now = now;
+    this.log = log;
+    this.limits = {
+      order: new Limiter(8, HOUR),
+      claim: new Limiter(10, HOUR),
+      redeemUser: new Limiter(10, HOUR),
+      redeemIp: new Limiter(30, HOUR),
+      quote: new Limiter(60, HOUR),
+      invite: new Limiter(20, DAY),
+    };
+    // The launch (when pay_prices.json gives no start) starts when payments first go on.
+    if (this.card && !this.meta("went_live")) this.setMeta("went_live", String(this.now()));
+  }
+
+  get on() {
+    return Boolean(this.card);
+  }
+
+  get prices() {
+    return this.pricesFn();
+  }
+
+  meta(k) {
+    return this.db.prepare("SELECT v FROM meta WHERE k = ?").get(k)?.v ?? null;
+  }
+
+  setMeta(k, v) {
+    this.db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v);
+  }
+
+  get wentLive() {
+    const v = Number(this.meta("went_live"));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  }
+
+  #event(actor, event, { orderId = null, uid = null, detail = null } = {}) {
+    this.db
+      .prepare("INSERT INTO events (at, order_id, uid, actor, event, detail) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(this.now(), orderId, uid, String(actor).slice(0, 80), event, detail == null ? null : JSON.stringify(detail).slice(0, 2000));
+  }
+
+  #tx(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      this.db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  #row(id) {
+    return this.db.prepare("SELECT * FROM orders WHERE id = ?").get(String(id || "")) || null;
+  }
+
+  // ---------------------------------------------------------------- prices
+
+  /** Has the account had a paid order (card or shop) before? */
+  #hasPaid(uid) {
+    return Boolean(this.db.prepare("SELECT 1 FROM orders WHERE uid = ? AND status IN ('paid','refunded') LIMIT 1").get(uid));
+  }
+
+  #lock(uid, plan, months) {
+    return this.db.prepare("SELECT price, until FROM price_locks WHERE uid = ? AND plan = ? AND months = ?").get(uid, plan, months) || null;
+  }
+
+  /** A coupon [code] for [uid] on plan/months, or throws why not. */
+  #coupon(code, uid, plan, months) {
+    const c = this.db.prepare("SELECT * FROM coupons WHERE code = ?").get(cleanCoupon(code));
+    if (!c || c.disabled) throw new PayError("bad_coupon");
+    const now = this.now();
+    if (c.expires_at && c.expires_at <= now) throw new PayError("coupon_expired");
+    if (c.plans && !JSON.parse(c.plans).includes(plan)) throw new PayError("coupon_not_for_plan");
+    if (c.months && !JSON.parse(c.months).includes(months)) throw new PayError("coupon_not_for_plan");
+    if (this.db.prepare("SELECT 1 FROM coupon_uses WHERE code = ? AND uid = ?").get(c.code, uid)) throw new PayError("coupon_used");
+    if (c.max_uses) {
+      const used = this.db.prepare("SELECT COUNT(*) n FROM coupon_uses WHERE code = ?").get(c.code).n;
+      const held = this.db.prepare("SELECT COUNT(*) n FROM orders WHERE coupon = ? AND status IN ('open','claimed') AND uid != ?").get(c.code, uid).n;
+      if (used + held >= c.max_uses) throw new PayError("coupon_used_up");
+    }
+    return c;
+  }
+
+  /** What [plan]/[months] costs [uid] now, with the best single discount. */
+  quote(uid, { plan, months, coupon = null } = {}) {
+    months = Number(months);
+    if (!PLAN_IDS.includes(plan) || !PERIODS.includes(months)) throw new PayError("bad_plan");
+    const c = coupon ? this.#coupon(coupon, uid, plan, months) : null;
+    return priceQuote(this.prices, plan, months, {
+      now: this.now(),
+      wentLive: this.wentLive,
+      firstOrder: uid ? !this.#hasPaid(uid) : false,
+      coupon: c,
+      lock: uid ? this.#lock(uid, plan, months) : null,
+      graceMs: GRACE_MS,
+    });
+  }
+
+  /** The price table as this account sees it (GET /pay/prices). */
+  priceList(uid) {
+    const P = this.prices;
+    const win = launchWindow(P, this.wentLive);
+    const now = this.now();
+    return {
+      on: this.on,
+      currency: "IRT",
+      orderMinutes: ORDER_MINUTES,
+      refundHours: 72,
+      launch: win && now >= win.start && now < win.end ? { until: iso(win.end) } : null,
+      plans: PLAN_IDS.map((id) => {
+        const monthly1 = P.plans[id].periods[1].list;
+        return {
+          id,
+          seats: P.plans[id].seats,
+          options: PERIODS.map((m) => {
+            const q = this.quote(uid, { plan: id, months: m });
+            return {
+              months: m,
+              days: q.days,
+              list: q.list,
+              price: q.price,
+              discount: q.discount,
+              monthly: Math.round(q.price / m),
+              // Against paying the 1-month list price every month.
+              save: m > 1 ? Math.max(0, Math.round((1 - q.price / (monthly1 * m)) * 100)) : 0,
+            };
+          }),
+        };
+      }),
+    };
+  }
+
+  // ---------------------------------------------------------------- orders
+
+  /** What the app may see of an order. */
+  view(o) {
+    if (!o) return null;
+    const live = LIVE.includes(o.status);
+    return {
+      id: o.id,
+      kind: o.kind,
+      plan: o.plan,
+      months: o.months,
+      days: o.days,
+      list: o.list_price,
+      price: o.price,
+      amount: o.amount,
+      discount: o.discount ? JSON.parse(o.discount) : null,
+      status: o.status,
+      createdAt: iso(o.created_at),
+      expiresAt: iso(o.expires_at),
+      claimedAt: iso(o.claimed_at),
+      paidAt: iso(o.paid_at),
+      claim: o.claim ? JSON.parse(o.claim) : null,
+      untilAfter: o.until_after || null,
+      reason: o.reason || null,
+      ...(live && this.card ? { card: { number: groupCard(this.card.number), holder: this.card.holder } } : {}),
+    };
+  }
+
+  /** The admin's view: the user-facing one plus who, how and the audit trail flags. */
+  adminView(o) {
+    const v = this.view(o);
+    delete v.card;
+    return { ...v, uid: o.uid, username: this.accounts.usernameOf(o.uid), paidBy: o.paid_by, depositId: o.deposit_id, appliedAt: iso(o.applied_at), coupon: o.coupon, ip: o.ip };
+  }
+
+  /** Plan checks before money changes hands, so a payment can always be applied. */
+  #canBuy(uid, plan) {
+    const fam = this.accounts.family(uid, this.now());
+    if (fam?.role === "member") throw new PayError("in_family", 409);
+    const own = this.accounts.access(uid, this.now()).plan;
+    if (own.id !== "free" && !own.until && !(own.id === plan || (own.id === "gift" && plan === "plus"))) throw new PayError("no_end_plan", 409);
+  }
+
+  /** Picks 1-999 so price + extra is not the amount of any order made in the last 48 h. */
+  #uniqueExtra(price) {
+    const since = this.now() - MATCH_MS;
+    const taken = new Set(
+      this.db
+        .prepare("SELECT amount FROM orders WHERE kind = 'card' AND amount BETWEEN ? AND ? AND (status IN ('open','claimed') OR created_at > ?)")
+        .all(price + 1, price + 999, since)
+        .map((r) => r.amount - price),
+    );
+    if (taken.size >= 999) throw new PayError("busy", 503);
+    for (let i = 0; i < 50; i++) {
+      const x = randomInt(1, 1000);
+      if (!taken.has(x)) return x;
+    }
+    for (let x = 1; x < 1000; x++) if (!taken.has(x)) return x;
+    throw new PayError("busy", 503);
+  }
+
+  /** The account's live order (open or claimed), expiring old ones first. */
+  liveOrder(uid) {
+    this.expire();
+    return this.db.prepare("SELECT * FROM orders WHERE uid = ? AND status IN ('open','claimed') ORDER BY created_at DESC LIMIT 1").get(uid) || null;
+  }
+
+  /**
+   * A new order for [uid]. One live order per account: an open one for the
+   * same choice is given back, another open one is cancelled; a claimed one
+   * waits for its approval (409 pending_claim).
+   */
+  createOrder(uid, { plan, months, coupon = null } = {}, { ip = null } = {}) {
+    if (!this.on) throw new PayError("payments_off", 503);
+    if (!uid || !this.accounts.usernameOf(uid)) throw new PayError("sign_in", 401);
+    months = Number(months);
+    if (!PLAN_IDS.includes(plan) || !PERIODS.includes(months)) throw new PayError("bad_plan");
+    this.#canBuy(uid, plan);
+    const live = this.liveOrder(uid);
+    const couponName = coupon ? cleanCoupon(coupon) : null;
+    if (live?.status === "claimed") throw new PayError("pending_claim", 409, { order: this.view(live) });
+    if (live && live.plan === plan && live.months === months && (live.coupon || null) === couponName) return { order: this.view(live), existing: true };
+    if (!this.limits.order.hit(uid, this.now())) throw new PayError("slow_down", 429);
+    const q = this.quote(uid, { plan, months, coupon: couponName });
+    const now = this.now();
+    const id = `o_${randomBytes(8).toString("hex")}`;
+    this.#tx(() => {
+      if (live) {
+        this.db.prepare("UPDATE orders SET status = 'cancelled', updated_at = ?, reason = 'replaced' WHERE id = ? AND status = 'open'").run(now, live.id);
+        this.#event("user", "cancelled", { orderId: live.id, uid, detail: { why: "replaced" } });
+      }
+      const extra = this.#uniqueExtra(q.price);
+      this.db
+        .prepare(
+          `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, discount, coupon, status, created_at, expires_at, updated_at, ip)
+           VALUES (?, ?, 'card', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+        )
+        .run(id, uid, plan, months, q.days, q.list, q.price, q.price + extra, extra, q.discount ? JSON.stringify(q.discount) : null, q.discount?.kind === "code" ? couponName : null, now, now + ORDER_MINUTES * MIN, now, ip ? String(ip).slice(0, 64) : null);
+      this.#event("user", "created", { orderId: id, uid, detail: { plan, months, list: q.list, price: q.price, amount: q.price + extra, discount: q.discount } });
+    });
+    return { order: this.view(this.#row(id)), existing: false };
+  }
+
+  /** The account's own order (null if not theirs). */
+  userOrder(uid, id) {
+    this.expire();
+    const o = this.#row(id);
+    return o && o.uid === uid ? this.view(o) : null;
+  }
+
+  /** "I paid": what the payer says about the transfer. */
+  claim(uid, id, { last4 = "", ref = "", paidAt = "" } = {}) {
+    if (!this.limits.claim.hit(uid, this.now())) throw new PayError("slow_down", 429);
+    this.expire();
+    const o = this.#row(id);
+    if (!o || o.uid !== uid) throw new PayError("not_found", 404);
+    const l4 = String(last4 || "").replace(/\D/g, "");
+    if (l4 && l4.length !== 4) throw new PayError("bad_last4");
+    const r = String(ref || "").replace(/[^\w-]/g, "").slice(0, 40);
+    const at = paidAt ? Date.parse(paidAt) : NaN;
+    const claim = { last4: l4 || null, ref: r || null, paidAt: Number.isFinite(at) ? iso(at) : null };
+    if (!claim.last4 && !claim.ref) throw new PayError("need_last4_or_ref");
+    const now = this.now();
+    // A claim may also come just after the 30 minutes ran out.
+    const ch = this.db
+      .prepare("UPDATE orders SET status = 'claimed', claim = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND (status IN ('open','claimed') OR (status = 'expired' AND claimed_at IS NULL AND expires_at > ?))")
+      .run(JSON.stringify(claim), now, now, o.id, now - 2 * HOUR);
+    if (ch.changes !== 1) throw new PayError("not_open", 409, { order: this.view(this.#row(o.id)) });
+    this.#event("user", "claimed", { orderId: o.id, uid, detail: claim });
+    // The transfer may have been reported before the claim.
+    this.#matchWaitingDeposit(this.#row(o.id));
+    const after = this.#row(o.id);
+    if (after.status === "claimed") Promise.resolve(this.notify.claim?.(this.adminView(after))).catch(() => {});
+    return this.view(after);
+  }
+
+  /** The payer drops an open order. */
+  cancel(uid, id) {
+    const o = this.#row(id);
+    if (!o || o.uid !== uid) throw new PayError("not_found", 404);
+    const now = this.now();
+    if (this.db.prepare("UPDATE orders SET status = 'cancelled', updated_at = ?, reason = 'user' WHERE id = ? AND status = 'open'").run(now, o.id).changes !== 1) {
+      throw new PayError("not_open", 409, { order: this.view(o) });
+    }
+    this.#event("user", "cancelled", { orderId: o.id, uid });
+    return this.view(this.#row(o.id));
+  }
+
+  /** Open orders past 30 minutes and claims unanswered for 72 h expire (both can still be approved). */
+  expire() {
+    const now = this.now();
+    const gone = this.db
+      .prepare("SELECT id, uid, status FROM orders WHERE (status = 'open' AND expires_at <= ?) OR (status = 'claimed' AND claimed_at <= ?)")
+      .all(now, now - CLAIM_WAIT_MS);
+    for (const o of gone) {
+      if (this.db.prepare("UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ? AND status = ?").run(now, o.id, o.status).changes) {
+        this.#event("job", "expired", { orderId: o.id, uid: o.uid, detail: { from: o.status } });
+      }
+    }
+    this.db.prepare("UPDATE family_invites SET status = 'expired', decided_at = ? WHERE status = 'pending' AND created_at <= ?").run(now, now - INVITE_MS);
+    return gone.length;
+  }
+
+  // ------------------------------------------------------------ approving
+
+  /**
+   * Marks the order paid (only once: one row update is the lock) and adds its
+   * days. [from]: the statuses it may come from.
+   */
+  #markPaid(id, actor, { depositId = null, from = ["open", "claimed", "expired", "cancelled"] } = {}) {
+    const now = this.now();
+    const marks = from.map(() => "?").join(",");
+    const ch = this.db
+      .prepare(`UPDATE orders SET status = 'paid', paid_at = ?, paid_by = ?, deposit_id = COALESCE(?, deposit_id), updated_at = ? WHERE id = ? AND status IN (${marks})`)
+      .run(now, actor, depositId, now, id, ...from);
+    if (ch.changes !== 1) return false;
+    const o = this.#row(id);
+    this.#event(actor, "paid", { orderId: id, uid: o.uid, detail: { amount: o.amount, depositId } });
+    this.#apply(id);
+    Promise.resolve(this.notify.paid?.(this.adminView(this.#row(id)))).catch(() => {});
+    return true;
+  }
+
+  /** Adds a paid order's days to the account (idempotent; retried by tick()). */
+  #apply(id) {
+    const o = this.#row(id);
+    if (!o || o.status !== "paid" || o.applied_at) return;
+    try {
+      const out = this.accounts.extendPlan(o.uid, { plan: o.plan, days: o.days, orderId: o.id, source: o.kind === "shop" ? "shop" : "pay", ratio: familyRatio(this.prices) }, this.now());
+      const until = out.access.plan.until;
+      const now = this.now();
+      this.#tx(() => {
+        this.db.prepare("UPDATE orders SET applied_at = ?, applied_ms = ?, applied_plan = ?, until_after = ?, updated_at = ? WHERE id = ? AND applied_at IS NULL").run(now, out.addedMs, out.plan, until, now, o.id);
+        this.#afterApply(o, until);
+      });
+      this.#event("job", out.already ? "applied_before" : "applied", { orderId: o.id, uid: o.uid, detail: { plan: out.plan, until } });
+    } catch (e) {
+      this.#event("job", "apply_failed", { orderId: o.id, uid: o.uid, detail: { error: String(e.message) } });
+      Promise.resolve(this.notify.review?.(`Paid order ${o.id} could not be applied (${e.message}). Dashboard → Payments`)).catch(() => {});
+    }
+  }
+
+  /** Price lock and coupon use, after an order's days were added. */
+  #afterApply(o, until) {
+    const end = until ? Date.parse(until) : null;
+    this.#moveLocks(o.uid, end);
+    if (end && o.kind === "card") {
+      this.db
+        .prepare("INSERT INTO price_locks (uid, plan, months, price, until, order_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(uid, plan, months) DO UPDATE SET price = excluded.price, until = excluded.until, order_id = excluded.order_id")
+        .run(o.uid, o.plan, o.months, o.price, end, o.id);
+    }
+    if (o.coupon) this.db.prepare("INSERT OR IGNORE INTO coupon_uses (code, uid, order_id, at) VALUES (?, ?, ?, ?)").run(o.coupon, o.uid, o.id, this.now());
+  }
+
+  /** The plan went on without lapsing (a renewal or a code): its locks follow its end. */
+  #moveLocks(uid, end) {
+    if (!end) return;
+    this.db.prepare("UPDATE price_locks SET until = ? WHERE uid = ? AND until + ? >= ? AND until < ?").run(end, uid, GRACE_MS, this.now(), end);
+  }
+
+  /** Dashboard / Telegram: approve by hand. */
+  approve(id, actor = "admin") {
+    const o = this.#row(id);
+    if (!o) throw new PayError("not_found", 404);
+    if (o.status === "paid") {
+      this.#apply(id); // a failed apply can be retried this way
+      return this.adminView(this.#row(id));
+    }
+    if (!this.#markPaid(id, actor, { from: ["open", "claimed", "expired", "cancelled", "rejected"] })) throw new PayError("not_open", 409);
+    return this.adminView(this.#row(id));
+  }
+
+  reject(id, actor = "admin", reason = "") {
+    const o = this.#row(id);
+    if (!o) throw new PayError("not_found", 404);
+    const now = this.now();
+    const why = String(reason || "").slice(0, 200) || "not_received";
+    if (this.db.prepare("UPDATE orders SET status = 'rejected', reason = ?, updated_at = ? WHERE id = ? AND status IN ('open','claimed','expired')").run(why, now, id).changes !== 1) {
+      throw new PayError("not_open", 409);
+    }
+    this.#event(actor, "rejected", { orderId: id, uid: o.uid, detail: { reason: why } });
+    return this.adminView(this.#row(id));
+  }
+
+  /** Refund (the money goes back by hand): the order's days come off the account. */
+  refund(id, actor = "admin", note = "") {
+    const o = this.#row(id);
+    if (!o) throw new PayError("not_found", 404);
+    const now = this.now();
+    if (this.db.prepare("UPDATE orders SET status = 'refunded', reason = ?, updated_at = ? WHERE id = ? AND status = 'paid'").run(String(note || "").slice(0, 200) || null, now, id).changes !== 1) {
+      throw new PayError("not_paid", 409);
+    }
+    let access = null;
+    if (o.applied_at) {
+      try {
+        access = this.accounts.removePlanDays(o.uid, { orderId: o.id, ms: o.applied_ms }, now);
+      } catch (e) {
+        this.#event(actor, "refund_remove_failed", { orderId: id, uid: o.uid, detail: { error: e.message } });
+      }
+    }
+    this.db.prepare("DELETE FROM price_locks WHERE order_id = ?").run(id);
+    this.db.prepare("DELETE FROM coupon_uses WHERE order_id = ?").run(id);
+    this.#event(actor, "refunded", { orderId: id, uid: o.uid, detail: { note: note || null, hours: Math.round((now - (o.paid_at || now)) / HOUR), plan: access?.plan || null } });
+    return this.adminView(this.#row(id));
+  }
+
+  /**
+   * POST /pay/approve: the owner's method reports a transfer that arrived.
+   * [raw]: the exact body bytes (signed). Body: { id, amount, at?, last4?, ref? }
+   * (amount in toman). Idempotent by id: the same id answers what it answered before.
+   */
+  approveWebhook(raw, headers) {
+    const bad = checkSignature({ key: this.approveKey, headers, raw, now: this.now() });
+    if (bad) throw new PayError(bad, bad === "not_configured" ? 503 : 401);
+    let b;
+    try {
+      b = JSON.parse(raw.toString("utf8"));
+    } catch {
+      throw new PayError("invalid_json");
+    }
+    const depId = String(b?.id ?? "").trim().slice(0, 100);
+    const amount = Number(b?.amount);
+    if (!depId || !Number.isInteger(amount) || amount <= 0 || amount > 1e10) throw new PayError("bad_body");
+    const seen = this.db.prepare("SELECT * FROM deposits WHERE id = ?").get(depId);
+    if (seen) return { duplicate: true, result: seen.result, order: seen.order_id ? this.view(this.#row(seen.order_id)) : null };
+    const last4 = String(b.last4 ?? "").replace(/\D/g, "");
+    const at = b.at ? Date.parse(b.at) : NaN;
+    const dep = { id: depId, amount, at: Number.isFinite(at) ? at : null, last4: last4.length === 4 ? last4 : null, ref: b.ref ? String(b.ref).replace(/[^\w-]/g, "").slice(0, 40) : null };
+    const now = this.now();
+    this.db.prepare("INSERT INTO deposits (id, amount, at, last4, ref, received_at, result) VALUES (?, ?, ?, ?, ?, ?, 'unmatched')").run(dep.id, dep.amount, dep.at, dep.last4, dep.ref, now);
+    this.#event("approver", "deposit", { detail: { id: dep.id, amount, last4: dep.last4, ref: dep.ref } });
+    const found = this.#match(dep);
+    return { duplicate: false, result: found.result, order: found.order ? this.view(this.#row(found.order)) : null };
+  }
+
+  /** Finds the order a transfer pays for, and marks it paid. */
+  #match(dep) {
+    const now = this.now();
+    const atMs = dep.at ?? now;
+    let cands = this.db
+      .prepare("SELECT * FROM orders WHERE kind = 'card' AND amount = ? AND status IN ('open','claimed','expired','cancelled') AND created_at > ? AND created_at <= ?")
+      .all(dep.amount, atMs - MATCH_MS, atMs + 10 * MIN);
+    const last4Of = (o) => (o.claim ? JSON.parse(o.claim).last4 : null);
+    if (dep.last4 && cands.length > 1) {
+      const same = cands.filter((o) => last4Of(o) === dep.last4);
+      if (same.length) cands = same;
+    }
+    let result = "unmatched";
+    let order = null;
+    if (cands.length === 1) {
+      const o = cands[0];
+      const l4 = last4Of(o);
+      if (dep.last4 && l4 && l4 !== dep.last4) result = "review";
+      else if (this.#markPaid(o.id, `auto:${dep.id}`, { depositId: dep.id })) {
+        result = "matched";
+        order = o.id;
+      }
+    } else if (cands.length > 1) result = "review";
+    this.db.prepare("UPDATE deposits SET result = ?, order_id = ? WHERE id = ?").run(result, order, dep.id);
+    if (result !== "matched") {
+      this.#event("job", `deposit_${result}`, { detail: { id: dep.id, amount: dep.amount, candidates: cands.map((o) => o.id) } });
+      Promise.resolve(this.notify.review?.(`A transfer of ${dep.amount.toLocaleString("en-US")} T (${dep.last4 ? `card …${dep.last4}` : "card unknown"}) ${result === "review" ? "needs a look" : "matches no order"}. Dashboard → Payments`)).catch(() => {});
+    }
+    return { result, order };
+  }
+
+  /** A claim that comes after its transfer was reported (unmatched or held for review). */
+  #matchWaitingDeposit(o) {
+    const dep = this.db
+      .prepare("SELECT * FROM deposits WHERE result IN ('unmatched') AND amount = ? AND received_at > ? ORDER BY received_at DESC LIMIT 1")
+      .get(o.amount, o.created_at - 10 * MIN);
+    if (!dep) return;
+    const l4 = o.claim ? JSON.parse(o.claim).last4 : null;
+    if (dep.last4 && l4 && dep.last4 !== l4) return;
+    if (this.#markPaid(o.id, `auto:${dep.id}`, { depositId: dep.id })) {
+      this.db.prepare("UPDATE deposits SET result = 'matched', order_id = ? WHERE id = ?").run(o.id, dep.id);
+    }
+  }
+
+  /** Dashboard: link a reported transfer to an order by hand. */
+  linkDeposit(depositId, orderId, actor = "admin") {
+    const dep = this.db.prepare("SELECT * FROM deposits WHERE id = ?").get(String(depositId || ""));
+    if (!dep) throw new PayError("not_found", 404);
+    if (dep.result === "matched") throw new PayError("already_matched", 409);
+    if (!this.#markPaid(String(orderId || ""), actor, { depositId: dep.id, from: ["open", "claimed", "expired", "cancelled", "rejected"] })) throw new PayError("not_open", 409);
+    this.db.prepare("UPDATE deposits SET result = 'matched', order_id = ? WHERE id = ?").run(orderId, dep.id);
+    this.#event(actor, "deposit_linked", { orderId, detail: { id: dep.id } });
+    return this.adminView(this.#row(orderId));
+  }
+
+  /** Background: expire, and retry paid orders whose days were not added yet. */
+  tick() {
+    this.expire();
+    for (const o of this.db.prepare("SELECT id FROM orders WHERE status = 'paid' AND applied_at IS NULL LIMIT 20").all()) this.#apply(o.id);
+  }
+
+  // ------------------------------------------------------------- codes
+
+  /** Admin: [count] gift codes for [days] of [plan]. The codes are only in the answer. */
+  createGiftCodes({ plan = "plus", days, count = 1, expiresAt = null, note = "" } = {}, actor = "admin", { shopRef = null } = {}) {
+    if (!["plus", "family", "gift"].includes(plan)) throw new PayError("bad_plan");
+    days = Number(days);
+    count = Number(count);
+    if (!Number.isInteger(days) || days < 1 || days > 3660) throw new PayError("bad_days");
+    if (!Number.isInteger(count) || count < 1 || count > 500) throw new PayError("bad_count");
+    const exp = expiresAt ? Date.parse(expiresAt) : this.now() + 365 * DAY;
+    if (!Number.isFinite(exp) || exp <= this.now()) throw new PayError("bad_expiry");
+    const batch = randomBytes(4).toString("hex");
+    const codes = [];
+    this.#tx(() => {
+      for (let i = 0; i < count; i++) {
+        const code = `MP-${randomCode(3)}`;
+        this.db
+          .prepare("INSERT INTO codes (hash, kind, hint, plan, days, batch, note, created_by, created_at, expires_at, shop_ref) VALUES (?, 'gift', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(sha(code), code.slice(-4), plan, days, batch, String(note || "").slice(0, 100) || null, actor, this.now(), exp, shopRef);
+        codes.push(code);
+      }
+      this.#event(actor, "codes_created", { detail: { batch, plan, days, count, expiresAt: iso(exp), note: note || null, shopRef } });
+    });
+    return { batch, plan, days, expiresAt: iso(exp), codes };
+  }
+
+  listCodes({ limit = 200 } = {}) {
+    return this.db
+      .prepare("SELECT kind, hint, plan, days, owner, batch, note, created_by, created_at, expires_at, redeemed_by, redeemed_at, disabled, shop_ref FROM codes ORDER BY created_at DESC LIMIT ?")
+      .all(Math.min(1000, Number(limit) || 200))
+      .map((c) => ({
+        kind: c.kind,
+        hint: c.hint,
+        plan: c.plan,
+        days: c.days,
+        batch: c.batch,
+        note: c.note,
+        by: c.created_by,
+        createdAt: iso(c.created_at),
+        expiresAt: iso(c.expires_at),
+        redeemedBy: c.redeemed_by ? this.accounts.usernameOf(c.redeemed_by) || c.redeemed_by : null,
+        redeemedAt: iso(c.redeemed_at),
+        disabled: Boolean(c.disabled),
+        shopRef: c.shop_ref,
+        owner: c.owner ? this.accounts.usernameOf(c.owner) : null,
+      }));
+  }
+
+  disableBatch(batch, actor = "admin") {
+    const n = this.db.prepare("UPDATE codes SET disabled = 1 WHERE batch = ? AND redeemed_at IS NULL").run(String(batch || "")).changes;
+    this.#event(actor, "codes_disabled", { detail: { batch, n } });
+    return n;
+  }
+
+  /** A listener types a code: a gift code adds its days, a Family link joins that family. */
+  redeem(uid, code, { ip = "" } = {}) {
+    const now = this.now();
+    if (!uid || !this.accounts.usernameOf(uid)) throw new PayError("sign_in", 401);
+    if (!this.limits.redeemUser.hit(uid, now) || !this.limits.redeemIp.hit(String(ip || "-"), now)) throw new PayError("slow_down", 429);
+    const norm = normalizeCode(code);
+    const c = this.db.prepare("SELECT * FROM codes WHERE hash = ?").get(sha(norm));
+    if (!c || c.disabled) {
+      this.#event("user", "redeem_bad", { uid });
+      throw new PayError("bad_code", 404);
+    }
+    if (c.redeemed_at) throw new PayError("code_used", 409);
+    if (c.expires_at && c.expires_at <= now) throw new PayError("code_expired", 410);
+    if (c.kind === "family") {
+      try {
+        this.accounts.checkJoin(c.owner, uid, now);
+      } catch (e) {
+        throw new PayError(e.message, 409);
+      }
+      if (this.db.prepare("UPDATE codes SET redeemed_by = ?, redeemed_at = ? WHERE hash = ? AND redeemed_at IS NULL").run(uid, now, c.hash).changes !== 1) throw new PayError("code_used", 409);
+      const fam = this.accounts.joinFamily(c.owner, uid, now);
+      this.#event("user", "family_joined", { uid, detail: { owner: c.owner, by: "link" } });
+      return { kind: "family", family: fam, plan: this.accounts.access(uid, now).plan };
+    }
+    if (this.accounts.family(uid, now)?.role === "member") throw new PayError("in_family", 409);
+    // Taken first: two devices typing the same code can't both use it.
+    if (this.db.prepare("UPDATE codes SET redeemed_by = ?, redeemed_at = ? WHERE hash = ? AND redeemed_at IS NULL").run(uid, now, c.hash).changes !== 1) throw new PayError("code_used", 409);
+    let out;
+    try {
+      out = this.accounts.extendPlan(uid, { plan: c.plan, days: c.days, orderId: `code:${c.hash.slice(0, 16)}`, source: "code", ratio: familyRatio(this.prices) }, now);
+    } catch (e) {
+      this.db.prepare("UPDATE codes SET redeemed_by = NULL, redeemed_at = NULL WHERE hash = ?").run(c.hash);
+      throw new PayError(e.message, 409);
+    }
+    this.#moveLocks(uid, out.access.plan.until ? Date.parse(out.access.plan.until) : null);
+    this.#event("user", "code_redeemed", { uid, detail: { hint: c.hint, batch: c.batch, plan: c.plan, days: c.days } });
+    return { kind: "gift", days: c.days, plan: out.access.plan };
+  }
+
+  // ------------------------------------------------------------ coupons
+
+  createCoupon({ code, percent = null, off = null, maxUses = null, plans = null, months = null, expiresAt = null, note = "" } = {}, actor = "admin") {
+    const name = cleanCoupon(code);
+    if (!couponOk(name) || /^MPF?-/.test(name)) throw new PayError("bad_code");
+    const pct = percent == null || percent === "" ? null : Number(percent);
+    const amt = off == null || off === "" ? null : Number(off);
+    if ((pct == null) === (amt == null)) throw new PayError("percent_or_off");
+    if (pct != null && !(Number.isInteger(pct) && pct > 0 && pct < 100)) throw new PayError("bad_percent");
+    if (amt != null && !(Number.isInteger(amt) && amt > 0)) throw new PayError("bad_off");
+    const max = maxUses == null || maxUses === "" ? null : Number(maxUses);
+    if (max != null && !(Number.isInteger(max) && max > 0)) throw new PayError("bad_max_uses");
+    const pl = Array.isArray(plans) && plans.length ? plans.filter((p) => PLAN_IDS.includes(p)) : null;
+    const mo = Array.isArray(months) && months.length ? months.map(Number).filter((m) => PERIODS.includes(m)) : null;
+    const exp = expiresAt ? Date.parse(expiresAt) : null;
+    if (expiresAt && !Number.isFinite(exp)) throw new PayError("bad_expiry");
+    try {
+      this.db
+        .prepare("INSERT INTO coupons (code, percent, amount_off, max_uses, plans, months, expires_at, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(name, pct, amt, max, pl?.length ? JSON.stringify(pl) : null, mo?.length ? JSON.stringify(mo) : null, exp, String(note || "").slice(0, 100) || null, this.now());
+    } catch {
+      throw new PayError("code_taken", 409);
+    }
+    this.#event(actor, "coupon_created", { detail: { code: name, percent: pct, off: amt, maxUses: max, plans: pl, months: mo, expiresAt: iso(exp) } });
+    return this.listCoupons().find((c) => c.code === name);
+  }
+
+  listCoupons() {
+    return this.db
+      .prepare("SELECT c.*, (SELECT COUNT(*) FROM coupon_uses u WHERE u.code = c.code) used FROM coupons c ORDER BY created_at DESC")
+      .all()
+      .map((c) => ({
+        code: c.code,
+        percent: c.percent,
+        off: c.amount_off,
+        maxUses: c.max_uses,
+        used: c.used,
+        plans: c.plans ? JSON.parse(c.plans) : null,
+        months: c.months ? JSON.parse(c.months) : null,
+        expiresAt: iso(c.expires_at),
+        note: c.note,
+        disabled: Boolean(c.disabled),
+        createdAt: iso(c.created_at),
+      }));
+  }
+
+  setCouponDisabled(code, disabled, actor = "admin") {
+    const n = this.db.prepare("UPDATE coupons SET disabled = ? WHERE code = ?").run(disabled ? 1 : 0, cleanCoupon(code)).changes;
+    if (!n) throw new PayError("not_found", 404);
+    this.#event(actor, disabled ? "coupon_disabled" : "coupon_enabled", { detail: { code: cleanCoupon(code) } });
+    return true;
+  }
+
+  // ------------------------------------------------------------- family
+
+  #seatsTaken(owner) {
+    const fam = this.accounts.family(owner, this.now());
+    const pending = this.db.prepare("SELECT COUNT(*) n FROM family_invites WHERE owner = ? AND status = 'pending'").get(owner).n;
+    const links = this.db.prepare("SELECT COUNT(*) n FROM codes WHERE kind = 'family' AND owner = ? AND redeemed_at IS NULL AND disabled = 0 AND expires_at > ?").get(owner, this.now()).n;
+    return { fam, used: (fam?.members.length || 0) + pending + links };
+  }
+
+  #ownerCheck(owner) {
+    const { fam, used } = this.#seatsTaken(owner);
+    if (!fam || fam.role !== "owner" || !fam.active) throw new PayError("no_family", 409);
+    if (used >= fam.seats - 1) throw new PayError("family_full", 409);
+    if (!this.limits.invite.hit(owner, this.now())) throw new PayError("slow_down", 429);
+    return fam;
+  }
+
+  /** The owner invites an account by username; it shows in their app to accept. */
+  invite(owner, username) {
+    this.expire();
+    const member = this.accounts.uidOf(String(username || "").replace(/^@/, ""));
+    if (!member) throw new PayError("no_such_user", 404);
+    this.#ownerCheck(owner);
+    try {
+      this.accounts.checkJoin(owner, member, this.now());
+    } catch (e) {
+      throw new PayError(e.message, 409);
+    }
+    if (this.db.prepare("SELECT 1 FROM family_invites WHERE owner = ? AND member = ? AND status = 'pending'").get(owner, member)) throw new PayError("already_invited", 409);
+    const id = `fi_${randomBytes(6).toString("hex")}`;
+    this.db.prepare("INSERT INTO family_invites (id, owner, member, status, created_at) VALUES (?, ?, ?, 'pending', ?)").run(id, owner, member, this.now());
+    this.#event("user", "family_invited", { uid: owner, detail: { member, id } });
+    return { id, username: this.accounts.usernameOf(member), expiresAt: iso(this.now() + INVITE_MS) };
+  }
+
+  /** The owner makes a one-use link code (MPF-XXXX-XXXX) valid 7 days. */
+  familyLink(owner) {
+    this.#ownerCheck(owner);
+    const code = `MPF-${randomCode(2)}`;
+    const exp = this.now() + INVITE_MS;
+    this.db.prepare("INSERT INTO codes (hash, kind, hint, owner, created_by, created_at, expires_at) VALUES (?, 'family', ?, ?, 'user', ?, ?)").run(sha(code), code.slice(-4), owner, this.now(), exp);
+    this.#event("user", "family_link", { uid: owner, detail: { hint: code.slice(-4) } });
+    return { code, expiresAt: iso(exp) };
+  }
+
+  /** The invited account answers. */
+  answerInvite(uid, id, accept) {
+    this.expire();
+    const inv = this.db.prepare("SELECT * FROM family_invites WHERE id = ? AND member = ?").get(String(id || ""), uid);
+    if (!inv || inv.status !== "pending") throw new PayError("not_found", 404);
+    const now = this.now();
+    if (accept) {
+      try {
+        this.accounts.checkJoin(inv.owner, uid, now);
+      } catch (e) {
+        throw new PayError(e.message, 409);
+      }
+    }
+    if (this.db.prepare("UPDATE family_invites SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'").run(accept ? "accepted" : "declined", now, inv.id).changes !== 1) throw new PayError("not_found", 404);
+    if (accept) this.accounts.joinFamily(inv.owner, uid, now);
+    this.#event("user", accept ? "family_joined" : "family_declined", { uid, detail: { owner: inv.owner, by: "invite" } });
+    return this.familyView(uid);
+  }
+
+  /** The owner takes back an invite. */
+  cancelInvite(owner, id) {
+    if (this.db.prepare("UPDATE family_invites SET status = 'cancelled', decided_at = ? WHERE id = ? AND owner = ? AND status = 'pending'").run(this.now(), String(id || ""), owner).changes !== 1) throw new PayError("not_found", 404);
+    return this.familyView(owner);
+  }
+
+  /** The owner removes a member (by uid or username). */
+  removeMember(owner, who) {
+    const member = /^[a-f0-9]{12}$/.test(String(who)) ? String(who) : this.accounts.uidOf(String(who || "").replace(/^@/, ""));
+    const fam = this.accounts.family(owner, this.now());
+    if (!fam || fam.role !== "owner" || !fam.members.some((m) => m.uid === member)) throw new PayError("not_member", 404);
+    this.accounts.leaveFamily(owner, member, this.now());
+    this.#event("user", "family_removed", { uid: owner, detail: { member } });
+    return this.familyView(owner);
+  }
+
+  /** A member leaves (their own plan, if they had one, comes back). */
+  leave(uid) {
+    const fam = this.accounts.family(uid, this.now());
+    if (!fam || fam.role !== "member") throw new PayError("not_member", 404);
+    this.accounts.leaveFamily(fam.owner.uid, uid, this.now());
+    this.#event("user", "family_left", { uid, detail: { owner: fam.owner.uid } });
+    return this.familyView(uid);
+  }
+
+  /** The family as the app shows it, with pending invites (both sides). */
+  familyView(uid) {
+    const fam = this.accounts.family(uid, this.now());
+    const incoming = this.db
+      .prepare("SELECT id, owner, created_at FROM family_invites WHERE member = ? AND status = 'pending' ORDER BY created_at DESC")
+      .all(uid)
+      .map((i) => ({ id: i.id, owner: this.accounts.usernameOf(i.owner), createdAt: iso(i.created_at) }));
+    if (!fam) return { family: null, invites: incoming };
+    const out = {
+      role: fam.role,
+      owner: { username: fam.owner.username, name: fam.owner.name },
+      members: fam.members.map((m) => ({ ...(fam.role === "owner" ? { uid: m.uid } : {}), username: m.username, name: m.name })),
+      seats: fam.seats,
+      active: fam.active,
+      until: fam.until,
+    };
+    if (fam.role === "owner") {
+      out.pending = this.db
+        .prepare("SELECT id, member, created_at FROM family_invites WHERE owner = ? AND status = 'pending' ORDER BY created_at DESC")
+        .all(uid)
+        .map((i) => ({ id: i.id, username: this.accounts.usernameOf(i.member), createdAt: iso(i.created_at) }));
+      out.free = Math.max(0, fam.seats - 1 - this.#seatsTaken(uid).used);
+    }
+    return { family: out, invites: incoming };
+  }
+
+  // ----------------------------------------------------------- one page
+
+  /** Everything the plan page needs in one call (GET /pay/me). */
+  me(uid) {
+    const live = this.liveOrder(uid);
+    const last = live || this.db.prepare("SELECT * FROM orders WHERE uid = ? AND kind = 'card' AND updated_at > ? ORDER BY updated_at DESC LIMIT 1").get(uid, this.now() - HOUR);
+    const history = this.db
+      .prepare("SELECT * FROM orders WHERE uid = ? AND status IN ('paid','refunded') ORDER BY created_at DESC LIMIT 30")
+      .all(uid)
+      .map((o) => this.view(o));
+    return {
+      now: iso(this.now()),
+      on: this.on,
+      plan: this.accounts.access(uid, this.now()).plan,
+      order: last ? this.view(last) : null,
+      history,
+      ...this.familyView(uid),
+    };
+  }
+
+  // --------------------------------------------------------------- admin
+
+  /** Team and Beta accounts get [days] of Gift, once (again only with [force]). */
+  grantTesters({ days = 90, force = false } = {}, actor = "admin") {
+    days = Number(days);
+    if (!Number.isInteger(days) || days < 1 || days > 366) throw new PayError("bad_days");
+    const done = this.meta("testers_granted");
+    if (done && !force) throw new PayError("already_done", 409, { at: done });
+    const run = `grant:${this.now()}`;
+    const out = { granted: [], skipped: [] };
+    for (const uid of this.accounts.uidsInGroup(["team", "beta"])) {
+      try {
+        this.accounts.extendPlan(uid, { plan: "gift", days, orderId: run, source: "operator", ratio: familyRatio(this.prices) }, this.now());
+        out.granted.push(this.accounts.usernameOf(uid));
+      } catch (e) {
+        out.skipped.push({ username: this.accounts.usernameOf(uid), why: e.message });
+      }
+    }
+    this.setMeta("testers_granted", iso(this.now()));
+    this.#event(actor, "testers_granted", { detail: { days, granted: out.granted.length, skipped: out.skipped } });
+    return out;
+  }
+
+  listOrders({ status = "", q = "", limit = 200 } = {}) {
+    this.expire();
+    const where = [];
+    const args = [];
+    if (status) {
+      where.push("status = ?");
+      args.push(String(status));
+    }
+    const term = String(q || "").trim();
+    if (term) {
+      const uid = this.accounts.uidOf(term.replace(/^@/, ""));
+      const num = Number(term.replace(/[,\s]/g, ""));
+      where.push("(id = ? OR uid = ? OR uid = ? OR claim LIKE ? OR deposit_id = ? OR amount = ? OR coupon = ?)");
+      args.push(term, term, uid || "-", `%${term.replace(/[%_]/g, "")}%`, term, Number.isFinite(num) ? num : -1, term.toUpperCase());
+    }
+    const rows = this.db.prepare(`SELECT * FROM orders ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`).all(...args, Math.min(1000, Number(limit) || 200));
+    const counts = Object.fromEntries(this.db.prepare("SELECT status, COUNT(*) n FROM orders GROUP BY status").all().map((r) => [r.status, r.n]));
+    return { orders: rows.map((o) => this.adminView(o)), counts };
+  }
+
+  deposits({ limit = 100 } = {}) {
+    return this.db
+      .prepare("SELECT * FROM deposits ORDER BY received_at DESC LIMIT ?")
+      .all(Math.min(500, Number(limit) || 100))
+      .map((d) => ({ id: d.id, amount: d.amount, at: iso(d.at), last4: d.last4, ref: d.ref, receivedAt: iso(d.received_at), orderId: d.order_id, result: d.result }));
+  }
+
+  events(orderId) {
+    return this.db
+      .prepare("SELECT * FROM events WHERE order_id = ? ORDER BY id")
+      .all(String(orderId || ""))
+      .map((e) => ({ at: iso(e.at), actor: e.actor, event: e.event, detail: e.detail ? JSON.parse(e.detail) : null }));
+  }
+
+  /** Totals for the dashboard: today (Tehran) and 30 days. */
+  summary() {
+    const now = this.now();
+    const tehran = 3.5 * HOUR;
+    const dayStart = Math.floor((now + tehran) / DAY) * DAY - tehran;
+    const sum = (since) => this.db.prepare("SELECT COUNT(*) n, COALESCE(SUM(amount), 0) total FROM orders WHERE status = 'paid' AND paid_at >= ?").get(since);
+    const byDiscount = this.db
+      .prepare("SELECT COALESCE(json_extract(discount, '$.kind'), 'none') kind, COUNT(*) n, SUM(amount) total FROM orders WHERE status = 'paid' AND paid_at >= ? GROUP BY 1")
+      .all(now - 30 * DAY);
+    return {
+      on: this.on,
+      card: this.card ? { last4: this.card.number.slice(-4), holder: this.card.holder } : null,
+      autoApprove: this.approveKey.length >= 16,
+      shop: this.shopKey.length >= 16,
+      today: sum(dayStart),
+      days30: sum(now - 30 * DAY),
+      waiting: this.db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'claimed'").get().n,
+      unapplied: this.db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'paid' AND applied_at IS NULL").get().n,
+      review: this.db.prepare("SELECT COUNT(*) n FROM deposits WHERE result IN ('review','unmatched')").get().n,
+      byDiscount,
+      testersGranted: this.meta("testers_granted"),
+      launch: (() => {
+        const w = launchWindow(this.prices, this.wentLive);
+        return w ? { start: iso(w.start), end: iso(w.end) } : null;
+      })(),
+      prices: this.prices,
+    };
+  }
+
+  // ---------------------------------------------------------------- shop
+
+  /**
+   * The shop site (server to server, PAY_SHOP_KEY): it took the money itself
+   * and asks for a code (body { ref, plan, months }) or a plan for an account
+   * ({ ref, plan, months, username }). Idempotent by [ref].
+   */
+  shop(path, raw, headers) {
+    const bad = checkSignature({ key: this.shopKey, headers, raw, now: this.now() });
+    if (bad) throw new PayError(bad, bad === "not_configured" ? 503 : 401);
+    let b = {};
+    try {
+      b = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+    } catch {
+      throw new PayError("invalid_json");
+    }
+    if (path === "/pay/shop/prices") return this.priceList(null);
+    const ref = String(b.ref || "").trim().slice(0, 80);
+    const months = Number(b.months);
+    if (!ref || !PLAN_IDS.includes(b.plan) || !PERIODS.includes(months)) throw new PayError("bad_body");
+    const days = daysFor(months);
+    if (path === "/pay/shop/codes") {
+      const had = this.db.prepare("SELECT hint, batch FROM codes WHERE shop_ref = ?").get(ref);
+      if (had) throw new PayError("ref_used", 409, { hint: had.hint });
+      const out = this.createGiftCodes({ plan: b.plan, days, count: 1, note: `shop ${ref}` }, "shop", { shopRef: ref });
+      return { ref, code: out.codes[0], plan: b.plan, days, expiresAt: out.expiresAt };
+    }
+    if (path === "/pay/shop/grant") {
+      const had = this.db.prepare("SELECT * FROM orders WHERE shop_ref = ?").get(ref);
+      if (had) return { ref, duplicate: true, order: this.adminView(had) };
+      const uid = this.accounts.uidOf(String(b.username || "").replace(/^@/, ""));
+      if (!uid) throw new PayError("no_such_user", 404);
+      this.#canBuy(uid, b.plan);
+      const P = this.prices.plans[b.plan].periods[months];
+      const price = Number.isInteger(b.price) && b.price > 0 ? b.price : P.list;
+      const id = `o_${randomBytes(8).toString("hex")}`;
+      const now = this.now();
+      this.db
+        .prepare(
+          `INSERT INTO orders (id, uid, kind, plan, months, days, list_price, price, amount, extra, status, created_at, expires_at, updated_at, shop_ref)
+           VALUES (?, ?, 'shop', ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?, ?)`,
+        )
+        .run(id, uid, b.plan, months, days, P.list, price, price, now, now, now, ref);
+      this.#event("shop", "created", { orderId: id, uid, detail: { ref, plan: b.plan, months, price } });
+      this.#markPaid(id, `shop:${ref}`, { from: ["open"] });
+      return { ref, duplicate: false, order: this.adminView(this.#row(id)) };
+    }
+    throw new PayError("not_found", 404);
+  }
+}

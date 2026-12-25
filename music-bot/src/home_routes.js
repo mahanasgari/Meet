@@ -37,11 +37,14 @@ const HOME_ONLY = [
   /^\/connect\/(poll|send)$/, // an account's devices meet on home
   /^\/uploads(\/|$)/, // listeners' own songs
   /^\/jam(\/|$)/, // Listen Together rooms: one place, or friends on different servers never meet
+  // Paid plans: only home has payments.db. Never answered by a mirror itself
+  // (not in index.js's LOCAL_WHEN_HOME_DOWN).
+  /^\/pay(\/|$)/,
 ];
 
 export const isHomeOnlyPath = (pathname) => HOME_ONLY.some((re) => re.test(String(pathname || "")));
 
-const COPY_REQ = ["authorization", "content-type", "content-encoding", "range", "x-mp-context"];
+const COPY_REQ = ["authorization", "content-type", "content-encoding", "range", "x-mp-context", "x-mp-pay-time", "x-mp-pay-signature"];
 const COPY_RES = [
   "content-type",
   "content-length",

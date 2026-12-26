@@ -1560,8 +1560,13 @@ if (signups && !HOME_URL) setInterval(() => signups.prune(), 60 * 60_000).unref(
 // same; only home changes them and makes the known ones (off) once.
 const featureFlags = new FeatureFlags({ docs: sharedDocs });
 if (!HOME_URL) featureFlags.seed();
+// The app each account last asked /account/me with ({ build, platform }).
+// Rooms and uploads are checked on calls that don't say it, and a switch for
+// newer builds only would count as off there. Unknown (just restarted): off.
+const lastApp = new Map();
+const appOf = (uid) => lastApp.get(uid) || {};
 /** The plan limits [uid] is held to ({} = none): see app_channels.js. */
-const limitsOf = (uid, opts = {}) => limitsFor(uid, { ...opts, accounts, flags: featureFlags });
+const limitsOf = (uid, opts = appOf(uid)) => limitsFor(uid, { ...opts, accounts, flags: featureFlags });
 // Free Plus days (home only): the welcome gift and the reward for inviting.
 const planGifts = accounts && !HOME_URL ? new PlanGifts({ dir: joinPath(SHARES, "pay"), accounts, invites, docs: sharedDocs }) : null;
 /** Gives [uid] what is due to them now, as far as their switches are on. */
@@ -1572,7 +1577,7 @@ function giveGifts(uid, asker = {}) {
   if (on.welcome_plus) planGifts.welcome(uid);
   if (on.invite_rewards) planGifts.reward(uid);
 }
-const inviteRewardsOn = (uid) => Boolean(planGifts && accounts.usernameOf(uid) && featureFlags.evaluate({ uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }).invite_rewards);
+const inviteRewardsOn = (uid) => Boolean(planGifts && accounts.usernameOf(uid) && featureFlags.evaluate({ ...appOf(uid), uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }).invite_rewards);
 // House cards for the app's ad slots (promos.js): synced like the switches.
 const promos = new Promos({ docs: sharedDocs });
 /**
@@ -1599,9 +1604,20 @@ if (sharedDocs) {
   revocations = new Revocations({ docs: sharedDocs });
   revocations.remote = fetched;
 }
-// Profile photos, home only; testers first (group Beta or Team).
+// Friends and profile photos, home only: Beta and Team always, others with
+// the switch "friends".
 const profilePhotos = accounts && !HOME_URL ? new ProfilePhotos({ dir: joinPath(SHARES, "photos") }) : null;
-const photosOn = (uid) => Boolean(profilePhotos && uid && accounts.access(uid).group !== "everyone");
+const photosOn = (uid) => {
+  if (!profilePhotos || !uid) return false;
+  const { group } = accounts.access(uid);
+  return group !== "everyone" || featureFlags.onForAccount("friends", { uid, username: accounts.usernameOf(uid), group });
+};
+/** The same, for the app asking: older ones (see the switch) don't show it. */
+const photosShown = (uid, asker) => {
+  if (!photosOn(uid)) return false;
+  const { group } = accounts.access(uid);
+  return group !== "everyone" || featureFlags.evaluate({ ...asker, uid, username: accounts.usernameOf(uid), group }).friends === true;
+};
 const friends = profilePhotos
   ? new Friends({
       file: joinPath(SHARES, "friends", "friends.db"),
@@ -5834,6 +5850,7 @@ const server = http.createServer(async (req, res) => {
         const username = req.mpUser ? accounts.usernameOf(req.mpUser) : null;
         const u = username ? accounts.profile(username) : null;
         const asker = { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") };
+        if (username && asker.build) lastApp.set(req.mpUser, asker);
         giveGifts(req.mpUser, asker);
         sendJson(res, 200, {
           username,
@@ -5850,7 +5867,7 @@ const server = http.createServer(async (req, res) => {
           // What Plus would give, so the app never states a number of its own.
           plusLimits: limitsOf(req.mpUser, { ...asker, plan: "plus" }),
           freeLimits: limitsOf(req.mpUser, { ...asker, plan: "free" }),
-          ...(username && photosOn(req.mpUser) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser) } } : {}),
+          ...(username && photosShown(req.mpUser, asker) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
           // Only the switches that are on (?build=&platform= from the app).
           features: featureFlags.evaluate({

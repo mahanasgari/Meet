@@ -32,6 +32,7 @@ export const KNOWN_FLAGS = {
   upsell: "A short Plus sheet when a Free user reaches a limit (at most one a day)",
   signup_queue: "Username sign-up without an invite code waits for approval (registration mode Approval). People signing up have no account: only audience Everyone at 100% reaches them",
   free_limits: "Plan limits: offline songs, uploads, Listen Together guests, skips an hour, all-time stats (numbers: PLAN_LIMITS in app_channels.js). Off = nothing is limited",
+  friends: "Friends, sending songs to them and the photo album, for accounts outside Beta and Team (those always have them)",
 };
 
 // How wide each group is: an account in a narrower group than the flag's
@@ -176,6 +177,16 @@ export class FeatureFlags {
     // part keeps ids from two servers apart.
     const id = `${String(at).padStart(14, "0")}-${String(++this.#seq % 1e6).padStart(6, "0")}-${randomBytes(3).toString("hex")}`;
     this.docs.put(LOG, id, { at, by: String(by || "admin").slice(0, 40), key, action, changes }, at);
+  }
+
+  /**
+   * Is [key] on for the account [who] ({ uid, username, group }), whatever app
+   * it uses? For what the server decides about someone who isn't asking now
+   * (a friend's page, say): their build and platform aren't known then.
+   */
+  onForAccount(key, who = {}) {
+    const f = this.flags.get(key);
+    return Boolean(f) && flagOn({ ...f, minBuild: null, platforms: [] }, who);
   }
 
   /**

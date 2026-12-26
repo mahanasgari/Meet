@@ -248,3 +248,15 @@ test("telegram /feature changes one on home only", () => {
   assert.match(telegramFeature(ff, "payments"), /Usage/);
   assert.equal(ff.history({ key: "payments" })[0].by, "telegram");
 });
+
+test("onForAccount: the server's own checks don't need the app's build", () => {
+  const ff = new FeatureFlags();
+  assert.equal(ff.onForAccount("friends", user), false); // not made yet
+  ff.save({ key: "friends", audience: "everyone", minBuild: 108, platforms: ["android"] });
+  assert.equal(ff.evaluate(user).friends, undefined);
+  assert.equal(ff.onForAccount("friends", user), true);
+  ff.save({ key: "friends", audience: "beta" });
+  assert.deepEqual([user, beta, team].map((w) => ff.onForAccount("friends", w)), [false, true, true]);
+  ff.save({ key: "friends", audience: "everyone", killed: true });
+  assert.equal(ff.onForAccount("friends", user), false);
+});

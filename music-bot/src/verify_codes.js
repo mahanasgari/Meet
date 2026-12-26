@@ -396,7 +396,7 @@ export class VerifyService {
     if (wrong) return wrong;
     const byEmail = field === "email";
     let uid = null;
-    if (!(byEmail ? this.accounts.findByEmail(to) : this.accounts.findByPhone(to))) {
+    if (!(byEmail ? this.accounts.findForEmail(to) : this.accounts.findByPhone(to))) {
       const mode = this.invites.registrationMode();
       if (mode === "disabled") return fail(403, "registration_disabled");
       // Invited people (this device's invite, or a code sent along) get in now.

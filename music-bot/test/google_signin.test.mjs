@@ -46,7 +46,7 @@ const verifier = (fetchImpl = jwks([A]), now = () => NOW) => new GoogleVerifier(
 test("a good ID token; keys are cached", async () => {
   const f = jwks([A]);
   const v = verifier(f);
-  assert.deepEqual(await v.verify(idToken()), { sub: "g-1", email: "sara.k@example.com", name: "Sara K", picture: "https://example.com/p.png" });
+  assert.deepEqual(await v.verify(idToken()), { sub: "g-1", email: "sara.k@example.com", name: "Sara K", picture: "https://example.com/p.png", ownsEmail: false });
   assert.ok(await v.verify(idToken({ aud: "android-id", iss: "accounts.google.com" })));
   assert.equal(f.calls, 1);
   const k = await v.keys();
@@ -302,4 +302,57 @@ test("someone already in with a friend's invite signs up with Google on that uid
   t3.invites.redeem(inv3.code);
   t3.invites.setDisabled(inv3.code, true);
   assert.equal((await t3.signIn({ holderUid: inv3.uid })).status, 202);
+});
+
+const gmail = (claims = {}) => verifier().verify(idToken({ email: "Sara.K@gmail.com", ...claims }));
+
+test("Google opens the account made by a code to the same address, in every mode", async () => {
+  for (const mode of ["approval", "invite_only", "open", "disabled"]) {
+    const t = setup(mode);
+    const uid = "aaaaaaaaaaaa";
+    const { username } = t.accounts.loginOrRegisterEmail({ email: "sara.k@gmail.com", uid });
+    const r = await t.signIn({ verified: await gmail() });
+    assert.equal(r.status, 200, mode);
+    assert.deepEqual([r.body.uid, r.body.username, r.body.created], [uid, username, false]);
+    assert.equal(t.accounts.findByGoogleSub("g-1").uid, uid, "linked");
+    assert.equal(t.created.length, 0);
+    assert.equal((await t.signIn({ verified: await gmail() })).body.uid, uid, "and again");
+  }
+});
+
+test("a code to the address of a Google account opens that account", async () => {
+  const t = setup("open");
+  const g = await t.signIn({ verified: await gmail() });
+  const r = t.accounts.loginOrRegisterEmail({ email: "sara.k@gmail.com", uid: "bbbbbbbbbbbb" });
+  assert.deepEqual([r.uid, r.created], [g.body.uid, false]);
+});
+
+test("no joining by email: an address Google doesn't run, another Google account, a blocked account", async () => {
+  const other = setup("open");
+  other.accounts.loginOrRegisterEmail({ email: "sara.k@example.com", uid: "aaaaaaaaaaaa" });
+  assert.notEqual((await other.signIn()).body.uid, "aaaaaaaaaaaa");
+  const work = setup("open"); // a Workspace address is run by Google
+  work.accounts.loginOrRegisterEmail({ email: "sara.k@example.com", uid: "aaaaaaaaaaaa" });
+  assert.equal((await work.signIn({ verified: await verifier().verify(idToken({ hd: "example.com" })) })).body.uid, "aaaaaaaaaaaa");
+  const two = setup("open");
+  const first = await two.signIn({ verified: await gmail() });
+  assert.notEqual((await two.signIn({ verified: await gmail({ sub: "g-2" }) })).body.uid, first.body.uid);
+  assert.equal(two.accounts.findByGoogleSub("g-1").uid, first.body.uid, "its Google link stays");
+  const blocked = setup("open");
+  blocked.accounts.loginOrRegisterEmail({ email: "sara.k@gmail.com", uid: "aaaaaaaaaaaa" });
+  assert.equal((await blocked.signIn({ verified: await gmail(), isBlocked: () => true })).status, 403);
+  assert.equal(blocked.accounts.findByGoogleSub("g-1"), null, "not linked");
+});
+
+test("approval: asked by Google and by a code to the same address, both approved: one account", async () => {
+  for (const googleFirst of [true, false]) {
+    const t = setup();
+    await t.signIn({ verified: await gmail() });
+    t.signups.requestEmail("sara.k@gmail.com");
+    const ids = t.created.map((r) => r.id);
+    if (!googleFirst) ids.reverse();
+    const [a, b] = ids.map((id) => t.signups.approve(id, "admin"));
+    assert.equal(a.uid, b.uid);
+    assert.equal((await t.signIn({ verified: await gmail() })).body.uid, a.uid);
+  }
 });

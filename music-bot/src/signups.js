@@ -116,8 +116,8 @@ export class SignupStore {
    * reuses it. Returns the new poll token (the previous one stops working),
    * or { error: "queue_full" }.
    */
-  request({ sub, email, name, picture }) {
-    return this.#request(sub, { email: email || null, name: name || null, picture: picture || null });
+  request({ sub, email, name, picture, ownsEmail }) {
+    return this.#request(sub, { email: email || null, name: name || null, picture: picture || null, ownsEmail: ownsEmail === true });
   }
 
   /** The same for a verified phone number that has no account. */
@@ -269,7 +269,9 @@ export class SignupStore {
     if (r.status !== "approved") {
       if (r.byPassword && !r.credentials) throw new Error("request_closed"); // rejected: they ask again
       if (!r.uid) {
-        r.uid = randomBytes(6).toString("hex");
+        // Asked twice (Google, and a code to the same address): one account.
+        const same = r.byEmail || r.ownsEmail ? this.accounts.findForEmail(r.email) : null;
+        r.uid = same && (r.byEmail || !same.googleSub) ? same.uid : randomBytes(6).toString("hex");
         this.#save();
       }
       const { uid } = r;
@@ -520,7 +522,11 @@ export function pendingLogin({ body, accounts, signups, safety, isMirror = false
  */
 export function googleSignIn({ verified, inviteCode, holderUid = null, codeLimiter = null, guesses = null, accounts, invites, signups, isMirror, isBlocked, makeToken }) {
   const fail = (status, error) => ({ status, body: { error } });
-  const existing = accounts.findByGoogleSub(verified.sub);
+  // Someone who came in by a code to this same address has an account already:
+  // Google opens that one and is linked to it, instead of making a second.
+  const sameEmail = verified.ownsEmail ? accounts.findForEmail(verified.email) : null;
+  const existing = accounts.findByGoogleSub(verified.sub) || (sameEmail && !sameEmail.googleSub ? sameEmail : null);
+  if (existing && isBlocked(existing.uid)) return fail(403, "blocked");
   let uidForNew = null;
   // Someone who already came in with a friend's invite (this device holds
   // its token, no account yet) was let in: Google makes their account on
@@ -558,8 +564,8 @@ export function googleSignIn({ verified, inviteCode, holderUid = null, codeLimit
       uid: existing?.uid || uidForNew,
     });
     if (!r) return fail(403, "invite_required");
+    signups?.settle(verified.sub); // no longer waiting
     if (r.created) {
-      signups?.settle(verified.sub); // no longer waiting
       invites.member({ uid: r.uid, name: verified.name || r.username, email: verified.email, source: "google" });
     }
     if (isBlocked(r.uid)) return fail(403, "blocked");

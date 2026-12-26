@@ -75,7 +75,7 @@ export class GoogleVerifier {
     return key || null;
   }
 
-  /** { sub, email, name, picture } of a valid ID token, or null. */
+  /** { sub, email, name, picture, ownsEmail } of a valid ID token, or null. */
   async verify(idToken) {
     try {
       const parts = String(idToken || "").split(".");
@@ -97,7 +97,13 @@ export class GoogleVerifier {
       if (!(Number(c.exp) + SKEW_S > now) || !(Number(c.iat) - SKEW_S <= now)) return null;
       if (!(c.email_verified === true || c.email_verified === "true") || !c.sub) return null;
       const text = (v, max) => (typeof v === "string" && v ? v.slice(0, max) : null);
-      return { sub: String(c.sub), email: text(c.email, 200), name: text(c.name, 100), picture: text(c.picture, 500) };
+      const email = text(c.email, 200);
+      return {
+        sub: String(c.sub), email, name: text(c.name, 100), picture: text(c.picture, 500),
+        // Google itself runs this mailbox (Gmail, Workspace), so whoever signs
+        // in owns it today. Other addresses were only checked once, long ago.
+        ownsEmail: Boolean(email) && (/@(gmail|googlemail)\.com$/i.test(email) || Boolean(text(c.hd, 200))),
+      };
     } catch {
       return null;
     }

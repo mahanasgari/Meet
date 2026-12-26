@@ -796,6 +796,22 @@ export class AccountStore {
     return this.#findBy("email", email);
   }
 
+  /**
+   * The account a verified email signs in to: the one it was confirmed for,
+   * else the one whose Google sign-in has that address.
+   */
+  findForEmail(email) {
+    const mail = String(email || "").trim().toLowerCase();
+    if (!mail) return null;
+    const own = this.#findBy("email", mail);
+    if (own) return own;
+    for (const [username, u] of Object.entries(this.data.users)) {
+      // An account that confirmed another address since is not this one's.
+      if (!u.email && u.googleSub && String(u.googleEmail || "").trim().toLowerCase() === mail) return { username, ...u };
+    }
+    return null;
+  }
+
   #link(uid, field, value) {
     const name = this.usernameOf(uid);
     if (!name) throw new Error("no_account");
@@ -827,8 +843,9 @@ export class AccountStore {
   }
 
   #loginOrRegisterBy(field, value, uid) {
-    const existing = this.#findBy(field, value);
+    const existing = field === "email" ? this.findForEmail(value) : this.#findBy(field, value);
     if (existing) {
+      if (field === "email") this.data.users[existing.username].email = value;
       this.data.users[existing.username].lastLoginAt = new Date().toISOString();
       this.#save();
       return { uid: existing.uid, username: existing.username, created: false };

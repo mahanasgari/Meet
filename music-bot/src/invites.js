@@ -286,6 +286,11 @@ export class InviteStore {
     return Object.entries(this.data.invites).map(([code, e]) => ({ code, ...e }));
   }
 
+  /** Removed for good (deleted, or taken off the Users list). */
+  isRemoved(uid) {
+    return (this.data.removed || []).includes(uid);
+  }
+
   disabledUids() {
     return [
       ...Object.values(this.data.invites)

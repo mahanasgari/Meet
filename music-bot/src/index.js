@@ -2678,7 +2678,11 @@ function requireApiToken(req, res, { optional = false } = {}) {
   if (session) {
     const { uid } = session;
     if (isBlocked(uid)) {
-      sendJson(res, 403, { error: "blocked" });
+      // A deleted account: the app goes back to the first screen instead of
+      // showing an account that is gone.
+      const deleted = !HOME_URL && accounts && invites.isRemoved(uid) && !accounts.usernameOf(uid);
+      if (deleted) sendJson(res, 401, { error: "unauthorized", signedOut: true });
+      else sendJson(res, 403, { error: "blocked" });
       return false;
     }
     if (revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) })) {

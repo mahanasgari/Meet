@@ -6,7 +6,7 @@
 // Music page, kept in artist-faces.json) and up to 3 related artists of
 // the same list, revealed when it's picked.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArtistPage } from "./artist_crawl.js";
 
 const NOT_ARTIST = /vevo|\btv\b|kids|nursery|cocomelon|pinkfong|series|records|music group|official channel/i;
@@ -61,6 +61,9 @@ export function relatedWithin(db, list, n = 3) {
 }
 
 /** Artist photos, read from YouTube Music once and kept on disk. */
+const NO_PHOTO_AGAIN_MS = 7 * 24 * 3600_000;
+const ARTIST_ID = /^UC[A-Za-z0-9_-]{22}$/;
+
 export class ArtistFaces {
   constructor({ file, transport, gapMs = 1500, log = console, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
     this.file = file;
@@ -70,6 +73,9 @@ export class ArtistFaces {
     this.sleep = sleep;
     this.faces = {};
     this.busy = false;
+    this.flying = new Map(); // id -> promise
+    this.waiting = []; // artists to read, one entry each
+    this.active = 0;
     try {
       if (file && existsSync(file)) this.faces = JSON.parse(readFileSync(file, "utf8"));
     } catch {
@@ -79,6 +85,68 @@ export class ArtistFaces {
 
   get(id) {
     return this.faces[id]?.thumb || null;
+  }
+
+  #known(id) {
+    const f = this.faces[id];
+    return Boolean(f && (f.thumb || Date.now() - (f.at || 0) < NO_PHOTO_AGAIN_MS));
+  }
+
+  #save() {
+    if (!this.file) return;
+    clearTimeout(this.saving);
+    this.saving = setTimeout(() => {
+      try {
+        writeFileSync(`${this.file}.tmp`, JSON.stringify(this.faces));
+        renameSync(`${this.file}.tmp`, this.file);
+      } catch (e) {
+        this.log.warn?.(`[faces] not saved: ${e.message}`);
+      }
+    }, 5000);
+    this.saving.unref?.();
+  }
+
+  #next(parallel) {
+    while (this.active < parallel && this.waiting.length) {
+      const { id, done } = this.waiting.shift();
+      this.active++;
+      Promise.resolve()
+        .then(() => this.transport("browse", { browseId: id }))
+        .then((j) => {
+          this.faces[id] = { thumb: parseArtistPage(j).thumb || null, at: Date.now() };
+          this.#save();
+        })
+        .catch((e) => this.log.warn?.(`[faces] ${id}: ${e.message}`))
+        .finally(() => {
+          this.active--;
+          this.flying.delete(id);
+          done();
+          this.#next(parallel);
+        });
+    }
+  }
+
+  /**
+   * Photos for a row of artists: { id: url }. Those not known yet are read
+   * [parallel] at a time; the answer waits for them [waitMs] at most, the
+   * rest are there on the next ask.
+   */
+  async want(ids, { waitMs = 3000, parallel = 4, maxWaiting = 200 } = {}) {
+    const list = [...new Set(ids)].filter((id) => ARTIST_ID.test(id)).slice(0, 40);
+    if (this.transport) {
+      for (const id of list) {
+        if (this.#known(id) || this.flying.has(id) || this.waiting.length >= maxWaiting) continue;
+        this.flying.set(id, new Promise((done) => this.waiting.push({ id, done })));
+      }
+      this.#next(parallel);
+      const mine = list.map((id) => this.flying.get(id)).filter(Boolean);
+      if (mine.length) {
+        let t;
+        await Promise.race([Promise.all(mine), new Promise((r) => (t = setTimeout(r, waitMs)))]);
+        clearTimeout(t);
+      }
+    }
+    return Object.fromEntries(list.filter((id) => this.get(id)).map((id) => [id, this.get(id)]));
   }
 
   /** Reads the photos still missing (one page at a time); true if any new. */

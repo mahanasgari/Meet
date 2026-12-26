@@ -63,3 +63,25 @@ test("artist page photo is parsed", () => {
   const p = parseArtistPage({ header: { musicVisualHeaderRenderer: { title: { runs: [{ text: "A" }] }, foregroundThumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: "u1" }] } } } } } });
   assert.equal(p.thumb, "u1");
 });
+
+test("photos for a row: read together, once, slow ones next time", async () => {
+  const id = (n) => `UC${String(n).padStart(22, "0")}`;
+  const asked = [];
+  let slow;
+  const faces = new ArtistFaces({
+    file: null,
+    log: {},
+    transport: async (_p, { browseId }) => {
+      asked.push(browseId);
+      if (browseId === id(2)) await new Promise((r) => (slow = r));
+      if (browseId === id(3)) throw new Error("down");
+      return { header: { musicImmersiveHeaderRenderer: { thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: `p-${browseId}` }] } } } } } };
+    },
+  });
+  const ids = [id(1), id(2), id(3), id(1), "../x", ""];
+  assert.deepEqual(await faces.want(ids, { waitMs: 50 }), { [id(1)]: `p-${id(1)}` });
+  slow();
+  const again = await faces.want(ids, { waitMs: 50 });
+  assert.equal(again[id(2)], `p-${id(2)}`);
+  assert.deepEqual(asked, [id(1), id(2), id(3), id(3)]);
+});

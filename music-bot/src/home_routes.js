@@ -14,7 +14,7 @@ const HOME_ONLY = [
   /^\/song\/info$/,
   /^\/song\/related$/,
   /^\/songs\/language$/,
-  /^\/artists\/search$/,
+  /^\/artists\/(search|faces)$/,
   /^\/search\/smart$/,
   /^\/song\/links$/,
   /^\/mood\/(songs|vote)$/,

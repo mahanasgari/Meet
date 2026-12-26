@@ -7,7 +7,7 @@ import { forwardHeaders, isHomeOnlyPath, proxyToHome } from "../src/home_routes.
 
 test("home-only paths", () => {
   for (const p of ["/invite/redeem", "/app/latest.json", "/app/servers.json", "/app/files/x.apk", "/releases", "/chords",
-    "/song/info", "/song/related", "/share/song", "/s/ABCD2345", "/s/ABCD2345/audio", "/recommend", "/recommend/similar", "/account/login", "/reports", "/artists/search", "/search/smart", "/song/links", "/mood/songs", "/mood/vote",
+    "/song/info", "/song/related", "/share/song", "/s/ABCD2345", "/s/ABCD2345/audio", "/recommend", "/recommend/similar", "/account/login", "/reports", "/artists/search", "/artists/faces", "/search/smart", "/song/links", "/mood/songs", "/mood/vote",
     "/share", "/share/Ab12Cd", "/feedback", "/charts/weekly", "/sync/events", "/sync/user", "/jam", "/jam/abcd1234", "/jam/abcd1234/skip"])
     assert.ok(isHomeOnlyPath(p), p);
   for (const p of ["/health", "/app/revoked.json", "/share/Ab12Cd7", "/stream", "/jamx", "/recommendx", "/releases/x", "/account", "/sx", "/s/player/base.js"])

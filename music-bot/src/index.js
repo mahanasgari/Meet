@@ -1461,6 +1461,11 @@ if (catalog && !HOME_URL) {
 // The new listener's artist board (onboarding.js): home answers; photos are
 // read in the background the first time they're missing.
 let artistFaces = null;
+function facesOf() {
+  artistFaces ??= new ArtistFaces({ file: joinPath(SHARES, "catalog", "artist-faces.json"), transport: ytmTransport });
+  artistFaces.transport ??= ytmTransport;
+  return artistFaces;
+}
 const boardCache = new Map(); // kind -> { at, body }
 async function artistBoard(kind) {
   const hit = boardCache.get(kind);
@@ -1475,8 +1480,7 @@ async function artistBoard(kind) {
       if (r.ok) body = await r.json();
     } catch {}
   } else if (catalog?.db) {
-    artistFaces ??= new ArtistFaces({ file: joinPath(SHARES, "catalog", "artist-faces.json"), transport: ytmTransport });
-    artistFaces.transport ??= ytmTransport;
+    const artistFaces = facesOf();
     const { items, missing } = boardItems(catalog.db, artistFaces, kind);
     if (missing.length) {
       void artistFaces.fill(missing).then((added) => added && boardCache.delete(kind));
@@ -7341,6 +7345,17 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, catalog.artistsByAlias(String(url.searchParams.get("q") || "").slice(0, 100)));
+      return;
+    }
+
+    // --- Photos for a row of artists: ?ids=UC..,UC.. -> { faces: { id: url } }.
+    if (req.method === "GET" && url.pathname === "/artists/faces") {
+      if (!requireApiToken(req, res)) return;
+      if (!catalog) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      sendJson(res, 200, { faces: await facesOf().want((url.searchParams.get("ids") || "").slice(0, 2000).split(",")) });
       return;
     }
 

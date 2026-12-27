@@ -81,6 +81,8 @@ export function forwardHeaders(req, { isMaster, ip, proof = "" }) {
   return h;
 }
 
+const STREAM_OVER = 8_000_000;
+
 /**
  * Proxy [req] to homeUrl + path + query. Always answers [res]; resolves true.
  * 502 {error:"home_unreachable"} when home doesn't answer or the body is too big.
@@ -110,9 +112,35 @@ export async function proxyToHome({ fetchImpl = fetch, homeUrl, req, res, url, i
       signal: AbortSignal.timeout(timeoutMs),
     };
     if (req.method !== "GET" && req.method !== "HEAD") {
-      const chunks = [];
       let size = 0;
-      for await (const c of req) {
+      if (url.pathname === "/account/data" && Number(req.headers["content-length"]) > bodyLimit) {
+        // A library no server takes: read to its end (an app still sending
+        // sees no answer) and told so, as home does.
+        for await (const c of req) if ((size += c.length) > 50_000_000) break;
+        if (res.destroyed) return true;
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "too_big" }));
+        return true;
+      }
+      if (!fallback && bodyLimit > STREAM_OVER) {
+        // A song somebody uploads (tens of MB): passed on as it comes.
+        init.duplex = "half";
+        const length = Number(req.headers["content-length"]);
+        if (length > bodyLimit) {
+          fail();
+          return true;
+        }
+        if (length) init.headers["content-length"] = String(length);
+        init.body = (async function* () {
+          for await (const c of req) {
+            size += c.length;
+            if (size > bodyLimit) throw new Error("too big");
+            yield c;
+          }
+        })();
+      }
+      const chunks = [];
+      for await (const c of init.body ? [] : req) {
         size += c.length;
         if (size > bodyLimit) {
           fallback = false; // too big for either
@@ -121,7 +149,7 @@ export async function proxyToHome({ fetchImpl = fetch, homeUrl, req, res, url, i
         }
         chunks.push(c);
       }
-      body = init.body = Buffer.concat(chunks);
+      if (!init.body) body = init.body = Buffer.concat(chunks);
     }
     const r = await fetchImpl(homeUrl + url.pathname + url.search, init);
     if (fallback && r.status >= 500) {

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Catalog } from "../src/catalog.js";
@@ -62,4 +63,30 @@ test("discoverTrending scores recent growth over lifetime", () => {
   assert.equal(items[0].id, `yt_${HOT}`);
   catalog.close();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("New: the same songs in the same order as ranking every stored song", () => {
+  const c = new Catalog(":memory:");
+  const pick = (a) => a[Math.floor(Math.random() * a.length)];
+  const now = 1.8e12;
+  c.db.exec("BEGIN");
+  const song = c.db.prepare("INSERT INTO songs(video_id,status,title,artist,stored_at,created_at) VALUES(?,?,?,?,?,0)");
+  const sp = c.db.prepare("INSERT INTO spotify_tracks(video_id,spotify_id,release_date) VALUES(?,?,?)");
+  for (let i = 0; i < 3000; i++) {
+    const id = `v${String(i).padStart(10, "0")}`;
+    song.run(id, pick(["stored", "stored", "pending"]), pick([`T ${i}`, `T ${i}`, "", " Unknown ", null]), `A ${i}`, pick([now - i * 1e8, null]));
+    if (i % 40 === 0) sp.run(id, pick(["x", null]), pick(["2024-01-02", "2025", "19", null, `2023-05-${10 + (i % 19)}`]));
+  }
+  c.db.exec("COMMIT");
+  const all = c.db.prepare(`SELECT s.video_id, s.stored_at, sp.release_date r FROM songs s
+    LEFT JOIN spotify_tracks sp ON sp.video_id = s.video_id AND sp.spotify_id IS NOT NULL
+    WHERE s.status='stored' AND s.title IS NOT NULL AND TRIM(s.title) != '' AND NOT (LOWER(TRIM(s.title)) IN ('unknown','untitled','n/a','na'))
+      AND ((sp.release_date IS NOT NULL AND length(sp.release_date) >= 4) OR (s.stored_at IS NOT NULL AND s.stored_at >= ?))
+    ORDER BY CASE WHEN sp.release_date IS NOT NULL THEN 0 ELSE 1 END, COALESCE(sp.release_date,'') DESC, s.stored_at DESC LIMIT 200`);
+  for (const limit of [5, 60]) {
+    const want = all.all(now - 90 * 864e5).slice(0, limit).map((r) => [r.r?.length >= 4 ? r.r : null, r.stored_at]);
+    const got = discoverNew(c, { limit, now }).map((x) => x.id.slice(3));
+    const facts = c.db.prepare("SELECT s.stored_at, sp.release_date r, sp.spotify_id sid FROM songs s LEFT JOIN spotify_tracks sp ON sp.video_id=s.video_id WHERE s.video_id=?");
+    assert.deepEqual(got.map((id) => { const f = facts.get(id); return [f.sid && f.r?.length >= 4 ? f.r : null, f.stored_at]; }), want);
+  }
 });

@@ -404,9 +404,9 @@ export class VerifyService {
       else if (mode === "open") uid = randomBytes(6).toString("hex");
       else if (body.inviteCode) {
         const inviteCode = String(body.inviteCode);
-        const refused = inviteRefusal(this.invites, this.accounts, inviteCode, { holderUid, codeLimiter: this.codeLimiter, guesses });
+        const refused = inviteRefusal(this.invites, this.accounts, inviteCode, { holderUid, codeLimiter: this.codeLimiter, guesses, device: body.device });
         if (refused) return fail(refusalStatus(refused), refused);
-        uid = takeInvite(this.invites, inviteCode, { holderUid });
+        uid = takeInvite(this.invites, inviteCode, { holderUid, device: body.device });
         if (!uid) return fail(403, "invalid_code");
       } else if (mode === "approval") {
         const { error, token } = byEmail ? this.signups.requestEmail(to) : this.signups.requestPhone(to);
@@ -439,10 +439,11 @@ export class VerifyService {
 
   /** A reset "login": username, verified email or phone -> the account, if any, and the key codes go under. */
   #resolve(input) {
-    const raw = String(input ?? "").trim().slice(0, 254);
+    // "@ali" is the name ali here too, as when signing in.
+    const raw = String(input ?? "").trim().slice(0, 254).replace(/^@+(?=[^@]*$)/, "");
     const phone = normalizePhone(raw);
     const login = phone || raw.toLowerCase();
-    let account = raw.includes("@") ? this.accounts.findByEmail(login) : phone ? this.accounts.findByPhone(phone) : null;
+    let account = raw.includes("@") ? (this.accounts.findByEmail(login) || this.accounts.findForEmail(login)) : phone ? this.accounts.findByPhone(phone) : null;
     if (!account && !raw.includes("@")) {
       const profile = this.accounts.profile(raw);
       if (profile) account = { ...profile, username: raw.toLowerCase() };

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Catalog } from "../src/catalog.js";
@@ -312,4 +313,35 @@ test("a linked sync file keeps the listener's server plays from other devices", 
   assert.deepEqual(rec.similarTo(D).map((s) => s.videoId), [E], "the phone's session survives");
   assert.deepEqual(rec.similarTo(A), [], "B was a skip, not a play");
   cleanup();
+});
+
+test("in the background: the old model answers while the new one is made, then the same answers as made at once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rec-bg-"));
+  try {
+    const catalog = new Catalog(":memory:");
+    let now = 1.8e12;
+    const vid = (i) => `v${String(i).padStart(10, "0")}`;
+    for (let i = 0; i < 60; i++) catalog.db.prepare("INSERT INTO songs(video_id,status,title,artist,created_at) VALUES(?,'stored',?,?,0)").run(vid(i), `T${i}`, `A${i % 20}`);
+    const play = catalog.db.prepare("INSERT INTO plays(video_id,at,source,uid) VALUES(?,?,'telegram',?)");
+    for (let i = 0; i < 900; i++) play.run(vid((i * 7) % 60), now - 40 * 864e5 + i * 3e6, `u${i % 3}`);
+    writeFileSync(join(dir, "aaaaaaaaaaaaaaaa.jsonl"), Array.from({ length: 1200 }, (_, i) => JSON.stringify({ t: i % 5 ? "play" : "skip", id: `yt_${vid((i * 11) % 60)}`, ts: now - 1e9 + i * 1e5 })).join("\n"));
+    const make = (background) => new Recommender({ catalog, usersDir: dir, now: () => now, background });
+    const bg = make(true);
+    const plain = make(false);
+    await bg.refresh();
+    for (const uid of ["u1", "aaaaaaaaaaaaaaaa", "nobody"]) {
+      await bg.prepare(uid);
+      assert.deepEqual(bg.forUser(uid, { limit: 20 }), plain.forUser(uid, { limit: 20 }));
+      assert.deepEqual(bg.forUser(uid, { limit: 20 }), plain.forUser(uid, { limit: 20 }), "from what was kept");
+    }
+    assert.deepEqual(bg.similarTo(vid(3), { limit: 7 }), plain.similarTo(vid(3), { limit: 7 }));
+    const first = bg.stats().builtAt;
+    now += 31 * 60_000;
+    bg.forUser("u1");
+    assert.equal(bg.stats().builtAt, first, "answered by the old model");
+    await bg.refresh();
+    assert.equal(bg.stats().builtAt, now);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

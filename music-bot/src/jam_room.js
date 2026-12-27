@@ -11,10 +11,75 @@ export function publicTrack({ uid, voters, n, ...track }) {
   return votes.length ? { ...track, votes } : track;
 }
 
+/**
+ * The room's songs as [uid] sees them, one by one: with who added it by the
+ * same id as in talk()'s people ([byId], not for somebody [apart] from them),
+ * and [mine] on their own.
+ */
+export function trackFor(session, uid, { apart = () => false } = {}) {
+  const ids = new Map();
+  const idOf = (by) => {
+    if (!ids.has(by)) ids.set(by, uid && by !== uid && apart(uid, by) ? null : placeId(session, by));
+    return ids.get(by);
+  };
+  return (track) => {
+    const byId = track.uid ? idOf(track.uid) : null;
+    return { ...publicTrack(track), ...(byId ? { byId } : {}), ...(uid && track.uid === uid ? { mine: true } : {}) };
+  };
+}
+
 /** [track] as added by account [uid], named [by] in the room. */
 export function stamp(session, track, { uid, by }) {
   session.added = (session.added || 0) + 1;
   return { ...track, n: session.added, ...(by && by !== "Guest" ? { by } : {}), ...(uid ? { uid } : {}) };
+}
+
+/** [uid] is here, named [name] (one account may be here on two devices). */
+export function seen(session, uid, name, now = Date.now()) {
+  const all = (session.seen ||= new Map());
+  all.set(`${uid}\n${name}`, { uid, name, at: now });
+  if (all.size > MAX_SEEN) for (const [key, p] of all) if (now - p.at >= HERE_MS || all.size > MAX_SEEN) all.delete(key);
+  if (uid && session.seats && Object.hasOwn(session.seats, uid)) session.seats[uid].name = name;
+}
+
+const HERE_MS = 12_000;
+const MAX_SEEN = 200;
+const placeId = (session, who) => {
+  const seat = session.seats && Object.hasOwn(session.seats, who) ? session.seats[who] : null;
+  if (seat) return (seat.id ||= `g${(session.guestNo = (session.guestNo || 0) + 1)}`); // as in guestsOf
+  if (who === session.host) return "host";
+  const others = (session.others ||= {});
+  return (others[who] ||= `n${Object.keys(others).length + 1}`);
+};
+const REACTION_MS = 15_000;
+
+/**
+ * The chat, the reactions and the names here, as [uid] sees them: without
+ * those of people [apart](uid, other) says they don't meet.
+ */
+export function talk(session, uid, { apart = () => false, now = Date.now() } = {}) {
+  const known = new Map();
+  const hidden = (other) => {
+    if (!uid || !other || other === uid) return false;
+    if (!known.has(other)) known.set(other, apart(uid, other));
+    return known.get(other);
+  };
+  const here = [...(session.seen || new Map()).values()].filter((p) => now - p.at < HERE_MS && !hidden(p.uid));
+  const shown = (list) => (list || []).filter((x) => !hidden(x.uid)).map(({ uid: _, ...x }) => x);
+  return {
+    messages: shown(session.messages),
+    // Recent reactions only; clients float each one once.
+    reactions: shown((session.reactions || []).filter((r) => now - r.ts < REACTION_MS)),
+    listeners: [...new Set(here.map((p) => p.name))],
+    // The same by person (names repeat: many are just "Guest"). The id is a
+    // place in this room, never the account.
+    people: [...new Map(here.map((p) => [p.uid || p.name, p])).values()].map((p) => ({
+      id: placeId(session, p.uid || p.name),
+      name: p.name,
+      ...(uid && p.uid === uid ? { me: true } : {}),
+      ...(p.uid && p.uid === session.host ? { host: true } : {}),
+    })),
+  };
 }
 
 /**
@@ -48,6 +113,22 @@ export function vote(session, uid, { index, id, on, from }) {
     .sort((a, b) => count(b) - count(a) || (a.n || 0) - (b.n || 0));
   session.queue.push(...next);
   return true;
+}
+
+/** The account [uid] is deleted: nothing of it stays in the room's record. */
+export function forget(session, uid) {
+  session.messages = (session.messages || []).filter((m) => m.uid !== uid);
+  session.reactions = (session.reactions || []).filter((r) => r.uid !== uid);
+  if (session.seats) delete session.seats[uid];
+  if (session.others) delete session.others[uid];
+  for (const [key, p] of session.seen || []) if (p.uid === uid) session.seen.delete(key);
+  for (const t of session.queue) {
+    if (t.voters) delete t.voters[uid];
+    if (t.uid === uid) {
+      delete t.uid;
+      delete t.by;
+    }
+  }
 }
 
 /** The host is here: their switch holds only then, so a room never gets stuck. */

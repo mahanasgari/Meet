@@ -69,6 +69,10 @@ test("two ordinary people: find, ask, accept, photos, a song, block", async () =
   await act(bahar, { action: "block", user: "ali_o" });
   assert.deepEqual((await get("/account/friends", ali)).body.friends, []);
   assert.deepEqual([(await photo(ali, "bahar_o", hidden)).status, (await photo(ali, "bahar_o", open)).status], [404, 404]);
+  // Nor do they meet in a room of either (jam_people.test.mjs).
+  const id = (await s.post("/jam", {}, ali)).body.roomId;
+  assert.equal((await get(`/jam/${id}?seats=1`, bahar)).status, 403);
+  await act(bahar, { action: "unblock", user: "ali_o" });
 });
 
 test("plan limits for newer builds hold in rooms, uploads and the invites page", async () => {

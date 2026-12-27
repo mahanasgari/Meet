@@ -942,11 +942,12 @@ function upAccess(d) {
       return '<option value="' + x[0] + '"' + (x[0] === cur ? " selected" : "") + ">" + x[1] + "</option>";
     }).join("") + "</select></label>";
   }
-  var p = d.access.plan || {};
+  var p = d.access.plan || {}, fz = d.frozenTime;
   return '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px">' +
     sel("acGroup", "Updates group", GROUP_NAMES, d.access.group) + sel("acPlan", "Plan", PLAN_NAMES, p.id) +
     '<label style="display:inline-flex;gap:6px;align-items:center"><span class="muted">until (empty = no end)</span><input type="date" id="acUntil" value="' + esc(String(p.until || "").slice(0, 10)) + '"></label>' +
-    '<button class="chip" data-act="accesssave">Save</button></div>';
+    '<button class="chip" data-act="accesssave">Save</button></div>' +
+    (fz ? '<div class="muted" style="margin-top:6px">Also has ' + (fz.days == null ? "a plan with no end" : fmt(fz.days) + " days") + " of their own waiting. It starts when this plan ends.</div>" : "");
 }
 function upHeader(d) {
   var u = d.usage || {}, T = d.totals || {}, S = d.sources || {}, sv = u.servers || {}, tot = 0, keys = Object.keys(sv);
@@ -1130,7 +1131,7 @@ function upAct(act, a) {
     var who = state.userUid;
     a.disabled = true;
     api("api/access", { body: { uid: who, group: $("acGroup").value, plan: $("acPlan").value, until: $("acUntil").value || null } }).then(function (r) {
-      if (state.userData[who]) state.userData[who].access = r;
+      if (state.userData[who]) { state.userData[who].access = r; state.userData[who].frozenTime = r.frozenTime; }
       toast("Saved");
       if (state.page === "users" && state.userUid === who) render(true);
     }).catch(function (e) { a.disabled = false; if (state.token) toast("Failed: " + e.message); });
@@ -1481,7 +1482,7 @@ function signupRow(s) {
   return '<div class="card" style="margin-bottom:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">' +
     (/^https:/.test(s.picture || "") ? '<img src="' + esc(s.picture) + '" alt="" width="40" height="40" style="border-radius:50%;flex:none">' : "") +
     '<div style="flex:1;min-width:0"><div><b>' + esc((s.byPassword ? "@" + s.username : s.name) || s.phone || (s.byEmail && s.email) || "–") + "</b>" + (s.status === "pending" ? "" : ' <span class="badge ' + (s.status === "rejected" ? "bad" : "") + '">' + esc(s.status) + "</span>") + "</div>" +
-    '<div class="muted">' + esc(s.email || s.phone || (s.byPassword ? "username and password" : "–")) + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div></div><div>" +
+    '<div class="muted">' + esc(s.email || s.phone || (s.byPassword ? "username and password" : "–")) + " · " + esc(rel(s.createdAt)) + (s.decidedBy ? " · decided by " + esc(s.decidedBy) : "") + "</div>" + (s.sameEmail ? '<div class="muted">This address already has the account ' + s.sameEmail.map(function (n) { return "@" + esc(n); }).join(", ") + "</div>" : "") + "</div><div>" +
     (s.status === "approved" || (s.byPassword && s.status !== "pending") ? "" : btn("approve", "primary", "Approve")) + (s.status === "pending" ? btn("reject", "", "Reject") : "") + "</div></div>";
 }
 function signupsBody() {
@@ -1823,6 +1824,10 @@ function loadLyrics() {
     var e = $("ltList"); if (e) e.innerHTML = ltList();
     var t = $("ltTabs"); if (t) t.innerHTML = ltTabs();
   }).catch(function (e) { var x = $("ltList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+  api("api/lyric-changes").then(function (r) {
+    state.lc = r || {};
+    var e = $("lcList"); if (e) e.innerHTML = lcList();
+  }).catch(function (e) { var x = $("lcList"); if (x) x.innerHTML = empty("Failed: " + e.message); });
 }
 function ltTabs() {
   var c = state.ltCounts || {}, cur = state.ltStatus || "pending";
@@ -1837,7 +1842,32 @@ function ltList() {
 function pageLyrics() {
   if (!state.lt) setTimeout(loadLyrics, 0);
   return card("Lyric timing fixes", '<div id="ltTabs" style="margin-bottom:10px">' + ltTabs() + '</div><div class="muted" style="margin-bottom:10px">Listeners see their own fix at once. Accept gives it to everyone; ' +
-    "3 listeners sending the same fix accept it automatically.</div><div id=\"ltList\">" + ltList() + "</div>", '<a href="#lyrics" data-act="ltreload">Reload</a>');
+    "3 listeners sending the same fix accept it automatically.</div><div id=\"ltList\">" + ltList() + "</div>", '<a href="#lyrics" data-act="ltreload">Reload</a>') +
+    card("Shared lyrics", '<div class="muted" style="margin-bottom:10px">A source a listener chose and "Wrong lyrics" count for them, and as one vote each. ' + fmt((state.lc || {}).needed || 3) +
+      ' listeners who agree change the lyrics for everyone. What you decide here, and accepted timing fixes, stay.</div><div id="lcList">' + lcList() + "</div>");
+}
+/* Shared lyrics: votes that wait, and what changed (undo = the version before). */
+var LC_HOW = { picked: "Listeners chose these", timed: "Timed lyrics replaced plain ones", wrong: "Reported wrong, removed", removed: "Removed here", chosen: "Chosen here", undone: "Undone here" };
+function lcText(l) {
+  if (!l) return '<span class="muted">none</span>';
+  var t = arr(l.lines).map(function (x) { return String(x.x || x.text || "").trim(); }).filter(Boolean);
+  return esc(l.source) + ' <span class="muted">(' + (l.sync === "none" ? "plain" : l.sync === "word" ? "word by word" : "timed") + ", " + fmt(t.length) + " lines)</span> " + esc(t.slice(0, 3).join(" / ").slice(0, 160));
+}
+function lcBtn(a, label, o, extra) { return ' <button class="btn sm" data-act="lcdo" data-a="' + a + '" data-v="' + esc(o.videoId || "") + '"' + (extra || "") + ">" + label + "</button>"; }
+function lcList() {
+  if (!state.lc) return empty("Loading…");
+  var open = arr(state.lc.open).map(function (o) {
+    return '<div class="card" style="margin-bottom:10px"><div><b>' + esc(o.title || o.videoId) + "</b>" + (o.locked ? ' <span class="badge">decided</span>' : "") + ' <span class="muted">' + esc(rel(new Date(o.at).toISOString())) + "</span></div>" +
+      '<div class="txt">Now: ' + lcText(o.shared) + "</div>" +
+      (arr(o.wrong).length ? '<div class="txt"><span class="badge warn">Wrong</span> said by ' + esc(o.wrong.join(", ")) + "</div>" : "") +
+      arr(o.picks).map(function (p) { return '<div class="txt">' + esc(p.who.join(", ")) + ": " + lcText(p.lyrics) + (p.lyrics ? lcBtn("use", "Use for everyone", o, ' data-x="' + esc(p.exact) + '"') : "") + "</div>"; }).join("") +
+      (o.shared ? '<div style="margin-top:8px">' + lcBtn("keep", "Keep", o) + lcBtn("remove", "Remove for everyone", o) + "</div>" : "") + "</div>";
+  }).join("");
+  var done = arr(state.lc.changes).map(function (c) {
+    return '<div class="card" style="margin-bottom:10px"><div><b>' + esc(c.title || c.videoId) + '</b> <span class="muted">' + esc(LC_HOW[c.how] || c.how) + (c.voters ? " (" + fmt(c.voters) + ")" : "") + (c.who ? " · by " + esc(c.who) : "") + " · " + esc(rel(new Date(c.at).toISOString())) + "</span></div>" +
+      '<div class="txt">Before: ' + lcText(c.before) + '</div><div class="txt">Now: ' + lcText(c.now) + "</div>" + (c.undone ? '<span class="badge">undone</span>' : '<div style="margin-top:8px">' + lcBtn("undo", "Undo", c, ' data-id="' + c.id + '"') + "</div>") + "</div>";
+  }).join("");
+  return '<div class="sub-h">Votes</div>' + (open || empty("No votes waiting")) + '<div class="sub-h" style="margin-top:14px">Changed</div>' + (done || empty("Nothing changed yet"));
 }
 /* Preview: the song with the fixed lyrics scrolling (and the current ones beside, when they differ). */
 function ltPreview(a) {
@@ -2115,7 +2145,7 @@ function toman(n) { return isNum(n) ? Math.round(n).toLocaleString("en-US") + " 
 function payDisc(d) {
   if (!d) return '<span class="muted">none</span>';
   var t = { launch: "Launch", new_user: "New member", code: "Code", loyalty: "Price kept" }[d.kind] || d.kind;
-  return esc(t + (d.code ? " " + d.code : "") + (d.percent ? " −" + d.percent + "%" : d.off ? " −" + toman(d.off) : ""));
+  return esc(t + (d.code ? " " + d.code : "") + (d.percent ? " −" + d.percent + "%" : d.off ? " −" + toman(d.off) : "") + (d.payments ? " (payment " + d.payment + " of " + d.payments + ")" : ""));
 }
 function payLoad() {
   var P = state.pay || (state.pay = { st: "claimed", q: "" });
@@ -2151,7 +2181,7 @@ function payPics() {
 function payPlan(o) { return (o.plan === "family" ? "Family" : "Plus") + " " + o.months + (o.months === 1 ? " month" : " months"); }
 function payWarn(o) {
   return arr(o.warnings).map(function (w) {
-    return '<div style="margin-top:6px"><span class="badge bad" style="white-space:normal">' + (w.kind === "picture" ? "Same picture used before" : "Same tracking number used before") + ": " +
+    return '<div style="margin-top:6px"><span class="badge bad" style="white-space:normal">' + (w.kind === "picture" ? "Same picture used before" : w.kind === "discount" ? "Its discount was already used up" : w.kind === "paid" ? "This person paid another order since. Same money?" : "Same tracking number used before") + ": " +
       w.orders.map(function (x) { return x.same ? "this order, rejected before" : "@" + esc(x.username || "deleted account") + " (" + esc(x.status) + ")"; }).join(", ") + "</span></div>";
   }).join("");
 }
@@ -2178,7 +2208,7 @@ function payWaitCard(o) {
 function payFind(id) { var P = state.pay || {}; return arr(P.wait).concat(arr(P.orders)).filter(function (o) { return o.id === id; })[0]; }
 function payOrderRow(o) {
   var b = function (a, label, cls) { return ' <button class="btn sm ' + (cls || "") + '" data-act="paydo" data-a="' + a + '" data-id="' + esc(o.id) + '" data-r="' + esc((o.receipt || {}).id || "") + '">' + label + "</button>"; };
-  var live = /^(open|claimed|expired|rejected)$/.test(o.status);
+  var live = o.canApprove;
   var c = o.claim || {};
   var cls = o.status === "paid" ? "good" : o.status === "claimed" ? "warn" : o.status === "refunded" || o.status === "rejected" ? "bad" : "";
   return "<tr><td>" + esc(fullTime(o.createdAt)) + '</td><td><a href="#users" data-act="openuser" data-uid="' + esc(o.uid) + '">@' + esc(o.username || o.uid) + "</a></td><td>" +
@@ -2249,7 +2279,7 @@ function pagePayments() {
     return [1, 3, 12].map(function (m) { var x = p.periods[m]; return "<tr><td>" + name + " " + m + " mo</td><td class=\"r\">" + toman(x.list) + '</td><td class="r">' + toman(x.launch) + '</td><td class="r">' + toman(x.floor) + "</td></tr>"; }).join("");
   };
   h += '<div style="height:12px"></div><div class="grid cols2">' + card("Prices (pay_prices.json, read every 5 minutes)", "<table><tr><th>Plan</th><th class=\"r\">List</th><th class=\"r\">Launch</th><th class=\"r\">Floor</th></tr>" + prow("plus", "Plus") + prow("family", "Family") + "</table>" +
-    '<div class="muted" style="margin-top:6px">Launch: ' + (S.launch ? esc(fullTime(S.launch.start)) + " → " + esc(fullTime(S.launch.end)) : "off") + " · New member: " + esc(String((pr.newUser || {}).percent || 0)) + "% off the first order · Price kept on renewal: " + ((pr.loyalty || {}).on ? "yes" : "no") + "</div>");
+    '<div class="muted" style="margin-top:6px">Launch: ' + (S.launch ? esc(fullTime(S.launch.start)) + " → " + esc(fullTime(S.launch.end)) : "off") + " · New member: " + esc(String((pr.newUser || {}).percent || 0)) + "% off the first " + ((pr.newUser || {}).payments === 1 ? "payment" : fmt((pr.newUser || {}).payments || 2) + " payments") + ", then the normal price · Price kept on renewal: " + ((pr.loyalty || {}).on ? "yes, without the new member discount" : "no") + "</div>");
   h += card("Testers", '<div class="muted" style="margin-bottom:8px">Team and Beta accounts get 90 days of Gift. Once only.</div>' + (S.testersGranted ? "Done " + esc(fullTime(S.testersGranted)) : '<button class="btn primary" data-act="paytesters">Give Team and Beta 90 days</button>') +
     '<div class="muted" style="margin-top:10px">Discounts used (30 days): ' + (arr(S.byDiscount).map(function (d) { return esc(d.kind) + " " + fmt(d.n); }).join(" · ") || "none") + "</div>") + "</div>";
   return h;
@@ -2273,7 +2303,7 @@ function payAct(act, a) {
     if (a.getAttribute("data-r")) body.receipt = a.getAttribute("data-r");
     if (what === "reject") { payRejectModal(id, body.receipt); return; }
     if (what === "refund") { var note = prompt("Refund: the plan's days for this order are removed. Send the money back by card and note the bank reference here.", ""); if (note === null) return; body.note = note; }
-    if (what === "approve" && !confirm((arr((payFind(id) || {}).warnings).length ? "Careful: this picture or tracking number was used before.\n\n" : "") + "Has the money arrived on the card? This adds the plan now.")) return;
+    if (what === "approve" && !confirm((arr((payFind(id) || {}).warnings).length ? "Careful: read the warnings on this order first.\n\n" : "") + "Has the money arrived on the card? This adds the plan now.")) return;
     a.disabled = true; closeModal();
     api("api/pay/orders/" + id + "/" + what, { body: body }).then(done(what === "approve" ? "Approved" : what === "reject" ? "Rejected" : "Refunded")).catch(bad);
   } else if (act === "payreject") {
@@ -2380,6 +2410,14 @@ function handleAct(a) {
     a.disabled = true;
     api("api/lyric-timing/decide", { body: { id: Number(a.getAttribute("data-id")), action: how } })
       .then(function (r) { if (r && r.error) throw new Error(r.error); toast(how === "approve" ? "Accepted: everyone gets this timing" : how === "reject" ? "Rejected" : "Undone"); loadLyrics(); })
+      .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
+  }
+  else if (act === "lcdo") {
+    var la = a.getAttribute("data-a");
+    if (la === "remove" && !confirm("Remove these lyrics for everyone? You can undo it here.")) return;
+    a.disabled = true;
+    api("api/lyric-changes/decide", { body: { action: la, id: Number(a.getAttribute("data-id")) || 0, videoId: a.getAttribute("data-v"), exact: a.getAttribute("data-x") || "" } })
+      .then(function (r) { toast(r && r.ok ? "Done" : "Not changed: reload the list"); loadLyrics(); })
       .catch(function (e) { a.disabled = false; toast("Failed: " + e.message); });
   }
   else if (act === "upreload") { state.uploads = null; loadUploads(); }

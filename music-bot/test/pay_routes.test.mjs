@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -25,7 +25,7 @@ async function start({ ip = "1.2.3.4" } = {}) {
   accounts.signup({ username: "ada", password: "password1", uid: "aaaaaaaaaaaa" });
   accounts.signup({ username: "bob", password: "password1", uid: "bbbbbbbbbbbb" });
   const prices = parsePrices({ launch: { start: "2020-01-01", end: "2099-01-01" }, newUser: { percent: 0 } });
-  const payments = new Payments({ file: join(dir, "payments.db"), accounts, prices: () => prices, card: { number: "1111222233337890", holder: "Holder" }, approveKey: KEY });
+  const payments = new Payments({ file: join(dir, "pay", "payments.db"), accounts, prices: () => prices, card: { number: "1111222233337890", holder: "Holder" }, approveKey: KEY });
   // Test tokens: "u:<uid>" is that listener; anything else is refused.
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");

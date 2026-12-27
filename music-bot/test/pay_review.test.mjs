@@ -2,7 +2,7 @@
 // edge cases, refunds after a plan change, amount reservations, alerts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -79,7 +79,7 @@ test("family: a member whose family ended can buy, and the payment applies (own 
   // The owner's Family ends (past grace) and the owner moves to Plus.
   clock.t = T0 + 40 * DAY;
   accounts.extendPlan(o, { plan: "plus", days: 30, orderId: "p2" }, clock.t);
-  assert.equal(accounts.access(m, clock.t).plan.id, "free");
+  assert.equal(accounts.access(m, clock.t).plan.id, "plus"); // their own 10 days
   const { order } = pay.createOrder(m, { plan: "plus", months: 1 });
   pay.claim(m, order.id, { last4: "1234" });
   assert.equal(pay.approve(order.id).appliedAt !== null, true);

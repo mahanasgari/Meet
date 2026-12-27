@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { existsSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -142,7 +143,7 @@ test("wrong, oversized and foreign uploads change nothing", () => {
   assert.throws(() => pay.checkReceipt(ada, o.id), code("slow_down"));
 });
 
-test("late: up to 2 h after the 30 minutes; never for a cancelled or paid order", () => {
+test("late: up to 2 h after the 30 minutes; the same for a cancelled one; never for a paid one", () => {
   const { pay, clock, ada, bob, buy } = setup();
   const o = buy(ada);
   clock.t += 90 * 60_000;
@@ -153,10 +154,60 @@ test("late: up to 2 h after the 30 minutes; never for a cancelled or paid order"
   assert.throws(() => pay.uploadReceipt(bob, b.id, { data: jpeg(2) }), code("not_open"));
   const c = buy(bob);
   pay.cancel(bob, c.id);
-  assert.throws(() => pay.uploadReceipt(bob, c.id, { data: jpeg(2) }), code("not_open"));
-  assert.throws(() => pay.approve(c.id), code("cancelled"));
+  assert.equal(pay.me(bob).order.canUpload, true);
+  assert.equal(pay.me(bob).order.card, undefined); // nothing to pay to any more
+  assert.equal(pay.uploadReceipt(bob, c.id, { data: jpeg(2) }).status, "claimed");
+  pay.approve(c.id);
+  assert.throws(() => pay.approve(c.id, "telegram:Owner"), code("already_paid"));
+  const d = buy(bob);
+  pay.cancel(bob, d.id);
+  clock.t += 3 * HOUR;
+  assert.equal(pay.me(bob).order.id === d.id && pay.me(bob).order.canUpload, false);
+  assert.throws(() => pay.uploadReceipt(bob, d.id, { data: jpeg(4) }), code("not_open"));
   pay.approve(o.id);
   assert.throws(() => pay.uploadReceipt(ada, o.id, { data: jpeg(3) }), code("not_open"));
+});
+
+test("a cancelled order the money arrived for: approved by hand for 2 days, once, days added once", () => {
+  const { pay, accounts, clock, ada, bob, buy } = setup();
+  const o = buy(ada);
+  pay.cancel(ada, o.id);
+  assert.equal(pay.listOrders().orders[0].canApprove, true);
+  assert.equal(pay.approve(o.id).status, "paid");
+  assert.throws(() => pay.approve(o.id), code("already_paid"));
+  assert.equal(accounts.access(ada, clock.t).plan.until, new Date(T0 + 30 * DAY).toISOString());
+  const p = buy(bob);
+  pay.cancel(bob, p.id);
+  clock.t += 2 * DAY + HOUR;
+  assert.equal(pay.listOrders({ status: "cancelled" }).orders[0].canApprove, false);
+  assert.throws(() => pay.approve(p.id), code("cancelled"));
+});
+
+test("a cancelled order that comes back keeps its price; a one-time code used since is flagged, and counted once per person", () => {
+  const { pay, ada, bob, claims } = setup();
+  pay.createCoupon({ code: "ONCE", percent: 50, maxUses: 1 });
+  const a = pay.createOrder(ada, { plan: "plus", months: 1, coupon: "ONCE" }).order;
+  pay.cancel(ada, a.id);
+  // The code is free again while the order is dropped.
+  const b = pay.createOrder(bob, { plan: "plus", months: 1, coupon: "ONCE" }).order;
+  pay.approve(b.id);
+  const back = pay.uploadReceipt(ada, a.id, { data: jpeg(1) });
+  assert.deepEqual([back.status, back.price, back.amount], ["claimed", a.price, a.amount]);
+  assert.deepEqual(claims.at(-1).warnings.map((w) => [w.kind, w.orders[0].id]), [["discount", b.id]]);
+  assert.match(paymentText(claims.at(-1)), /discount was already used up/);
+  pay.approve(a.id);
+  assert.throws(() => pay.quote(ada, { plan: "plus", months: 1, coupon: "ONCE" }), code("coupon_used"));
+  assert.equal(pay.listCoupons()[0].used, 2);
+});
+
+test("with another order open, a cancelled one can't take a receipt beside it", () => {
+  const { pay, ada, buy } = setup();
+  const a = buy(ada);
+  const b = pay.createOrder(ada, { plan: "plus", months: 3 }).order; // replaces it
+  assert.equal(pay.userOrder(ada, a.id).status, "cancelled");
+  assert.throws(() => pay.uploadReceipt(ada, a.id, { data: jpeg() }), code("other_order"));
+  pay.cancel(ada, b.id);
+  assert.equal(pay.uploadReceipt(ada, a.id, { data: jpeg() }).status, "claimed");
 });
 
 test("approve applies once, from two places; refused when paid or refunded", () => {
@@ -452,4 +503,23 @@ test("telegram: reject asks why, by button or in words; a replaced picture can't
   assert.equal(s.pay.userOrder(s.ada, o.id).reason, "The amount was 100 toman short");
   await reply("again");
   assert.match(calls.at(-1).text, /Already rejected/);
+});
+
+test("a paid order made after a cancelled one is what the payer sees; a receipt for the old one is flagged", () => {
+  const { pay, ada, clock } = setup();
+  const a = pay.createOrder(ada, { plan: "plus", months: 1 });
+  const first = (a.order || a).id;
+  clock.t += 60_000;
+  pay.cancel(ada, first);
+  assert.equal(pay.me(ada).order.id, first); // may have been paid: still takes a receipt
+  const b = pay.createOrder(ada, { plan: "plus", months: 3 });
+  const second = (b.order || b).id;
+  clock.t += 5 * 60_000;
+  pay.approve(second);
+  assert.equal(pay.me(ada).order.id, second);
+  assert.equal(pay.me(ada).order.status, "paid");
+  pay.uploadReceipt(ada, first, { data: jpeg(9) });
+  const seen = pay.listOrders({}).orders.find((o) => o.id === first);
+  assert.deepEqual(seen.warnings.find((w) => w.kind === "paid").orders.map((o) => o.id), [second]);
+  assert.match(paymentText(seen), /paid another order since/);
 });

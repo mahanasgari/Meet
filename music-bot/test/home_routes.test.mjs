@@ -81,3 +81,47 @@ test("a redirect from home is handed to the caller, never followed with the key"
     home.close();
   }
 });
+
+test("a big upload is passed on to home as it comes, not collected first", async () => {
+  const http = await import("node:http");
+  const seen = {};
+  const home = http.createServer(async (req, res) => {
+    seen.length = req.headers["content-length"];
+    let n = 0;
+    for await (const c of req) {
+      if (!n) seen.first();
+      n += c.length;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ n }));
+  });
+  const firstPiece = new Promise((r) => (seen.first = r));
+  await new Promise((r) => home.listen(0, "127.0.0.1", r));
+  const mirror = http.createServer((req, res) =>
+    proxyToHome({ homeUrl: `http://127.0.0.1:${home.address().port}`, req, res, url: new URL(req.url, "http://x"), isMaster: false, ip: "1.1.1.1", bodyLimit: 64_000_000 }));
+  await new Promise((r) => mirror.listen(0, "127.0.0.1", r));
+  try {
+    const piece = Buffer.alloc(1_000_000);
+    const answer = await new Promise((resolve, reject) => {
+      const r = http.request({ port: mirror.address().port, host: "127.0.0.1", method: "POST", path: "/uploads", headers: { "Content-Length": 12_000_000 } }, (m) => {
+        let t = "";
+        m.on("data", (d) => (t += d)).on("end", () => resolve(JSON.parse(t)));
+      });
+      r.on("error", reject);
+      r.write(piece);
+      void firstPiece.then(() => { // home already has the start while the phone still sends
+        for (let i = 1; i < 12; i++) r.write(piece);
+        r.end();
+      });
+    });
+    assert.equal(answer.n, 12_000_000);
+    assert.equal(seen.length, "12000000");
+    // Too big: said at once.
+    const big = await fetch(`http://127.0.0.1:${mirror.address().port}/uploads`, { method: "POST", body: Buffer.alloc(65_000_000) }).catch((e) => ({ status: "cut", e }));
+    assert.ok(big.status === 502 || big.status === "cut");
+  } finally {
+    mirror.closeAllConnections();
+    home.closeAllConnections();
+    mirror.close();
+    home.close();
+  }
+});

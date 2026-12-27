@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -284,7 +285,7 @@ test("reset by email, then by phone: new password, other sessions signed out", a
   const old = t.safety.issue(a.uid);
   t.wait();
 
-  assert.deepEqual(await t.call("reset/start", { login: "Sara" }), { status: 200, body: { sent: true } });
+  assert.deepEqual(await t.call("reset/start", { login: "@Sara" }), { status: 200, body: { sent: true } });
   assert.equal(t.sent.at(-1).to, "sara@example.com", "email first");
   assert.deepEqual((await t.call("reset/finish", { login: "sara", code: t.code(), newPassword: "short" })).body, { error: "bad_password" });
   const r = await t.call("reset/finish", { login: "sara@example.com", code: t.code(), newPassword: "password2" });

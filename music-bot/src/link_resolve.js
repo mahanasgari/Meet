@@ -7,7 +7,7 @@
 //
 // POST /resolve-link {url} → {kind:"song", source, song, match, alternatives}
 //                         or {kind:"playlist", source, url} (the app imports it)
-import { spawn } from "node:child_process";
+import { ASK, spawn, withSlot } from "./child.js";
 import { expandSpotifyLink, matchTracks } from "./import_match.js";
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
@@ -158,7 +158,7 @@ export async function readSong(c, url, { fetchImpl = fetch, ytdlpBin = "yt-dlp",
       return { title: j.title, artist: j.artist?.name || "", durationS: j.duration || null, isrc: j.isrc || null, artworkUrl: j.album?.cover_xl || null };
     }
     case "soundcloud": {
-      const j = await ytdlpJson(url, { ytdlpBin, args: ytdlpArgs, spawnFn });
+      const j = await withSlot(ASK, () => ytdlpJson(url, { ytdlpBin, args: ytdlpArgs, spawnFn }), { solves: false });
       let title = j.title || "", artist = j.artist || j.uploader || "";
       const m = /^(.{1,80}?)\s+[-–—]\s+(.+)$/.exec(title);
       if (m && !j.artist) [artist, title] = [m[1].trim(), m[2].trim()];

@@ -7,7 +7,7 @@ import { isHomeOnlyPath, proxyToHome } from "../src/home_routes.js";
 import { Payments, refundDays } from "../src/payments.js";
 import { AccountStore } from "../src/accounts.js";
 import { parsePrices } from "../src/pay_prices.js";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -176,7 +176,7 @@ test("refund window: 3 days unless set, the same in the page and the price list"
   assert.equal(legalConfig({ ...ENV, LEGAL_REFUND_DAYS: "" }).REFUND_DAYS, "3");
   const dir = mkdtempSync(join(tmpdir(), "legal-"));
   const prices = parsePrices({});
-  const pay = new Payments({ file: join(dir, "p.db"), accounts: new AccountStore({ dir }), prices: () => prices, refundWindowDays: 7 });
+  const pay = new Payments({ file: join(dir, "pay", "p.db"), accounts: new AccountStore({ dir }), prices: () => prices, refundWindowDays: 7 });
   assert.equal(pay.priceList(null).refundHours, 168);
 });
 

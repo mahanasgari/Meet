@@ -9,6 +9,7 @@
 // too): fresh for 6 hours, then shown while a refresh runs.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { Rest } from "./rest.js";
 
 const MIN = 6e4;
 const HOUR = 60 * MIN;
@@ -17,6 +18,14 @@ const CACHE_MS = 6 * HOUR; // refreshed in the background after this
 const STALE_MS = 3 * DAY; // still shown (while refreshing) up to this
 const MAX_AGE_MS = 60 * DAY;
 const VERIFY_PER_ARTIST = 6;
+const MAX_ARTISTS = 12; // per request
+const MAX_KNOWN = 4000; // artists in the cache
+// All requests together: artists looked up side by side, and questions.
+const ARTISTS_AT_ONCE = 4;
+const QUESTIONS_AT_ONCE = 8;
+// Artists nobody asked about lately that one person may have looked up an hour.
+const NEW_PER_HOUR = 60;
+const FAILED_MS = 10 * MIN; // an artist whose look-up failed waits this long
 const YT_ID = /^[A-Za-z0-9_-]{11}$/;
 // Sorted by upload date, uploaded this month, videos only.
 export const YT_NEWEST_PARAMS = "CAISBAgEEAE=";
@@ -115,15 +124,23 @@ export class Releases {
    * @param {(query: string) => Promise<object>} o.ytSearch    YouTube search, newest first (raw response)
    * @param {(query: string) => Promise<object>} o.ytmSongs    YouTube Music song search (raw response)
    * @param {() => number} [o.now]
+   * @param {() => number} [o.clock]  for what is counted from a moment on: no change of the time moves it
    * @param {string} [o.file]   where the cache is kept across restarts
    */
-  constructor({ ytSearch, ytmSongs, now = () => Date.now(), file = null }) {
-    this.ytSearch = ytSearch;
-    this.ytmSongs = ytmSongs;
+  constructor({ ytSearch, ytmSongs, now = () => Date.now(), clock = () => performance.now(), file = null, log = console }) {
+    this.ytSearch = (q) => this.#ask("search", () => ytSearch(q));
+    this.ytmSongs = (q) => this.#ask("songs", () => ytmSongs(q));
     this.now = now;
+    this.clock = clock;
     this.file = file;
     this.cache = new Map(); // artist key -> { at, items }
-    this.pending = new Map(); // artist key -> refresh in flight
+    this.pending = new Map(); // artist key -> { a, done, waited } waiting or being looked up
+    this.active = 0; // artists being looked up
+    this.failed = new Map(); // artist key -> when
+    this.perPerson = new Map(); // who -> { since, n }
+    this.questions = 0;
+    this.askers = []; // questions waiting for their turn
+    this.rests = { search: new Rest("new songs search", { now: clock, log }), songs: new Rest("new songs check", { now: clock, log }) };
     if (file) {
       try {
         for (const [k, v] of Object.entries(JSON.parse(readFileSync(file, "utf8")))) this.cache.set(k, v);
@@ -135,49 +152,123 @@ export class Releases {
 
   /** New songs of [artists] ([{ id?, name }]), newest first. */
   async forArtists(artists, { limit = 20 } = {}) {
-    const list = artists.filter((a) => a?.name).slice(0, 12);
-    const results = [];
-    // Four artists at a time: each is a few YouTube requests.
-    for (let i = 0; i < list.length; i += 4) {
-      results.push(...(await Promise.all(list.slice(i, i + 4).map((a) => this.#artist(a).catch(() => [])))));
-    }
+    return (await this.look(artists, { limit })).items;
+  }
+
+  /**
+   * New songs of up to 12 [artists], newest first. Known artists are answered
+   * at once; others are looked up in turn for up to [waitMs]. [waiting]: how
+   * many artists have no answer yet (they come with a later request).
+   */
+  async look(artists, { limit = 20, who = null, waitMs = 20_000 } = {}) {
+    const list = artists.filter((a) => a?.name).slice(0, MAX_ARTISTS);
+    let timer;
+    const late = new Promise((r) => (timer = setTimeout(r, waitMs, null)));
+    const results = await Promise.all(list.map((a) => Promise.race([this.#artist(a, who), late])));
+    clearTimeout(timer);
     const now = this.now();
     const seen = new Set();
     const out = [];
     // A cached list may hold songs that have since passed 60 days.
-    for (const it of results.flat().filter((x) => now - x.publishedAt <= MAX_AGE_MS).sort((a, b) => b.publishedAt - a.publishedAt)) {
+    for (const it of results.flat().filter((x) => x && now - x.publishedAt <= MAX_AGE_MS).sort((a, b) => b.publishedAt - a.publishedAt)) {
       const key = norm(it.title);
       if (seen.has(it.videoId) || seen.has(key)) continue;
       seen.add(it.videoId);
       seen.add(key);
       out.push(it);
     }
-    return out.slice(0, limit);
+    return { items: out.slice(0, limit), waiting: results.filter((r) => !r).length };
   }
 
-  #artist(a) {
+  /** The artist's songs; null when they can't be looked up now. */
+  #artist(a, who) {
     const key = a.id || norm(a.name);
     const hit = this.cache.get(key);
     const age = hit ? this.now() - hit.at : Infinity;
-    if (age < CACHE_MS) return Promise.resolve(hit.items);
-    let refresh = this.pending.get(key);
-    if (!refresh) {
-      refresh = this.#find(a)
-        .then((items) => {
-          this.cache.set(key, { at: this.now(), items });
-          if (this.cache.size > 2000) this.cache.delete(this.cache.keys().next().value);
-          this.#saveSoon();
-          return items;
-        })
-        .finally(() => this.pending.delete(key));
-      this.pending.set(key, refresh);
+    if (age < CACHE_MS) return hit.items;
+    const known = age < STALE_MS;
+    let work = this.pending.get(key);
+    if (!work) {
+      if (this.#resting() || this.clock() - (this.failed.get(key) ?? -Infinity) < FAILED_MS || (!known && !this.#mayAsk(who))) return known ? hit.items : null;
+      work = { a, key, waited: false };
+      work.done = new Promise((r) => (work.end = r));
+      this.pending.set(key, work);
     }
     // A list a few hours old is shown at once while the refresh runs.
-    if (age < STALE_MS) {
-      refresh.catch(() => {});
-      return Promise.resolve(hit.items);
+    if (!known) work.waited = true;
+    this.#next();
+    return known ? hit.items : work.done;
+  }
+
+  #resting() {
+    return this.rests.search.resting() || this.rests.songs.resting();
+  }
+
+  #mayAsk(who) {
+    if (!who) return true;
+    const now = this.clock();
+    let p = this.perPerson.get(who);
+    if (!p || now - p.since >= HOUR) {
+      this.perPerson.delete(who);
+      this.perPerson.set(who, (p = { since: now, n: 0 }));
+      if (this.perPerson.size > 5000) this.perPerson.delete(this.perPerson.keys().next().value);
     }
-    return refresh;
+    return ++p.n <= NEW_PER_HOUR;
+  }
+
+  /** Starts the next look-ups: those somebody waits for first, refreshes one by one. */
+  #next() {
+    while (this.active < ARTISTS_AT_ONCE) {
+      const open = [...this.pending.values()].filter((w) => !w.running);
+      const work = open.find((w) => w.waited) ?? (this.active ? null : open[0]);
+      if (!work) return;
+      work.running = true;
+      this.active++;
+      void this.#lookUp(work).then((items) => {
+        this.active--;
+        this.pending.delete(work.key);
+        work.end(items);
+        this.#next();
+      });
+    }
+  }
+
+  async #lookUp({ a, key }) {
+    if (this.#resting()) return null; // refused since it was asked for
+    try {
+      const items = await this.#find(a);
+      this.cache.delete(key); // the newest goes last
+      this.cache.set(key, { at: this.now(), items });
+      if (this.cache.size > MAX_KNOWN) this.cache.delete(this.cache.keys().next().value);
+      this.failed.delete(key);
+      this.#saveSoon();
+      return items;
+    } catch (e) {
+      // A refusal says nothing about the artist: tried again after the rest.
+      if (!/\b(403|429)\b/.test(String(e?.message))) {
+        this.failed.set(key, this.clock());
+        if (this.failed.size > MAX_KNOWN) this.failed.delete(this.failed.keys().next().value);
+      }
+      return null;
+    }
+  }
+
+  /** One question to the source, in its turn. */
+  async #ask(source, fn) {
+    if (this.questions >= QUESTIONS_AT_ONCE) await new Promise((r) => this.askers.push(r));
+    else this.questions++;
+    try {
+      const answer = await fn();
+      this.rests[source].answered();
+      return answer;
+    } catch (e) {
+      this.rests[source].note(e);
+      throw e;
+    } finally {
+      const next = this.askers.shift();
+      if (next) next();
+      else this.questions--;
+    }
   }
 
   #saveSoon() {

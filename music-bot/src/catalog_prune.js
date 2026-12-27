@@ -18,7 +18,7 @@ import { dirname } from "node:path";
 import { PERSIAN_WEIGHT } from "./persian.js";
 
 /** Songs' own rows stay whatever happens: listeners made them. */
-const KEEP_WHOLE = new Set(["plays", "mood_votes", "video_votes", "lyric_timing", "lyrics", "videos", "meta", "backups"]);
+const KEEP_WHOLE = new Set(["plays", "mood_votes", "video_votes", "lyric_timing", "lyrics", "lyric_votes", "lyric_history", "videos", "meta", "backups"]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

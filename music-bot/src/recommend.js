@@ -3,6 +3,7 @@
 // opt-in listening sync files (users/*.jsonl), whose skips, likes and
 // dislikes steer it: a song you skipped or disliked isn't suggested to you,
 // songs most people skip rank lower, and "A, then B skipped" weakens A→B.
+import { runInSteps, runNow } from "./steps.js";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -27,6 +28,12 @@ const parse = (s, fallback = null) => {
 
 const SOUND_FEATURES = ["energy", "danceability", "happy", "sad", "relaxed", "aggressive", "party", "valence", "arousal"];
 
+const LINES_A_STEP = 500;
+// Songs like one song: the best this many, kept this long, for this many songs.
+const KEEP_SIMILAR = 50;
+const SIMILAR_MS = 10 * 60_000;
+const MAX_SIMILAR = 400;
+
 export class Recommender {
   #catalog;
   #usersDir;
@@ -34,7 +41,15 @@ export class Recommender {
   #m = null; // built model, see build()
   #sql = new Map();
 
-  constructor({ catalog, usersDir, now = () => Date.now() }) {
+  #refreshing = null;
+  #similar = new Map(); // seed -> { at, builtAt, list }, see similarTo()
+
+  /**
+   * [background]: an old model answers while a new one is made bit by bit
+   * (see refresh()), so nobody waits for it and other requests go on.
+   */
+  constructor({ catalog, usersDir, now = () => Date.now(), background = false }) {
+    this.background = background;
     this.#catalog = catalog;
     this.#usersDir = usersDir;
     this.#now = now;
@@ -56,7 +71,7 @@ export class Recommender {
    * skipped after two seconds is still a "play" on the server. Other server
    * plays stay (the listener's other devices may not sync).
    */
-  #loadListeners(now) {
+  *#loadListeners(now) {
     const from = now - HISTORY_DAYS * DAY;
     const plays = new Map(); // who -> [{ id, at }] from the catalog
     const events = new Map(); // who -> [{ t, id, at, ctx }] from sync files
@@ -67,9 +82,12 @@ export class Recommender {
       list.push(x);
     };
     // 'peer' rows are copies of plays another server already recorded.
-    for (const r of this.#q(`SELECT video_id, at, uid FROM plays
-      WHERE uid IS NOT NULL AND (source IS NULL OR source != 'peer') AND at >= ? AND at <= ?`).all(from, now)) {
-      push(plays, r.uid, { id: r.video_id, at: r.at });
+    for (let a = from; a <= now; a += 2 * DAY) {
+      for (const r of this.#q(`SELECT video_id, at, uid FROM plays INDEXED BY plays_at
+        WHERE uid IS NOT NULL AND (source IS NULL OR source != 'peer') AND at >= ? AND at <= ?`).all(a, Math.min(now, a + 2 * DAY - 1))) {
+        push(plays, r.uid, { id: r.video_id, at: r.at });
+      }
+      yield;
     }
     const links = parse(this.#read(join(this.#usersDir, "links.json")), {}) || {};
     let files = [];
@@ -83,7 +101,9 @@ export class Recommender {
       if (!text) continue;
       const syncId = f.slice(0, -6);
       const who = typeof links[syncId] === "string" ? links[syncId] : syncId;
+      let lines = 0;
       for (const line of text.split("\n")) {
+        if (++lines % LINES_A_STEP === 0) yield;
         if (!line) continue;
         const e = parse(line);
         if (!e || !FEEDBACK.has(e.t)) continue;
@@ -108,6 +128,7 @@ export class Recommender {
     const origins = {};
     const inc = (map, k) => map.set(k, (map.get(k) ?? 0) + 1);
     for (const who of new Set([...plays.keys(), ...events.keys()])) {
+      yield;
       const ev = (events.get(who) ?? []).sort((a, b) => a.at - b.at);
       // The app reports a song when it ends (or is skipped), the server when
       // it starts: the same listen is a server play up to 15 min before.
@@ -170,7 +191,23 @@ export class Recommender {
   build({ force = false } = {}) {
     const now = this.#now();
     if (!force && this.#m && now - this.#m.builtAt < CACHE_MS) return this.stats();
-    const { listeners, titles, feedback, songFb, badNext, origins } = this.#loadListeners(now);
+    runNow(this.#building(now));
+    return this.stats();
+  }
+
+  /** The same, a few milliseconds at a time. Resolves when the new model is in use. */
+  refresh() {
+    this.#refreshing ??= runInSteps(this.#building(this.#now())).finally(() => (this.#refreshing = null));
+    return this.#refreshing;
+  }
+
+  /** Resolves when there is a model to answer with. */
+  async ready() {
+    if (this.background && !this.#m) await this.refresh().catch(() => undefined); // failed: made at once, as ever
+  }
+
+  *#building(now) {
+    const { listeners, titles, feedback, songFb, badNext, origins } = yield* this.#loadListeners(now);
 
     const co = new Map(); // a -> Map(b -> weighted co-occurrence), kept symmetric
     const n = new Map(); // song -> number of sessions containing it
@@ -196,7 +233,9 @@ export class Recommender {
     for (const list of listeners.values()) {
       let session = [];
       let last = null;
+      let plays = 0;
       for (const p of list) {
+        if (++plays % LINES_A_STEP === 0) yield;
         if (last != null && p.at - last > SESSION_GAP_MS) { flush(session); session = []; }
         session.push(p.id);
         last = p.at;
@@ -208,6 +247,7 @@ export class Recommender {
     const neighbors = new Map();
     let pairs = 0;
     for (const [a, m] of co) {
+      yield;
       const list = [];
       for (const [b, c] of m) list.push({ id: b, sim: c / Math.sqrt(n.get(a) * n.get(b)) });
       list.sort((x, y) => y.sim - x.sim || (x.id < y.id ? -1 : 1));
@@ -218,6 +258,7 @@ export class Recommender {
     // Per-listener recency-weighted play counts.
     const perUser = new Map();
     for (const [who, list] of listeners) {
+      yield;
       const songs = new Map(); // id -> { weight, count, last }
       for (const p of list) {
         const w = Math.pow(0.5, Math.max(0, now - p.at) / DAY / HALF_LIFE_DAYS);
@@ -243,7 +284,6 @@ export class Recommender {
       // plays of everyone in the last 14 days, for popularity
       recent: this.#recentCounts(listeners, now - 14 * DAY),
     };
-    return this.stats();
   }
 
   #recentCounts(listeners, from) {
@@ -255,7 +295,8 @@ export class Recommender {
   }
 
   #model() {
-    this.build();
+    if (!this.background || !this.#m) this.build();
+    else if (this.#now() - this.#m.builtAt >= CACHE_MS) this.refresh().catch((e) => console.error("[recommend] model:", e.message));
     return this.#m;
   }
 
@@ -488,6 +529,21 @@ export class Recommender {
 
   /** Songs like this one: graph edges, co-listening and artist links merged into a 0..1 score. */
   similarTo(videoId, { limit = 20 } = {}) {
+    if (limit > KEEP_SIMILAR) return this.#similarTo(videoId, limit);
+    // Kept for a while: a listener's suggestions ask for the same 15 to 35 songs each time.
+    const { builtAt } = this.#model();
+    const now = this.#now();
+    let hit = this.#similar.get(videoId);
+    this.#similar.delete(videoId);
+    if (!hit || hit.builtAt !== builtAt || now - hit.at >= SIMILAR_MS) hit = { at: now, builtAt, list: this.#similarTo(videoId, KEEP_SIMILAR) };
+    if (this.background) {
+      this.#similar.set(videoId, hit);
+      if (this.#similar.size > MAX_SIMILAR) this.#similar.delete(this.#similar.keys().next().value);
+    }
+    return hit.list.slice(0, limit);
+  }
+
+  #similarTo(videoId, limit) {
     const cands = this.#candidates(videoId);
     // Popular songs (Last.fm listeners, log-scaled) win ties by up to 5%.
     for (const [id, c] of cands) c.score *= this.#skipFactor(id, videoId) * (1 + 0.05 * this.#lfPop(id));
@@ -502,15 +558,16 @@ export class Recommender {
     let top = 0;
     for (const c of cands.values()) top = Math.max(top, c.score);
     const out = [];
-    for (const [id, c] of cands) {
+    for (const [id, c] of cands) out.push({ id, c, score: top > 0 ? c.score / top : 0 });
+    out.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+    return out.slice(0, limit).map(({ id, c, score }) => {
       const meta = this.#meta(id);
-      out.push({
-        videoId: id, title: meta.title, artist: meta.artist, score: top > 0 ? c.score / top : 0,
+      return {
+        videoId: id, title: meta.title, artist: meta.artist, score,
         reasons: [...c.reasons].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t),
         archived: meta.archived,
-      });
-    }
-    return out.sort((a, b) => b.score - a.score || (a.videoId < b.videoId ? -1 : 1)).slice(0, limit);
+      };
+    });
   }
 
   /** One listener's history for "discover": played song ids and their most weighted songs. null when unknown. */
@@ -603,6 +660,38 @@ export class Recommender {
       .map(([id, s]) => ({ videoId: id, title: s.title, weight: s.weight, count: s.count, last: s.last }))
       .sort((a, b) => b.weight - a.weight || (a.videoId < b.videoId ? -1 : 1))
       .slice(0, 15);
+  }
+
+  /** Songs like ones the listener disliked, or keeps skipping: [id, how much their like sink]. */
+  #negatives(fb) {
+    const negatives = [...fb.liked].filter(([, v]) => v === false).map(([id]) => [id, 0.5]);
+    for (const [id, n] of fb.skips) if (n >= 2 && !fb.full.get(id)) negatives.push([id, 0.25]);
+    return negatives.slice(0, 20);
+  }
+
+  /**
+   * Looks up what forUser(uid) needs, one song at a time with other requests
+   * in between; forUser is quick after it.
+   */
+  async prepare(uid, { seedArtists = [] } = {}) {
+    if (!this.background) return;
+    await this.ready();
+    const m = this.#model();
+    const mine = m.perUser.get(uid);
+    const pause = () => new Promise((r) => setImmediate(r));
+    if (!mine?.size) {
+      for (const s of this.#seedsFromArtists((Array.isArray(seedArtists) ? seedArtists : []).slice(0, 12))) {
+        await pause();
+        this.similarTo(s.videoId, { limit: KEEP_SIMILAR });
+      }
+      return;
+    }
+    const fb = m.feedback.get(uid);
+    const ids = [...this.#blendSeeds(mine, this.#now()).map((s) => s.videoId), ...(fb ? this.#negatives(fb).map(([id]) => id) : [])];
+    for (const id of ids) {
+      await pause();
+      this.similarTo(id, { limit: KEEP_SIMILAR });
+    }
   }
 
   /** Per-friend suggestions with reasons. Optional seedArtists for cold start. */
@@ -709,9 +798,7 @@ export class Recommender {
     const fb = m.feedback.get(uid);
     const rejected = (id) => fb?.liked.get(id) === false || ((fb?.skips.get(id) ?? 0) > 0 && !fb?.full.get(id));
     if (fb) {
-      const negatives = [...fb.liked].filter(([, v]) => v === false).map(([id]) => [id, 0.5]);
-      for (const [id, n] of fb.skips) if (n >= 2 && !fb.full.get(id)) negatives.push([id, 0.25]);
-      for (const [neg, strength] of negatives.slice(0, 20)) {
+      for (const [neg, strength] of this.#negatives(fb)) {
         for (const s of this.similarTo(neg, { limit: 30 })) {
           const c = cands.get(s.videoId);
           if (c) c.score *= 1 - strength * s.score;

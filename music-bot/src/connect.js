@@ -12,6 +12,8 @@
 const ONLINE_MS = 45_000; // a device that hasn't polled for this long is gone
 const MAX_WAIT_MS = 20_000;
 const MAX_QUEUED = 50;
+const MAX_QUEUED_CHARS = 1_000_000; // a whole queue moved to the device is one command
+const MAX_DEVICES = 30;
 export const CONNECT_COMMANDS = new Set(["transfer", "handback", "play", "pause", "next", "prev", "seek", "volume", "stop"]);
 
 const str = (v, n) => (typeof v === "string" ? v.trim().slice(0, n) : "");
@@ -85,6 +87,11 @@ export class Connect {
       state: next,
       stateAt: nextAt,
     };
+    if (!before && u.devices.size >= MAX_DEVICES) {
+      const last = [...u.devices.values()].sort((a, b) => a.seen - b.seen)[0];
+      u.devices.delete(last.id);
+      u.queues.delete(last.id);
+    }
     u.devices.set(devId, d);
     // A new device, or a real playing change: the others hear of it.
     if (!before || before.stateAt !== d.stateAt || before.name !== d.name) this.#wake(u);
@@ -116,6 +123,11 @@ export class Connect {
     const q = u.queues.get(target) || [];
     q.push({ seq: ++u.seq, cmd, args: args && typeof args === "object" ? args : {}, from: str(from, 64), at: this.now() });
     if (q.length > MAX_QUEUED) q.splice(0, q.length - MAX_QUEUED);
+    if (q.length > 1) {
+      let chars = 0;
+      const from = q.findLastIndex((c) => (chars += JSON.stringify(c.args).length) > MAX_QUEUED_CHARS);
+      if (from >= 0) q.splice(0, Math.min(from + 1, q.length - 1)); // the newest always stays
+    }
     u.queues.set(target, q);
     this.#wake(u);
     return true;
@@ -126,9 +138,15 @@ export class Connect {
     return Boolean(this.users.get(uid)?.waiters.size);
   }
 
-  /** From the server itself: [cmd] for every device of [uid] online now. How many got it. */
-  push(uid, cmd, args = {}) {
-    const online = this.devices(uid);
+  /** Takes back what no device of [uid] has confirmed yet: every [cmd] whose args [match]. */
+  drop(uid, cmd, match) {
+    const queues = this.users.get(uid)?.queues;
+    for (const [id, q] of queues || []) queues.set(id, q.filter((c) => c.cmd !== cmd || !match(c.args)));
+  }
+
+  /** From the server itself: [cmd] for every device of [uid] online now, but [except]. How many got it. */
+  push(uid, cmd, args = {}, { except = null } = {}) {
+    const online = this.devices(uid, except);
     const u = this.users.get(uid);
     for (const d of online) {
       const q = u.queues.get(d.id) || [];

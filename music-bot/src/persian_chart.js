@@ -696,4 +696,112 @@ export const CHART_IDS = new Set([
   "UC-BpPjcZ6ufR7nurJH5iEYw", // Shabnam Surayo
   "UCOK0EpRAjm02hrthEIEGr4w", // Mahan Esfahani
   "UCXe49r8NAQs5Acm-Bc21f0A", // Aril Brikha
+  "UCAWcAoErq8S0uYOccdsZ8XA", // Seven Band
+  "UCvtBLqkcSGvXLy_00c3y5yg", // Hatam
+  "UCz-vpaT6xVqApoJd23j-61Q", // Alireza Afkari
+  "UCZEzSRhz0lXuiYvD9nxnY-Q", // Bobby Salar
+  "UCa1OG_4W5OfE6uNdLaHKX2A", // HAMED SHAMS
+  "UC8dx7ShIMKYER1u53kgMv5A", // Rahim Yeganeh
+  "UCr933jJ1v9DAHAO_mYYvrww", // Mohammad Motamedi
+  "UCPL6Tt8FjJHf7K3TpoZqGqg", // Batosa
+  "UCEdTyH65Na6JLxScpnfYDcg", // Betti
+  "UCuhh_iRIjQZBlWtv6FI-hjQ", // Aemia
+  "UCpt2lipfQtnrpdXoqgj2_6w", // Hossein Tavakoli
+  "UCrjrhJWXq5eb-TVegUxJS2Q", // Dariu$h
+  "UCNQO0_HF1aqEJ6pNXIfzoMA", // Shan Nash
+  "UCHAYFlqHUC5yRjSpSe-WtzA", // He and his friends
+  "UCUbgO3CwwBHnwvap4m_yiaw", // Thrvshy
+  "UCkEFt6w2_6mtU8ayexekJ8w", // Farhad
+  "UCS7QsQcXkEiKsMesFPL_BIQ", // villainforce
+  "UCwHwgKfrRI_rUWVN0C7aMkg", // villainforce
+  "UCrXq09gy9s_Hkc1K_TiNz-w", // Emma
+  "UC6tlgxzwNw3sPKU5lm51RFg", // Beats by LOR
+  "UCwAxfUBZrXYYygfEUT0pUag", // Aminak
+  "UCHJljYBjswQWlZ4qL7kHupg", // Marcelo
+  "UC9FeX_zpTVZS45_R1-tb17Q", // Marcelo
+  "UCwIriKRFfQMQyX_6pihZR0A", // Marcelo
+  "UCy4LCCMsp7p9x1HaFGfOXYw", // Dalu
+  "UCS5c9NdaBID8zelRHuxw79Q", // Darya Dadvar
+  "UCjWgm6A8x3HbR9G_BjZ2JSg", // RiRi
+  "UCLemK6YCRms8wEkJSSOEJDQ", // Ramtineiem
+  "UCa4h0PkCXVdRBg7Di8_BFUA", // Siberian Giant
+  "UC5aDLu6FfNendSbvZIrNl4g", // Ramin Bahrami
+  "UCvnhI6fcdAtIECdYXIBIZTQ", // benam
+  "UCbEpXH5jYUYVHLdjxP_xYug", // Taham
+  "UCZTRaUdcDtDlVC82A2hFexg", // Shaymo
+  "UCSzAiQTMHGr3XJ_5inmbaxg", // Shaymo
+  "UCWGJIPTJK-KsOq8TQZar7NQ", // Shaymo
+  "UCLDP1HoZaAnsCLyDcDOBung", // sajjadabbariki
+  "UCTURRLOe9cJkbFUQapBMEAA", // paablow
+  "UCYBzQAg1c4-KtflGTPz-sVg", // MoeR
+  "UCXJX0RP-Qq2WMz9ktUtiECA", // R4
+  "UCLSE9aErQ_3D39qDnNVp_dA", // Amirali A2
+  "UCS5BdW6IYhb92876GgOEG2w", // Ahmad Zahir
+  "UCo8JXidHukFHxgu9MnFrxKQ", // Saade
+  "UCDOUe0eDSZSc7n7NHQqLeZg", // CEIJY
+  "UC5SzKXzghDdiXp0O4Y4Lycw", // Dina
+  "UCfCBflyto215IOXJpOCqaDg", // Tina Amy
+  "UC1uMllnPbrdzZWqokKZ8buA", // Hamid Rakhshandeh
+  "UCX2_IzpD1Ku3qHE-nOs3paw", // King Reverse
+  "UC_M7EMNjbtENrSQQuKpkCrg", // Colomb
+  "UC7BEj3ReBHzeuZiINyWseJA", // YOUNGRUDEE
+  "UCqxkZx0W5JN7kWXEkPTV0LA", // Ahood
+  "UCEFjSmure-D6Th5flQ1wo-w", // Ghasem Fazeli
+  "UChK-1R5AOkBszv21TtDkbbA", // Niki Aslani
+  "UCXK9xqOyrzFbu1SA1TPdENw", // Sadra SK
+  "UCHorMMNe5KJb6yBetjW2aIA", // Bezzy
+  "UCEncGBW1Rvv6fhELpDt_BLw", // VLIRZA
+  "UCeI2z2A8NvzRipJSxZPjp8g", // Amirsa
+  "UCyvsgfDFa72fIhRr2Qpcxeg", // Jarshaa
+  "UCREuMbryFRIGC7ekrR0dH4A", // Astrona
+  "UC-y8XVm9u4_O8BdejvMTivQ", // Flex
+  "UCnW-5y_K6KmtQHjKb6ZfdEg", // Naser Sadr
+  "UCqeujCowsRNuGjr72tCMcfA", // Armin Robber
+  "UC3VwmATysu8wCfwGinR_8cw", // Ahdeyeh
+  "UC42-KTM4-Py6-phW0jVi8kQ", // Arlie
+  "UCwyX8MadwqNwL-NQahEGsqg", // Keyvan Baharlou
+  "UCLSka677GtuWteEv4vvGh5g", // Saghar
+  "UCG1IT3aToetl8odbfJMEqHA", // VAYNE
+  "UCoPVB2SseOFhPTjDzTIPMVw", // Tarane
+  "UCkPlagIArHf05Ft5xiggZqw", // Hassan Shojaee
+  "UCf8EUBbQdUcwjG8BSVzhUtg", // Melody
+  "UCyS-zsHmo-AVVvuXCi4sI7A", // Majid Gharibian
+  "UCG_d73zzgoOPbe8pzrWQfIg", // Roohparvar
+  "UCGFMLGC5_PXXS9sijHGTuqg", // V1T3l
+  "UCxImlpsDJ1nnLw3iITdMB-g", // Ali Nazary
+  "UClrofsMFM7pzmsefCnTwXsw", // PaKar
+  "UC2psSVB9awl5qBIXjNEA1Rw", // Morteza Aghili
+  "UCPU1IIfo5tXUgjLP0YeR_BQ", // Ali Kayot
+  "UCuulzMJGBseq_zRSufuzVxQ", // Vayden78
+  "UCRgsmJTr1ExFG-A9TUCq4RA", // Parsha
+  "UCIY-Rc4B3vzD2xmKk2i72cA", // Pendar Kordnavahsi
+  "UClA7UAZdsXuIFq0S1yoJT1w", // Helic
+  "UCmadA_ys2lazZmEBmWWLg_Q", // Rizza
+  "UCWOU7EeMQLfpKjG85fcoB7A", // ParsaCi
+  "UCmfcAA9GjXMhpLAP7IOnNhA", // Hosen
+  "UCodSj26swnf1-yGHyXG2G0A", // Shervin
+  "UCKGHOUJTDrXO8WK0z6Z_nMw", // Shahabee
+  "UC_LhZcJR1TGJJYNa4SSAEOA", // KIARASH
+  "UCv6M8paEtFJXbvMsqKT-OlQ", // Safaee
+  "UCU4Lc9mEbCuvp1RrE8YhNeQ", // Kensiw
+  "UCwI7a79y9sdyfVYH7vts7eQ", // Foulaadii
+  "UCsUSeoi41l_LsEGG5qe4Rrg", // arrhythmi
+  "UCJJEImxgJPaHAC-7SgLFfew", // Iman Ebrahimi
+  "UCYfAoNBI1MgZyIpMkJlPoqA", // Ali Moradi
+  "UC-iXJ5ljgsvNf7S7CDJ37mQ", // Ezhda
+  "UCay4nf4-vpyEvOzLQLaOu7w", // BARG
+  "UCuy8RBtEY_mVP2P0crvT65Q", // Papanox
+  "UCL9G8f7dp6s3lK_v4QBLdxw", // Salir
+  "UC7OoMo2vTWYDWH3mNzJJ5Cg", // TAJERI
+  "UCr3j6e9V0vXgVEtrPu0Ozzw", // Matin Mv
+  "UCd8hsdRd5NCMmooZU8opvZQ", // Karen_Beatz
+  "UCpd7q9qfp5iDIaKhiNTYqYA", // Parham Avash
+  "UCebTBGjZGHkOLY92wAiQpkA", // Reza Farshbaf
+  "UC5ue3kMrAH23wrUHAcrsK6Q", // Siavash Yousefi
+  "UC2SLocPw5x3jNGOhwNyJFfg", // Siavash Yousefi
+  "UC6Sv56cSF484EaZN6r9R3PQ", // Mehran Yardel
+  "UC6AOR_4SAnlucBRXnv25e6A", // Mvparham
+  "UCplmAiazeJjnIgXBVUP03Sw", // Arsha
+  "UCWtar2EIba6GJOJQZ5UOvVg", // HoiZ
+  "UC60-cc9wV8BxV4Xi6Iy9TtA", // Mana Bidgoli
 ]);

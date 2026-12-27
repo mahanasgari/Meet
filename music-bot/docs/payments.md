@@ -61,7 +61,7 @@ restart is needed. The app shows only what the server sends.
       "12": { "list": 4180000, "launch": 1780000, "floor": 1698000 } } }
   },
   "launch":  { "start": "2027-01-10", "months": 3 },
-  "newUser": { "percent": 40 },
+  "newUser": { "percent": 40, "payments": 2 },
   "loyalty": { "on": true }
 }
 ```
@@ -77,20 +77,29 @@ warning once (the owner's launch price wins).
     given, the end is `start + months`. If no start is given, the launch starts
     on the day `PAY_CARD_NUMBER` is first set (stored in `payments.db`).
     `"off": true` turns the launch off.
-  - `new_user`: `percent` off the list price, on the account's first paid order only.
+  - `new_user`: `percent` off the list price on the account's first `payments`
+    payments (1-12; anything else is 2: the first payment and the first
+    renewal). A payment is a paid order of any plan, by card or from the shop
+    site, however many months it buys. Refunded ones stay counted; open,
+    waiting, expired, cancelled and rejected orders and gift codes don't
+    count. A `percent` of 0 turns it off.
   - `code`: a coupon from the dashboard. It takes a percent or a toman amount
     off the list price. It can have a use limit and an end date, and it can be
     limited to some plans or periods. Each account can use a coupon once. A
     use counts when the order is paid; open orders hold their use. A refund
     gives the use back.
   - `loyalty` (price lock): renewing within 3 days after the plan's end keeps
-    the price paid last time for the same plan and period. The lock follows the
+    the price paid last time for the same plan and period. After a payment with
+    the `new_user` discount, the price without that discount is kept instead
+    (the list price, or the launch or kept price they would have paid). The lock follows the
     plan's end through renewals and gift codes. It is lost once the plan has
     lapsed past the grace period.
   - The 12-month period is cheaper through its list price alone.
 - `GET /pay/prices` gives each option as `{months, days, list, price,
   discount, monthly, save}`. `discount` is null or `{kind, until?, code?,
-  percent?, off?}`.
+  percent?, off?}`; `new_user` also has `payment` (which one this would be),
+  `payments` (how many get it) and `then` (the price of the same choice
+  afterwards).
 
 ## How a purchase goes
 
@@ -115,7 +124,8 @@ warning once (the owner's launch price wins).
    buttons, and it shows first in the Payments tab.
    - **Reject** needs a reason, which the listener sees. For 7 days they can
      send another picture for the same order; it keeps its amount that long.
-4. Approval is refused if the order was already paid, cancelled or refunded,
+4. Approval is refused if the order was already paid or refunded, cancelled
+   more than 48 hours ago,
    if the listener sent a newer picture than the one being decided, or if the
    account was deleted. Otherwise:
    - The order turns `paid` with one row update. That update is the lock: an
@@ -130,7 +140,11 @@ warning once (the owner's launch price wins).
 Order states: `open → claimed → paid → refunded`, or `rejected`, `expired`
 or `cancelled`. A transfer that arrives for an expired or cancelled order is
 still approved automatically by the webhook: the money came. A rejected order
-needs the admin. A cancelled order can't be approved by hand: give a gift code.
+needs the admin. A cancelled order still takes a receipt as long as an expired
+one does (2 hours after its 30 minutes), and the admin can approve it by hand
+for 48 hours. If the discount of such an order (a code, the new-member
+price) was used up by other orders meanwhile, the price stays what the payer was
+shown and the admin gets a warning.
 
 ## Receipts
 
@@ -258,6 +272,15 @@ shop's sale `ref`. The shop takes the money itself.
   - Pending invites and links hold a seat.
   - Members follow the owner's end date. A member's own paid time is frozen
     while they are in the family and comes back when they leave or are removed.
+    It also comes back by itself (checked every minute) when the family ends:
+    the owner's account is deleted, the owner has another plan, or the 3 days
+    of grace are over. Within the grace a renewal changes nothing for members.
+    After it, members whose own time started are out of the family and need a
+    new invite (their time is never frozen again without their yes); members
+    without time of their own keep the seat and have Family again at once.
+  - A plan set by hand in the dashboard doesn't delete frozen time: that time
+    starts when the plan set by hand ends (with "Free": at once).
+  - A deleted account's seat and pending invites are free again.
   - Members can't buy or redeem until they leave.
 - **Testers**: the "Give Team and Beta 90 days" button runs once and gives
   every Team or Beta account 90 days of Gift.

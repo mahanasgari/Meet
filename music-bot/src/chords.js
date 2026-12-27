@@ -3,7 +3,7 @@
 // (how much of each of the 12 notes sounds), matched against major and minor
 // triads, then smoothed so a chord only changes when the music clearly does.
 // Good on pop/rap/ballad progressions; jazz chords come out as their triad.
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import { Worker } from "node:worker_threads";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -366,10 +366,10 @@ export function analyze(samples, opts = {}) {
   };
 }
 
-/** Decodes [file] to mono [SR] Hz float samples with ffmpeg. */
-export function decode(file, ffmpegBin = "ffmpeg") {
+/** Decodes [file] to mono [SR] Hz float samples with ffmpeg; [maxSeconds]: no more than that. */
+export function decode(file, ffmpegBin = "ffmpeg", maxSeconds = MAX_SECONDS + 1) {
   return new Promise((resolve, reject) => {
-    const p = spawn(ffmpegBin, ["-loglevel", "error", "-i", file, "-ac", "1", "-ar", String(SR), "-f", "f32le", "-"], {
+    const p = spawn(ffmpegBin, ["-loglevel", "error", "-t", String(maxSeconds), "-i", file, "-ac", "1", "-ar", String(SR), "-f", "f32le", "-"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const parts = [];
@@ -407,30 +407,34 @@ export class ChordStore {
   /** analyze() on a worker thread, so the server keeps answering. */
   #inWorker(samples) {
     if (!this.worker) {
-      this.worker = new Worker(new URL("./chords_worker.js", import.meta.url));
-      this.worker.unref();
-      this.jobs = new Map();
+      const worker = (this.worker = new Worker(new URL("./chords_worker.js", import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 192 } }));
+      worker.unref();
+      const jobs = (this.jobs = new Map()); // of this worker: the next one has its own
       this.seq = 0;
       const failAll = (e) => {
-        for (const { reject } of this.jobs.values()) reject(e);
-        this.jobs.clear();
-        this.worker = null;
+        for (const { reject } of jobs.values()) reject(e);
+        jobs.clear();
+        if (this.worker === worker) this.worker = null;
       };
-      this.worker.on("message", ({ id, result, error }) => {
-        const job = this.jobs.get(id);
-        this.jobs.delete(id);
+      worker.on("message", ({ id, result, error }) => {
+        const job = jobs.get(id);
+        jobs.delete(id);
         if (!job) return;
         if (error) job.reject(new Error(error));
         else job.resolve(result);
+        // Not kept (tens of MB) when no more songs are asked for.
+        clearTimeout(this.idleTimer);
+        this.idleTimer = setTimeout(() => this.jobs.size === 0 && void this.close(), 60_000).unref();
       });
-      this.worker.on("error", failAll);
-      this.worker.on("exit", () => failAll(new Error("chord worker stopped")));
+      worker.on("error", failAll);
+      worker.on("exit", () => failAll(new Error("chord worker stopped")));
     }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       this.jobs.set(id, { resolve, reject });
-      const copy = samples.slice(); // own buffer, handed over without copying again
-      this.worker.postMessage({ id, buffer: copy.buffer }, [copy.buffer]);
+      // Handed over, not copied (decode gives each song its own buffer).
+      const own = samples.byteOffset === 0 && samples.byteLength === samples.buffer.byteLength ? samples : samples.slice();
+      this.worker.postMessage({ id, buffer: own.buffer }, [own.buffer]);
     });
   }
 
@@ -471,7 +475,7 @@ export class ChordStore {
         const t0 = Date.now();
         const samples = await decode(path, this.ffmpegBin);
         if (samples.length > MAX_SECONDS * SR) {
-          console.log(`[chords] ${id}: ${Math.round(samples.length / SR / 60)} min, too long for a chord sheet`);
+          console.log(`[chords] ${id}: over ${MAX_SECONDS / 60} min, too long for a chord sheet`);
           return null;
         }
         const r = { v: VERSION, ...(await this.#inWorker(samples)) };

@@ -40,9 +40,12 @@ export class FriendSongs {
     // The friendship is checked on every read, not only when it was sent.
     const from = "FROM songs s JOIN friends f ON f.uid = s.target AND f.friend = s.sender WHERE s.target = ?";
     this.q = {
-      last: p("SELECT id FROM songs WHERE sender = ? AND target = ? AND song = ? AND at > ?"),
+      last: p("SELECT id, note FROM songs WHERE sender = ? AND target = ? AND song = ? AND at > ? ORDER BY id DESC LIMIT 1"),
+      note: p("UPDATE songs SET note = ? WHERE id = ?"),
+      count: p("SELECT COUNT(*) AS n FROM songs WHERE target = ?"),
       add: p("INSERT INTO songs (sender, target, song, title, artist, d, note, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
-      trim: p("DELETE FROM songs WHERE target = ? AND id <= (SELECT id FROM songs WHERE target = ? ORDER BY id DESC LIMIT 1 OFFSET ?)"),
+      trim: p(`DELETE FROM songs WHERE id = (SELECT MIN(id) FROM songs WHERE target = ? AND sender =
+        (SELECT sender FROM songs WHERE target = ? GROUP BY sender ORDER BY COUNT(*) DESC, MIN(id) LIMIT 1))`),
       list: p(`SELECT s.* ${from} ORDER BY s.id DESC LIMIT ${MAX_KEPT}`),
       unseen: p(`SELECT COUNT(*) AS n ${from} AND s.seen = 0`),
       untold: p(`SELECT s.* ${from} AND s.told = 0 ORDER BY s.id`),
@@ -63,10 +66,17 @@ export class FriendSongs {
     const s = cleanSong(song);
     if (!s) throw new Error("bad_song");
     const now = this.now();
-    if (this.q.last.get(uid, to, s.id, now - SAME_SONG_MS)) return false;
+    const before = this.q.last.get(uid, to, s.id, now - SAME_SONG_MS);
+    if (before) {
+      const said = str(note, MAX_NOTE);
+      if (said && said !== before.note) this.q.note.run(said, before.id); // the same song, now with words
+      return false;
+    }
     if (!this.sending.hit(uid, now)) throw new Error("too_many");
     this.q.add.run(uid, to, s.id, s.title, s.artist, s.d, str(note, MAX_NOTE), now);
-    this.q.trim.run(to, to, MAX_KEPT);
+    // Full: the oldest song of whoever sent the most goes, so one friend
+    // can't push the others' songs out.
+    for (let n = this.q.count.get(to).n; n > MAX_KEPT; n--) this.q.trim.run(to, to);
     return true;
   }
 

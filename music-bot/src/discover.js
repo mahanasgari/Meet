@@ -40,8 +40,7 @@ const newCache = new WeakMap(); // catalog -> Map(key -> {at, items})
 
 export function discoverNew(catalog, opts = {}) {
   if (!catalog?.db) return [];
-  // The query ranks every stored song (13 s on home): the answer is reused for
-  // half an hour. An explicit [now] (tests) bypasses the cache.
+  // The answer is reused for half an hour. An explicit [now] (tests) bypasses the cache.
   if (opts.now !== undefined) return discoverNewUncached(catalog, opts);
   let m = newCache.get(catalog);
   if (!m) newCache.set(catalog, (m = new Map()));
@@ -53,28 +52,52 @@ export function discoverNew(catalog, opts = {}) {
   return items;
 }
 
+const NO_TITLE = new Set(["", "unknown", "untitled", "n/a", "na"]);
+
+/**
+ * Up to [n] stored songs with a title: those with a release date first
+ * (newest release, then newest here), then what was stored since [since].
+ * Read along the indexes, stopping when there are enough: ranking every
+ * stored song in one query took 13 s on home, with the server standing still.
+ */
+function newestRows(db, since, n) {
+  const songOf = db.prepare("SELECT video_id, title, artist, stored_at, status FROM songs WHERE video_id = ?");
+  const good = (r) => r?.title != null && !NO_TITLE.has(r.title.trim().toLowerCase());
+  const rows = [];
+  let day = null; // songs of one release date, sorted before they count
+  let sameDay = [];
+  const flush = () => {
+    sameDay.sort((a, b) => (b.stored_at ?? 0) - (a.stored_at ?? 0));
+    rows.push(...sameDay);
+    sameDay = [];
+  };
+  for (const sp of db.prepare(`SELECT video_id, release_date FROM spotify_tracks
+      WHERE spotify_id IS NOT NULL AND release_date IS NOT NULL AND length(release_date) >= 4
+      ORDER BY release_date DESC`).iterate()) {
+    if (sp.release_date !== day) {
+      flush();
+      if (rows.length >= n) return rows.slice(0, n);
+      day = sp.release_date;
+    }
+    const r = songOf.get(sp.video_id);
+    if (r?.status === "stored" && good(r)) sameDay.push({ ...r, sp_release: sp.release_date });
+  }
+  flush();
+  if (rows.length >= n) return rows.slice(0, n);
+  const dated = db.prepare("SELECT release_date FROM spotify_tracks WHERE video_id = ? AND spotify_id IS NOT NULL");
+  for (const r of db.prepare(`SELECT video_id, title, artist, stored_at FROM songs INDEXED BY songs_stored_at
+      WHERE stored_at >= ? AND status = 'stored' ORDER BY stored_at DESC`).iterate(since)) {
+    if (!good(r)) continue;
+    const date = dated.get(r.video_id)?.release_date ?? null;
+    if (date && String(date).length >= 4) continue; // above already
+    rows.push({ ...r, sp_release: date });
+    if (rows.length >= n) break;
+  }
+  return rows;
+}
+
 function discoverNewUncached(catalog, { limit = 40, lang = null, maxAgeMs = 90 * DAY, now = Date.now() } = {}) {
-  const since = now - maxAgeMs;
-  const rows = catalog.db
-    .prepare(
-      `SELECT s.video_id, s.title, s.artist, s.stored_at,
-              sp.release_date AS sp_release
-       FROM songs s
-       LEFT JOIN spotify_tracks sp ON sp.video_id = s.video_id AND sp.spotify_id IS NOT NULL
-       WHERE s.status = 'stored'
-         AND s.title IS NOT NULL AND TRIM(s.title) != ''
-         AND NOT (LOWER(TRIM(s.title)) IN ('unknown','untitled','n/a','na'))
-         AND (
-           (sp.release_date IS NOT NULL AND length(sp.release_date) >= 4)
-           OR (s.stored_at IS NOT NULL AND s.stored_at >= ?)
-         )
-       ORDER BY
-         CASE WHEN sp.release_date IS NOT NULL THEN 0 ELSE 1 END,
-         COALESCE(sp.release_date, '') DESC,
-         s.stored_at DESC
-       LIMIT ?`,
-    )
-    .all(since, Math.min(Math.max(limit * 3, limit), 200));
+  const rows = newestRows(catalog.db, now - maxAgeMs, Math.min(Math.max(limit * 3, limit), 200));
 
   const out = [];
   const seenArtists = new Map();

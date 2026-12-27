@@ -79,6 +79,8 @@ export class Support {
         chat TEXT NOT NULL, msg INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (chat, msg)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     this.statements = new Map();
+    /** "uid:key" -> message id, of the last messages (in memory). */
+    this.byKey = new Map();
   }
 
   #sql(text) {
@@ -163,10 +165,15 @@ export class Support {
   /**
    * A message from a person: { uid } (the app) or { chat } (the bot).
    * Throws SupportError: empty, too_long, blocked, slow_down, bad_image,
-   * image_too_big.
+   * image_too_big. [key]: the app's random id for the message; the same one
+   * again (its answer got lost) is the message that is already here.
    */
-  fromUser({ uid = null, chat = null, name = "", text = "", image = null, log = null, version = "", platform = "" }) {
+  fromUser({ uid = null, chat = null, name = "", text = "", image = null, log = null, version = "", platform = "", key = "" }) {
     if (!uid && !chat) throw new SupportError("no_identity", 403);
+    const known = uid && typeof key === "string" && /^[a-z0-9]{8,40}$/.test(key) ? `${uid}:${key}` : null;
+    const before = known && this.byKey.get(known);
+    const old = before && this.#get("SELECT thread FROM messages WHERE id = ?", before);
+    if (old) return { thread: this.byId(old.thread), message: this.#messages(old.thread, before - 1, 1_000_000).find((m) => m.id === before) };
     const body = typeof text === "string" ? text.trim() : "";
     if (body.length > MAX_TEXT) throw new SupportError("too_long", 413);
     let type = null;
@@ -199,6 +206,10 @@ export class Support {
     );
     this.#run("UPDATE threads SET unread_admin = unread_admin + 1, updated = ?, name = ? WHERE id = ?", now, clip(name, 80) || row.name, row.id);
     if (image || logText) this.#trimAttachments(row.id);
+    if (known) {
+      this.byKey.set(known, id);
+      if (this.byKey.size > 5000) this.byKey.delete(this.byKey.keys().next().value);
+    }
     const thread = this.byId(row.id);
     const message = this.#messages(row.id, id - 1, 1)[0];
     try {

@@ -6,9 +6,11 @@
 // Exactly one discount applies to an order: the best one for the buyer.
 // Never below the period's floor price, never above its list price.
 //   launch    everyone, between launch.start and launch.end
-//   new_user  the account's first paid order only (percent off list)
+//   new_user  percent off list on the account's first payments (newUser.payments:
+//             2, so the first one and the first renewal); never kept after them
 //   code      a coupon the admin made (percent or toman off; checked by the caller)
-//   loyalty   renewing within grace keeps the price paid last time (price lock)
+//   loyalty   renewing within grace keeps the price of last time (price lock),
+//             without its new_user discount
 // The 12-month period is cheaper by its list price alone.
 import { readFileSync } from "node:fs";
 
@@ -35,7 +37,8 @@ export const DEFAULT_PRICES = {
   },
   // start null: the launch starts the day payments first go on (kept in payments.db).
   launch: { start: null, end: null, months: 3 },
-  newUser: { percent: 40 },
+  // payments: how many of an account's payments get it (1-12).
+  newUser: { percent: 40, payments: 2 },
   loyalty: { on: true },
   round: 1000,
 };
@@ -93,12 +96,13 @@ export function parsePrices(config = {}, log = null) {
     months: posInt(c.launch?.months) ?? DEFAULT_PRICES.launch.months,
     off: c.launch?.off === true,
   };
+  const payments = posInt(c.newUser?.payments);
   const pct = Number(c.newUser?.percent ?? DEFAULT_PRICES.newUser.percent);
   return {
     currency: "IRT",
     plans,
     launch,
-    newUser: { percent: Number.isFinite(pct) && pct > 0 && pct < 100 ? pct : 0 },
+    newUser: { percent: Number.isFinite(pct) && pct > 0 && pct < 100 ? pct : 0, payments: payments && payments <= 12 ? payments : DEFAULT_PRICES.newUser.payments },
     loyalty: { on: c.loyalty?.on !== false },
     round: posInt(c.round) ?? DEFAULT_PRICES.round,
   };
@@ -132,22 +136,30 @@ const roundTo = (v, step) => Math.round(v / step) * step;
 
 /**
  * The price [plan]/[months] costs one buyer, with the single best discount.
- * [ctx]: { now, wentLive, firstOrder (no paid order yet), coupon (a checked
- * coupon row or null), lock ({ price, until } or null), graceMs }.
+ * [ctx]: { now, wentLive, paidOrders (how many the account has paid; null:
+ * nobody in particular), coupon (a checked coupon row or null), lock
+ * ({ price, until } or null), graceMs }.
  * Returns { plan, months, days, list, floor, price, discount } where discount
- * is null or { kind, until?, code?, percent?, off? }.
+ * is null or { kind, until?, code?, percent?, off? }; new_user also has
+ * payment (which one this is), payments (how many get it) and then: the price
+ * without it, kept for who goes on renewing in time.
  */
 export function quote(prices, plan, months, ctx = {}) {
   const p = prices.plans[plan]?.periods[months];
   if (!p) throw new Error("bad_plan");
   const now = ctx.now ?? Date.now();
+  const within = (price) => Math.min(p.list, Math.max(p.floor, price));
   const offers = [];
   const win = launchWindow(prices, ctx.wentLive ?? null);
   if (win && p.launch && now >= win.start && now < win.end) {
     offers.push({ price: p.launch, d: { kind: "launch", until: new Date(win.end).toISOString() } });
   }
-  if (ctx.firstOrder && prices.newUser.percent > 0) {
-    offers.push({ price: roundTo(p.list * (1 - prices.newUser.percent / 100), prices.round), d: { kind: "new_user", percent: prices.newUser.percent } });
+  const lock = prices.loyalty.on && ctx.lock && now <= ctx.lock.until + (ctx.graceMs ?? 3 * DAY) ? ctx.lock : null;
+  const { percent, payments } = prices.newUser;
+  if (percent > 0 && ctx.paidOrders != null && ctx.paidOrders < payments) {
+    const then = prices.loyalty.on ? Math.min(p.list, ...[...offers, ...(lock ? [lock] : [])].map((o) => within(o.price))) : p.list;
+    const price = roundTo(p.list * (1 - percent / 100), prices.round);
+    if (within(price) < then) offers.push({ price, d: { kind: "new_user", percent, payment: ctx.paidOrders + 1, payments, then } });
   }
   const c = ctx.coupon;
   if (c) {
@@ -157,13 +169,10 @@ export function quote(prices, plan, months, ctx = {}) {
       d: { kind: "code", code: c.code, ...(c.percent ? { percent: c.percent } : { off: c.amount_off }), ...(c.expires_at ? { until: new Date(c.expires_at).toISOString() } : {}) },
     });
   }
-  const lock = ctx.lock;
-  if (prices.loyalty.on && lock && now <= lock.until + (ctx.graceMs ?? 3 * DAY)) {
-    offers.push({ price: lock.price, d: { kind: "loyalty" } });
-  }
+  if (lock) offers.push({ price: lock.price, d: { kind: "loyalty" } });
   let best = null;
   for (const o of offers) {
-    const price = Math.min(p.list, Math.max(p.floor, o.price));
+    const price = within(o.price);
     if (price < p.list && (!best || price < best.price)) best = { price, discount: o.d };
   }
   return {

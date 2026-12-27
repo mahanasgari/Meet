@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

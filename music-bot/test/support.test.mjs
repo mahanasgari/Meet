@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_IMAGE, Support, imageType } from "../src/support.js";
 import { handleSupport, handleSupportAdmin } from "../src/support_routes.js";
 import { SupportBot } from "../src/support_bot.js";
 import { TelegramBot, escClip, supportText } from "../src/telegram_bot.js";
+import { renderDownloadPage } from "../src/download_page.js";
 import { FAQ, renderFaq } from "../src/faq.js";
 import { isHomeOnlyPath } from "../src/home_routes.js";
 import { KNOWN_FLAGS } from "../src/feature_flags.js";
@@ -303,4 +305,50 @@ test("bot: nothing is downloaded for the blocked or the limited; a lost picture 
 test("support.db is in the home backup", () => {
   const script = readFileSync(new URL("../../deploy/home-backup/mp-home-backup.sh", import.meta.url), "utf8");
   assert.match(script, /^for f in [^\n]* support[ ;]/m);
+});
+
+test("the same message sent again (its answer was lost) is one message", async () => {
+  const seen = [];
+  const s = make({ onUserMessage: (t, m) => seen.push(m.text), perHour: 2 });
+  const send = (o) => s.fromUser({ uid: UID, text: "No sound", key: "abcdefgh12345678", ...o }).message.id;
+  const first = send();
+  assert.equal(send(), first);
+  assert.notEqual(s.fromUser({ uid: "bbbbbbbbbbbb", text: "No sound", key: "abcdefgh12345678" }).message.id, first);
+  const second = send({ key: "zzzzzzzz12345678" }); // said twice on purpose
+  assert.notEqual(second, first);
+  assert.equal(send(), first); // also when no more may be sent now
+  assert.equal(code(() => s.fromUser({ uid: UID, text: "hi" })), "slow_down");
+  assert.equal(seen.length, 3);
+  assert.equal(s.userView(UID).messages.length, 2);
+});
+
+test("a screenshot is kept without the camera's details", async () => {
+  const seg = (m, body) => Buffer.concat([Buffer.from([0xff, m, 0, body.length + 2]), body]);
+  const size = Buffer.from([8, 0x05, 0xa0, 0x02, 0x80, 1, 1, 0x11, 0]); // 1440 x 640
+  const photo = Buffer.concat([
+    Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from("JFIF\0aaaaaaa")), seg(0xe1, Buffer.from("Exif\0\0GPS 35.7 51.4")),
+    seg(0xc0, size), seg(0xda, Buffer.from([1, 1, 0, 0, 63, 0])), Buffer.alloc(80, 7), Buffer.from([0xff, 0xd9]),
+  ]);
+  const s = make();
+  const post = async (image) => {
+    const out = {};
+    await handleSupport({
+      req: { method: "POST" }, res: {}, url: new URL("http://x/support/messages"), support: s, uid: UID, enabled: () => true, name: () => "@ali",
+      readBody: async () => ({ text: "look", image: image.toString("base64") }), sendJson: (_, status, body) => Object.assign(out, { status, body }),
+    });
+    return out;
+  };
+  const kept = s.image((await post(photo)).body.message.id, { uid: UID }).data;
+  assert.ok(photo.includes("GPS") && !kept.includes("GPS"));
+  assert.ok(kept.includes("JFIF") && kept.includes(Buffer.alloc(80, 7)));
+  // A picture we can't take apart still arrives, as it is.
+  assert.equal((await post(jpeg())).status, 200);
+});
+
+test("updating is told as it is on each platform", () => {
+  const html = renderFaq();
+  assert.ok(!html.includes("updates itself"));
+  assert.match(html, /the app tells you when there is a new version\. Tap Update\./);
+  assert.match(html, /web app opens the newest version by itself/);
+  assert.ok(!renderDownloadPage(null).includes("updates itself"));
 });

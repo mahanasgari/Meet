@@ -4,7 +4,7 @@
 // new binary must report the expected version before it replaces the old,
 // and match the release's published SHA2-256SUMS (a damaged or swapped
 // download is never run: the version check runs the file).
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

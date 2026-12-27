@@ -5,20 +5,19 @@
  * State is in-memory only. Failures here must not affect the Meet web app.
  */
 
-import { Worker } from "node:worker_threads";
 import http from "node:http";
-import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, renameSync, rmSync, readFileSync, mkdirSync, appendFileSync, statSync, createReadStream, readdirSync, statfsSync, existsSync, createWriteStream } from "node:fs";
 import { cpus, freemem, loadavg, tmpdir, totalmem, uptime as osUptime } from "node:os";
 import { join as joinPath } from "node:path";
 import { randomBytes, randomInt } from "node:crypto";
-import { createGzip, gzipSync, gunzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { createGzip, gunzip, gzip, gunzipSync } from "node:zlib";
 import { AccessToken } from "livekit-server-sdk";
-import { buildWeeklyChart } from "./charts.js";
+import { weeklyChart } from "./charts.js";
 import { discoverNew } from "./discover.js";
 import { persianNewItems } from "./fa_new.js";
 import { clientIpStatus, configureClientIp, isUnknown } from "./client_ip.js";
-import { clientIp, corsAndPackedHeaders, extractBearerOrHeader } from "./http_common.js";
+import { DONT_COUNT, clientIp, corsAndPackedHeaders, extractBearerOrHeader, notCounted } from "./http_common.js";
 import { archivedAnswer, discoverParams, lyricsSongBody, moodSongsAnswer, recommendAnswer, recommendSimilarAnswer, songInfoAnswer, songMetaWithIsrc, trendingAnswer } from "./catalog_reads.js";
 import { ArtistFaces, boardItems } from "./onboarding.js";
 import { audioFormat } from "./quality.js";
@@ -38,7 +37,10 @@ import { handleSupport, handleSupportAdmin } from "./support_routes.js";
 import { SupportBot } from "./support_bot.js";
 import { renderFaq } from "./faq.js";
 import { INSTALL_PATH, renderInstall } from "./install_page.js";
-import { Archive, HomeLink, handleHomeRoute, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
+import { ASK, BACKGROUND, PLAY, downloaders, killTree, runDownloader, spawn } from "./child.js";
+import { heavyJobs } from "./heavy_jobs.js";
+import { SizedMap, cacheBytes, memoryLimitMb, systemKills } from "./memory.js";
+import { Archive, HomeLink, handleHomeRoute, isClear, isGone, songCaption, songInfoFromYtdlp, videoIdFromUrl } from "./archive.js";
 import { Catalog } from "./catalog.js";
 import { ChangeFeed, encodeRows, parsePeers, pullOnce, syncPositions } from "./catalog_sync.js";
 import { BlockList, NO_BLOCKS, contentIds, handleBlockedAdmin, handleBlockedSync, playableUrl, pullBlocked, telegramBlock, telegramUnblock } from "./blocked_songs.js";
@@ -49,13 +51,14 @@ import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { FeatureFlags, describeFlag, handleFeatureRoutes, telegramFeature } from "./feature_flags.js";
 import { Promos, handlePromoRoutes } from "./promos.js";
 import { limitsFor, updateFor } from "./app_channels.js";
-import { leaveSeat, refusal, restoreSeats, sit } from "./jam_seats.js";
+import { guestsOf, isOut, leaveSeat, putOut, refusal, restoreSeats, sit, vacate } from "./jam_seats.js";
 import { ProfilePhotos } from "./profile_photos.js";
 import { StoreReads } from "./store_reads.js";
 import { SongGraph } from "./song_graph.js";
 import { PersianDeepCrawler } from "./persian_deep.js";
 import { artistSongsPlaylist, interestFor, listedSongIds, playlistIds } from "./interest.js";
 import { Recommender } from "./recommend.js";
+import { Repeats, deviceNumber } from "./repeats.js";
 import { RecommenderV2, chooseRecommender } from "./recommend_v2.js";
 import { RecBuilder } from "./rec_neighbors.js";
 import { weightsFromEnv, ytWeightFromEnv } from "./rec_signals.js";
@@ -63,10 +66,11 @@ import { LastfmClient, LastfmEnricher } from "./lastfm.js";
 import { MusicBrainzClient, ListenBrainzClient, MusicBrainzEnricher } from "./musicbrainz.js";
 import { HISTORY_COLL, PlayHistory } from "./play_history.js";
 import { songLanguages } from "./persian.js";
-import { hostOnly, hostSeen, locate, mayControl, publicTrack, stamp, vote } from "./jam_room.js";
+import { forget as forgetInRoom, hostOnly, hostSeen, locate, mayControl, publicTrack, seen, stamp, talk, trackFor, vote } from "./jam_room.js";
 import { Connect, cleanState } from "./connect.js";
 import { SongLinks, renderSongPage, expiredPage, assetLinks, fingerprint } from "./song_links.js";
 import { Releases, YT_NEWEST_PARAMS } from "./releases.js";
+import { Rest } from "./rest.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
@@ -78,12 +82,13 @@ import { DeviceSessions, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
 import { ServerAuth, outgoingServerToken, serverCaller } from "./server_keys.js";
 import { imgProxyAllowed, imgProxyType, isPublicHttpUrl } from "./url_guard.js";
-import { GoogleVerifier, exchangeDesktopCode } from "./google_auth.js";
+import { GoogleVerifier, desktopGoogleOn, exchangeDesktopCode } from "./google_auth.js";
+import { GoogleLink } from "./google_link.js";
 import { DAILY_SIGNUP_CAP, SignupPow, SignupStore, googleSignIn, passwordSignUp, pendingLogin, pollSignup } from "./signups.js";
 import { LaunchCodes, PLACE_KEEP_MS } from "./launch_codes.js";
 import { signupLimits } from "./signup_limits.js";
 import { CODE_ROUTES, VerifyService } from "./verify_codes.js";
-import { PublicPlaylists, EXPLORE_TAGS, isPublicId } from "./public_playlists.js";
+import { PublicPlaylists, EXPLORE_TAGS, MAX_TRACKS, isPublicId } from "./public_playlists.js";
 import { isHomeOnlyPath, isReceiptUpload, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
 import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
@@ -98,6 +103,7 @@ import { Payments } from "./payments.js";
 import { loadPrices } from "./pay_prices.js";
 import { handlePay, handlePayAdmin } from "./pay_routes.js";
 import { resolveLink } from "./link_resolve.js";
+import { VOTES as LYRIC_VOTES } from "./lyric_votes.js";
 import { ytCaptions, ytmLyrics } from "./lyrics_extra.js";
 import { PlatformPlaylists } from "./platform_playlists.js";
 import { taxonomyJson } from "./explore_taxonomy.js";
@@ -132,6 +138,7 @@ import {
   describeInvites,
   linkCode,
   renderInvitePage,
+  normalizeCode,
 } from "./invites.js";
 import {
   AudioFrame,
@@ -271,6 +278,8 @@ const pollIpLimiter = new RateLimiter(LIMITS.pollPerIp, TEN_MIN);
 const codeLimiter = new RateLimiter(LIMITS.codeRoutes, TEN_MIN);
 // What a signed-in account may do to itself (password, deletion, invites), per account.
 const accountLimiter = new RateLimiter(10, TEN_MIN);
+const repeats = new Repeats(); // answers of one-time calls, for a repeat
+const redeems = new Repeats({ keepMs: 30 * 60_000 }); // one-time invite codes: whose place it became
 const friendPageLimiter = new RateLimiter(120, 10 * 60_000);
 const roomPageLimiter = new RateLimiter(120, 10 * 60_000);
 // Changing the username: availability checks while typing, and the change.
@@ -371,21 +380,11 @@ setInterval(ytdlpSelfUpdate, 6 * 3600_000).unref();
 const YT_TEST_URL = process.env.YT_TEST_URL || "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 function ytSelfTest() {
   const t0 = Date.now();
-  const c = spawn(
-    YTDLP_BIN,
-    ["-f", "bestaudio/best", "--no-playlist", "--no-warnings", "--get-url", ...ytdlpNetArgs(), ...ytdlpCookieArgs(), YT_TEST_URL],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let out = "";
-  let err = "";
-  c.stdout.on("data", (d) => (out += d));
-  c.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
-  const timer = setTimeout(() => killChild(c), 90_000);
-  c.on("error", () => undefined);
-  c.on("close", (code) => {
-    clearTimeout(timer);
-    const ok = code === 0 && out.trim().startsWith("http");
-    metrics.ytTest(ok, Date.now() - t0, ok ? "" : err.trim().split("\n").pop() || `exit ${code}`);
+  const args = ["-f", "bestaudio/best", "--no-playlist", "--no-warnings", "--get-url", ...ytdlpNetArgs(), ...ytdlpCookieArgs(), YT_TEST_URL];
+  void runDownloader(YTDLP_BIN, args, { level: BACKGROUND, waitMs: 5 * 60_000, timeoutMs: 90_000 }).then(({ code, stdout, stderr, error }) => {
+    if (error?.status === 503) return; // listeners needed the place: next time
+    const ok = code === 0 && stdout.trim().startsWith("http");
+    metrics.ytTest(ok, Date.now() - t0, ok ? "" : stderr.trim().split("\n").pop() || `exit ${code}`);
   });
 }
 if (SERVER_TOKEN) {
@@ -774,7 +773,8 @@ function snapshotCatalog() {
     return;
   }
   snapshotting = true;
-  const w = new Worker(
+  const t = Date.now();
+  heavyJobs.run("catalog snapshot",
     `const { workerData: d } = process.getBuiltinModule("node:worker_threads");
      const { rmSync } = process.getBuiltinModule("node:fs");
      const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
@@ -787,15 +787,13 @@ function snapshotCatalog() {
      db.close();
      // A journal left by an interrupted run would be taken for this file's.
      rmSync(d.out + "-journal", { force: true });
-     renameSync(tmp, d.out); // a peer downloading the old one keeps reading it`,
-    { eval: true, workerData: { src, out } },
-  );
-  const t = Date.now();
-  w.on("error", (e) => console.error("[archive] snapshot:", e.message));
-  w.on("exit", () => {
-    snapshotting = false;
-    console.log(`[archive] catalog snapshot in ${Math.round((Date.now() - t) / 1000)} s`);
-  });
+     renameSync(tmp, d.out); // a peer downloading the old one keeps reading it
+     process.getBuiltinModule("node:worker_threads").parentPort.postMessage({ ok: true });`,
+    { eval: true, workerData: { src, out }, heapMb: 32, needMb: 60 },
+  )
+    .then(() => console.log(`[archive] catalog snapshot in ${Math.round((Date.now() - t) / 1000)} s`))
+    .catch((e) => console.error("[archive] snapshot:", e.message))
+    .finally(() => (snapshotting = false));
 }
 
 // Small shared records (invites, accounts, shared playlist codes, song links)
@@ -836,6 +834,16 @@ if (catalogFeed) {
     }
   }, 5000).unref();
   setInterval(() => catalogFeed.prune(), 3600_000).unref();
+}
+if (catalog) {
+  // Votes on shared lyrics, and who made a change, are kept for a limited time.
+  setInterval(() => {
+    try {
+      catalog.lyricVotes.prune();
+    } catch (e) {
+      console.error("[lyrics] prune:", e.message);
+    }
+  }, 6 * 3600_000).unref();
 }
 setInterval(() => {
   for (const [name, { feed }] of smallFeeds) {
@@ -973,24 +981,15 @@ if (catalog) {
 
   // Songs archived before type/quality were recorded: read their metadata
   // again (no download) and refresh the catalog and the channel caption.
-  const metaOnly = (id) =>
-    new Promise((resolve) => {
-      const c = spawn(YTDLP_BIN, ["-J", "--skip-download", "--no-playlist", "--no-warnings", "-f", "bestaudio[ext=m4a]/bestaudio", ...ytdlpNetArgs(), ...ytdlpCookieArgs(), `https://www.youtube.com/watch?v=${id}`], {
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      let out = "";
-      const t = setTimeout(() => killChild(c), 60_000);
-      c.stdout.on("data", (d) => (out += d));
-      c.on("error", () => resolve(null));
-      c.on("close", () => {
-        clearTimeout(t);
-        try {
-          resolve(JSON.parse(out));
-        } catch {
-          resolve(null);
-        }
-      });
-    });
+  const metaOnly = async (id) => {
+    const args = ["-J", "--skip-download", "--no-playlist", "--no-warnings", "-f", "bestaudio[ext=m4a]/bestaudio", ...ytdlpNetArgs(), ...ytdlpCookieArgs(), `https://www.youtube.com/watch?v=${id}`];
+    const { stdout } = await runDownloader(YTDLP_BIN, args, { level: BACKGROUND, waitMs: 10 * 60_000, timeoutMs: 60_000 });
+    try {
+      return JSON.parse(stdout);
+    } catch {
+      return null;
+    }
+  };
   let backfilling = false;
   const backfill = async () => {
     if (backfilling || archive?.cooling() || !catalog.missingMeta) return;
@@ -1291,10 +1290,11 @@ if (catalog) {
   if (process.env.PERSIAN_FIRST !== "0") {
     const persianPass = () => {
       const t = Date.now();
-      const w = new Worker(new URL("./persian_worker.js", import.meta.url), {
+      heavyJobs.run("persian artists", new URL("./persian_worker.js", import.meta.url), {
         workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
-      });
-      w.once("message", async (m) => {
+        heapMb: 256,
+        needMb: 160,
+      }).then(async (m) => {
         if (!m.ok) return console.error("[persian]", m.error);
         try {
           catalog.setPersianArtists(m.list);
@@ -1312,8 +1312,7 @@ if (catalog) {
         } catch (e) {
           console.error("[persian]", e.message);
         }
-      });
-      w.once("error", (e) => console.error("[persian]", e.message));
+      }).catch((e) => console.error("[persian]", e.message));
     };
     // It reads the whole catalog (~9 min of heavy disk reads that slow the
     // server's own queries): daily at a quiet hour (PERSIAN_HOUR_UTC, default
@@ -1346,19 +1345,9 @@ if (syncDb) {
     console.warn("[browse] saved tiles unreadable:", e.message);
   }
 }
-/** The container's memory limit in MB (cgroup v2 / v1), or null. */
-function memoryLimitMb() {
-  for (const f of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
-    try {
-      const v = Number(readFileSync(f, "utf8").trim());
-      if (Number.isFinite(v) && v > 0 && v < 2 ** 50) return Math.round(v / 1048576);
-    } catch {}
-  }
-  return null;
-}
-// The build needs ~350 MB on top of the server: a smaller container (Turkey,
-// 350 MB) takes home's tiles instead, daily.
-const SONG_BROWSE_LOCAL = process.env.SONG_BROWSE !== "0" && (memoryLimitMb() ?? 4096) >= (Number(process.env.SONG_BROWSE_MIN_MB) || 512);
+// The build needs ~350 MB on top of the server: home does it, mirrors take
+// home's tiles.
+const SONG_BROWSE_LOCAL = !HOME_URL && process.env.SONG_BROWSE !== "0" && (memoryLimitMb() ?? 4096) >= (Number(process.env.SONG_BROWSE_MIN_MB) || 512);
 if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL) {
   const fetchHome = async () => {
     try {
@@ -1385,13 +1374,12 @@ if (syncDb && SONG_BROWSE_LOCAL) {
   const build = () => {
     if (running) return;
     running = true;
-    const w = new Worker(new URL("./song_browse_worker.js", import.meta.url), {
+    heavyJobs.run("browse tiles", new URL("./song_browse_worker.js", import.meta.url), {
       workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
-      // Mirrors have ~600 MB free: never let the build crowd the server out.
-      resourceLimits: { maxOldGenerationSizeMb: Number(process.env.SONG_BROWSE_HEAP_MB) || 384 },
-    });
-    w.once("message", (m) => {
-      running = false;
+      // Never let the build crowd the server out.
+      heapMb: Number(process.env.SONG_BROWSE_HEAP_MB) || 384,
+      needMb: 300,
+    }).then((m) => {
       if (!m.ok) return console.error("[browse]", m.error);
       songBrowse = m.built;
       songBrowseCache.clear();
@@ -1401,12 +1389,7 @@ if (syncDb && SONG_BROWSE_LOCAL) {
         console.warn("[browse] couldn't save:", e.message);
       }
       console.log(`[browse] ${Object.keys(m.built.tiles).length} tiles from ${m.songs} songs (load ${Math.round(m.loadMs / 1000)} s, build ${Math.round(m.buildMs / 1000)} s)`);
-    });
-    w.once("error", (e) => {
-      running = false;
-      console.error("[browse]", e.message);
-    });
-    w.once("exit", () => (running = false));
+    }).catch((e) => console.error("[browse]", e.message)).finally(() => (running = false));
   };
   // Right after start only when there's nothing (or it's over 2 days old).
   if (!songBrowse || Date.now() - (songBrowse.builtAt || 0) > 2 * 864e5) {
@@ -1436,24 +1419,18 @@ if (catalog && !HOME_URL) {
   const buildFaNew = () => {
     if (running) return;
     running = true;
-    const w = new Worker(new URL("./fa_new_worker.js", import.meta.url), {
+    heavyJobs.run("new Persian songs", new URL("./fa_new_worker.js", import.meta.url), {
       workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
-      resourceLimits: { maxOldGenerationSizeMb: 192 },
-    });
-    w.once("message", (m) => {
-      running = false;
+      heapMb: 192,
+      needMb: 150,
+    }).then((m) => {
       if (!m.ok) return console.error("[fa-new]", m.error);
       faNew = { at: Date.now(), list: m.list };
       try {
         writeFileSync(FA_NEW_FILE, JSON.stringify(faNew));
       } catch {}
       console.log(`[fa-new] ${m.list.length} new Persian songs (${Math.round(m.ms / 1000)} s)`);
-    });
-    w.once("error", (e) => {
-      running = false;
-      console.error("[fa-new]", e.message);
-    });
-    w.once("exit", () => (running = false));
+    }).catch((e) => console.error("[fa-new]", e.message)).finally(() => (running = false));
   };
   if (!faNew || Date.now() - faNew.at > 6 * 3600_000) setTimeout(buildFaNew, 90_000).unref();
   setInterval(buildFaNew, 6 * 3600_000).unref();
@@ -1677,7 +1654,12 @@ const safety = new AccountSafety({
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["friends", (uid) => friends?.removeAll(uid)],
     ["friends now", (uid) => friendsNow.removeAll(uid)],
+    ["rooms", (uid) => {
+      for (const s of jamSessions.values()) forgetInRoom(s, uid);
+      saveJamSoon();
+    }],
     ["support", (uid) => support?.removeAll(uid)],
+    ["lyric votes", (uid) => catalog?.lyricVotes.forget(uid)],
     ["usage", (uid) => {
       delete usage.data[uid];
       usage.dirty = true;
@@ -1685,6 +1667,15 @@ const safety = new AccountSafety({
     }],
   ],
 });
+const googleLink = new GoogleLink({
+  accounts, safety, repeats, verifier: googleVerifier,
+  stillIn: (session) => !isBlocked(session.uid) &&
+    !((session.sid || session.legacy) && revocations.isRevoked(session, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) })),
+});
+if (accounts && !HOME_URL) {
+  setTimeout(() => void safety.finishDeletions(), 60_000).unref(); // one a restart cut off
+  setInterval(() => void safety.finishDeletions(), 10 * 60_000).unref();
+}
 // Paid plans by card-to-card transfer (home only, own database, never
 // synced to mirrors). Card and keys only from the environment; prices from
 // pay_prices.json (docs/payments.md).
@@ -1715,9 +1706,24 @@ if (payments) {
       console.error("[pay] tick:", e.message);
     }
   }, 60_000).unref();
+  try {
+    payments.settleFamilies(); // whatever ended while the server was off
+  } catch (e) {
+    console.error("[pay] families:", e.message);
+  }
   // Prices change with the file (checked every 5 minutes; no restart needed).
   setInterval(() => (payPrices = loadPrices(PAY_PRICES_FILE)), 5 * 60_000).unref();
   console.log(`[pay] payments ${payments.on ? "on" : "off (no card: add one in the dashboard)"}; auto-approve ${process.env.PAY_APPROVE_KEY ? "on" : "off"}`);
+}
+// Payments off: families still end on time.
+if (accounts && !HOME_URL && !payments) {
+  setInterval(() => {
+    try {
+      accounts.settleFamilies();
+    } catch (e) {
+      console.error("[accounts] families:", e.message);
+    }
+  }, 60_000).unref();
 }
 // SMS / email codes, sent by the relay on the Iran server (verify_codes.js).
 const verify = accounts && !HOME_URL
@@ -1739,7 +1745,9 @@ const platformPlaylists =
       })
     : null;
 platformPlaylists?.start();
-const recommender = catalog ? new Recommender({ catalog, usersDir: joinPath(SHARES, "users") }) : null;
+const recommender = catalog ? new Recommender({ catalog, usersDir: joinPath(SHARES, "users"), background: true }) : null;
+// The listening model is ready before the first listener asks.
+if (recommender) setTimeout(() => recommender.refresh().catch((e) => console.error("[recommend] model:", e.message)), 5_000).unref();
 // Recommender v2 (recommend_v2.js: our own signals first, YouTube's related
 // lists second). Always made, so /admin/api/recommend/explain can compare;
 // the app's routes use it only with RECOMMENDER=v2 (default v1).
@@ -1886,19 +1894,18 @@ if (recommender) {
       // Up next of every archived song: what autoplay picks after them. A
       // scan of every "next" edge (up to 100 s), so it runs on a worker
       // thread with its own read-only connection, not on the server's.
-      const upNext = await new Promise((resolve) => {
-        const w = new Worker(new URL("./heavy_query_worker.js", import.meta.url), {
+      const upNext = await heavyJobs.run("graph seed", new URL("./heavy_query_worker.js", import.meta.url), {
           workerData: {
             file: joinPath(SHARES, "catalog", "catalog.db"),
             sql: `SELECT r.related_id id FROM related r LEFT JOIN songs s ON s.video_id=r.related_id
               WHERE r.kind='next' AND r.rank < 5 AND s.video_id IS NULL
               GROUP BY r.related_id ORDER BY COUNT(*) DESC LIMIT 300`,
           },
-          resourceLimits: { maxOldGenerationSizeMb: 128 },
-        });
-        w.once("message", (m) => resolve(m.ok ? m.rows : (console.error("[archive] graph seed:", m.error), [])));
-        w.once("error", (e) => (console.error("[archive] graph seed:", e.message), resolve([])));
-      });
+          heapMb: 128,
+          needMb: 80,
+        })
+        .then((m) => (m.ok ? m.rows : (console.error("[archive] graph seed:", m.error), [])))
+        .catch((e) => (console.error("[archive] graph seed:", e.message), []));
       for (const { id } of upNext) want.add(id);
       const ids = [...want].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 600);
       const n = catalog.enqueue(ids, "prefetch");
@@ -1945,6 +1952,7 @@ async function searchYtmVideos(query) {
   return rows;
 }
 const videoMapInflight = new Map();
+const videoRest = new Rest("video search");
 async function resolveVideo(id) {
   if (!catalog) return { srcId: id };
   const song = catalog.lookup(id);
@@ -1960,12 +1968,14 @@ async function resolveVideo(id) {
         try {
           const artist = (song.artists && song.artists.length ? song.artists : [song.artist]).filter(Boolean).join(", ");
           const rows = await searchYtmVideos(`${song.title} ${artist}`.trim());
+          videoRest.answered();
           const pick = pickOfficialVideo(rows, { title: song.title, artist, artists: song.artists, durationS: song.durationS }, { exclude });
           catalog.videoMapSet(id, pick?.videoId || null, pick?.title || null);
           if (pick) console.log(`[video] ${song.title} → ${pick.videoId} (${pick.title})`);
           return { srcId: pick?.videoId || null };
         } catch (e) {
-          console.error("[video] match:", e.message);
+          videoRest.note(e);
+          if (!videoRest.resting()) console.error("[video] match:", e.message);
           return { srcId: null };
         } finally {
           videoMapInflight.delete(id);
@@ -1981,7 +1991,7 @@ if (catalog) {
   let running = false;
   let done = 0;
   const step = async () => {
-    if (running) return;
+    if (running || videoRest.resting()) return;
     running = true;
     try {
       if (!batch.length) batch = catalog.nextVideoMatches(100);
@@ -2014,7 +2024,7 @@ if (archive && catalog) {
 /** "Wrong video" from a listener: never pick that video for this song again. */
 // The "Videos" list: music videos a listener can choose from for a song.
 // Searches are kept a week (they're only a quick YouTube Music search).
-const videoSearchCache = new Map();
+const videoSearchCache = new SizedMap({ maxBytes: cacheBytes(0.01, 6) });
 async function videoChoices(id, hint, uid) {
   const song = catalog?.lookup(id) || null;
   const info = {
@@ -2028,8 +2038,7 @@ async function videoChoices(id, hint, uid) {
   let hit = videoSearchCache.get(query);
   if (!hit || Date.now() - hit.at > 7 * 864e5) {
     hit = { at: Date.now(), rows: await searchYtmVideos(query) };
-    videoSearchCache.set(query, hit);
-    while (videoSearchCache.size > 2000) videoSearchCache.delete(videoSearchCache.keys().next().value);
+    videoSearchCache.set(query, hit, JSON.stringify(hit.rows).length * 2);
   }
   const map = catalog?.videoMapGet(id);
   let items = videoCandidates(hit.rows, info, { exclude: map?.rejected || [] });
@@ -2069,8 +2078,11 @@ function readSyncLinks() {
  * The owner's devices use the master secret, not an invite: like /recommend,
  * take them to be the heaviest listener.
  */
+const chart = { at: 0, items: null, making: null }; // GET /charts/weekly
+let owner = { at: 0, uid: null }; // counting everybody's plays each time was slow
 function ownerUid() {
-  return recommender?.users()[0]?.uid || null;
+  if (!owner.uid || Date.now() - owner.at > 10 * 60_000) owner = { at: Date.now(), uid: recommender?.users()[0]?.uid || null };
+  return owner.uid;
 }
 /** [restrict]: the caller is that user, not the server secret: only their own files. */
 function storeSyncLines(syncId, lines, user, { restrict = false } = {}) {
@@ -2129,6 +2141,7 @@ function startVideoDownload(id) {
       videoDownloads.delete(id);
       console.error(`[video] ${id} download failed (${e.kind}):`, e.message);
       videoFailures.set(id, { at: Date.now(), none: e.kind === "none" });
+      if (e.kind === "busy") return null; // not tried: nothing to remember
       await Promise.resolve(home.videoFailed(id, sid, String(e.message).slice(0, 200), { none: e.kind === "none" })).catch(() => undefined);
       return null;
     }
@@ -2304,17 +2317,13 @@ if (catalog && archive?.bale) {
   const maxBytes = () => archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES;
   // One read-only query on a worker thread (own connection), so a long walk
   // never freezes the server. Fails soft: no rows, walk retried next minute.
-  const workerQuery = (file, sql, args) => new Promise((resolve) => {
-    const w = new Worker(new URL("./heavy_query_worker.js", import.meta.url), {
-      workerData: { file, sql, args },
-      resourceLimits: { maxOldGenerationSizeMb: 64 },
-    });
-    w.once("message", (m) => {
-      if (m.ok && m.ms > 30000) console.log(`[bale] backlog walk ${m.ms} ms (worker thread)`);
-      resolve(m.ok ? m.rows : (console.error("[bale] backlog walk:", m.error), []));
-    });
-    w.once("error", (e) => (console.error("[bale] backlog walk:", e.message), resolve([])));
-  });
+  const workerQuery = (file, sql, args) =>
+    heavyJobs.run("backlog walk", new URL("./heavy_query_worker.js", import.meta.url), { workerData: { file, sql, args }, heapMb: 64, needMb: 50 })
+      .then((m) => {
+        if (m.ok && m.ms > 30000) console.log(`[bale] backlog walk ${m.ms} ms (worker thread)`);
+        return m.ok ? m.rows : (console.error("[bale] backlog walk:", m.error), []);
+      })
+      .catch((e) => (console.error("[bale] backlog walk:", e.message), []));
   let cursor = null; // backlog walk; back to the start once it reaches the end
   let baleRunning = false;
   const baleLoop = async () => {
@@ -2399,20 +2408,22 @@ function archiveStats(days) {
   archiveStatsCache.set(days, c);
   if (!c.busy && Date.now() - c.at > 10 * 60_000) {
     c.busy = true;
-    const w = new Worker(new URL("./stats_worker.js", import.meta.url), {
+    heavyJobs.run("archive stats", new URL("./stats_worker.js", import.meta.url), {
+      heapMb: 192,
+      needMb: 100,
       workerData: {
         file: joinPath(SHARES, "catalog", "catalog.db"),
         days,
         channels: backupChannels(),
         bale: archive?.bale ? { channel: archive.bale.backupChannel, maxBytes: archive.bale.maxDownloadBytes || BALE_MAX_DOWNLOAD_BYTES } : null,
       },
-    });
-    w.once("message", (m) => {
-      if (m.ok) { c.data = m.data; c.at = Date.now(); dataCache.delete(days); }
-      else console.error("[stats] archive:", m.error);
-    });
-    w.once("error", (e) => console.error("[stats] archive:", e.message));
-    w.once("exit", () => { c.busy = false; });
+    })
+      .then((m) => {
+        if (m.ok) { c.data = m.data; c.at = Date.now(); dataCache.delete(days); }
+        else console.error("[stats] archive:", m.error);
+      })
+      .catch((e) => console.error("[stats] archive:", e.message))
+      .finally(() => { c.busy = false; });
   }
   return c.data;
 }
@@ -2521,6 +2532,7 @@ function userActivityData(uid) {
     username,
     accountCreatedAt: profile?.createdAt || null,
     access: username ? accounts.access(uid) : null,
+    frozenTime: username ? accounts.frozenTime(uid) : null,
     lastLoginAt: profile?.lastLoginAt || null,
     usage,
     ...merged,
@@ -2978,7 +2990,7 @@ function killChild(child) {
     child.stdout?.destroy();
     child.stderr?.destroy();
     child.stdin?.destroy();
-    if (!child.killed) child.kill("SIGKILL");
+    if (!child.killed) killTree(child);
   } catch {
     // ignore
   }
@@ -3043,40 +3055,20 @@ async function disconnectSession(session) {
  */
 function resolveExtractorStream(pageUrl) {
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      YTDLP_BIN,
-      [
-        "-J",
-        "-f",
-        "bestaudio/best",
-        "--no-playlist",
-        "--no-warnings",
-        ...ytdlpNetArgs(),
-        ...ytdlpCookieArgs(),
-        pageUrl,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      killChild(child);
-      reject(new Error("extractor_timeout"));
-    }, 45_000);
-
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    void runDownloader(YTDLP_BIN, [
+      "-J",
+      "-f",
+      "bestaudio/best",
+      "--no-playlist",
+      "--no-warnings",
+      ...ytdlpNetArgs(),
+      ...ytdlpCookieArgs(),
+      pageUrl,
+    ], { timeoutMs: 45_000, timeoutError: "extractor_timeout" }).then(({ code, stdout, stderr, error }) => {
+      if (error) {
+        reject(error);
+        return;
+      }
       if (code !== 0) {
         reject(
           new Error(
@@ -3124,32 +3116,63 @@ function headersToFfmpegArg(headers) {
  * again for every play, never seekable (no length). Kept, the next play comes
  * from disk with a length and byte ranges. Whole songs only.
  */
-function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "", keep = null) {
-  const child = spawn(
-    YTDLP_BIN,
-    [
-      "-f",
-      audioFormat(quality),
-      "--no-playlist",
-      "--no-warnings",
-      // The listener's own account when they sent one, else the server's.
-      ...ytdlpNetArgs(),
-      ...(userCookies ? userCookies.args : ytdlpCookieArgs()),
-      "-o",
-      "-",
-      pageUrl,
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+async function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "", keep = null) {
+  if (res.destroyed) return void userCookies?.cleanup(); // left meanwhile
+  const slot = downloaders.slot(PLAY);
+  const left = new AbortController();
+  res.once("close", () => left.abort());
+  const sayBusy = () => {
+    if (res.headersSent || res.destroyed) return;
+    res.setHeader("Retry-After", "10");
+    sendJson(res, 503, { error: "server_busy" });
+  };
+  try {
+    // In the time a listener has (peers may have been asked before this).
+    const waitMs = Math.max(1_000, req.mpUntil ? req.mpUntil - Date.now() : 30_000);
+    await slot.ready({ signal: left.signal, waitMs: downloaders.canStart() ? waitMs : Math.min(waitMs, 8_000) });
+  } catch {
+    userCookies?.cleanup();
+    return sayBusy();
+  }
+  const killsBefore = systemKills();
+  const args = [
+    "-f",
+    audioFormat(quality),
+    "--no-playlist",
+    "--no-warnings",
+    // The listener's own account when they sent one, else the server's.
+    ...ytdlpNetArgs(),
+    ...(userCookies ? userCookies.args : ytdlpCookieArgs()),
+    "-o",
+    "-",
+    pageUrl,
+  ];
+  let child;
+  try {
+    child = spawn(YTDLP_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    // No memory for a new process and the like: spawn() throws, nothing runs.
+    slot.release();
+    userCookies?.cleanup();
+    console.error("[music-bot] audio spawn error:", e.message);
+    return sayBusy();
+  }
+  slot.uses(child);
 
   let stderr = "";
   let headersSent = false;
   const keepId = keep && !userCookies && !quality ? videoIdFromUrl(pageUrl) : null;
   const keepTmp = keepId && !keep.cache.has(keepId) ? keep.cache.tmpPath(keepId) : null;
   const keepFile = keepTmp ? createWriteStream(keepTmp) : null;
-  if (keepFile) child.stdout?.on("data", (c) => keepFile.write(c));
+  let kept = Boolean(keepFile); // false: the disk refused it (full); the listener still plays
+  keepFile?.on("error", (e) => {
+    kept = false;
+    console.error("[music-bot] keeping a song:", e.message);
+  });
+  if (keepFile) child.stdout?.on("data", (c) => kept && keepFile.write(c));
   const keepDone = (ok) => {
     if (!keepFile) return;
+    if (!kept) return void keep.cache.discard(keepTmp);
     keepFile.end(() => {
       try {
         if (ok && statSync(keepTmp).size > 50_000) keep.cache.commit(keepTmp, keepId);
@@ -3174,6 +3197,7 @@ function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "",
   });
 
   child.stdout?.once("data", (chunk) => {
+    slot.settled();
     if (headersSent) return;
     headersSent = true;
     res.writeHead(200, {
@@ -3188,18 +3212,30 @@ function pipeExtractorAudio(pageUrl, req, res, userCookies = null, quality = "",
   child.on("error", (err) => {
     clearTimeout(timer);
     console.error("[music-bot] audio spawn error:", err);
-    if (!headersSent && !res.headersSent) {
+    if (!child.pid) {
+      sayBusy(); // it never started
+    } else if (!headersSent && !res.headersSent) {
       sendJson(res, 502, { error: "extractor_failed" });
     } else {
       res.destroy();
     }
   });
 
-  child.on("close", () => userCookies?.cleanup());
+  child.on("error", () => slot.release());
+  child.on("close", () => {
+    slot.release();
+    userCookies?.cleanup();
+  });
   child.on("close", (code) => {
     clearTimeout(timer);
     keepDone(code === 0);
     if (!headersSent && !res.headersSent) {
+      if (code !== 0 && systemKills() > killsBefore && !isClear(stderr)) {
+        // It, or a program it needs, was ended for memory: the song is fine.
+        sayBusy();
+        return;
+      }
+      if (code !== 0 && keepId && req.headers["x-mp-hop"] !== "1") keep.noteNowhere(keepId, stderr.trim().split("\n").pop() || "failed", isGone(stderr));
       sendJson(res, 502, {
         error: (stderr.trim().split("\n").pop() || "extractor_failed").slice(
           0,
@@ -3413,29 +3449,11 @@ function searchYouTubeOnce(query, opts = {}, proxy = true) {
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(YTDLP_BIN, ytdlpArgs, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      killChild(child);
-      reject(Object.assign(new Error("search_timeout"), { status: 504 }));
-    }, 35_000);
-
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    void runDownloader(YTDLP_BIN, ytdlpArgs, { timeoutMs: 35_000, timeoutError: "search_timeout" }).then(({ code, stdout, stderr, error }) => {
+      if (error) {
+        reject(error);
+        return;
+      }
       if (code !== 0) {
         reject(
           Object.assign(
@@ -3559,40 +3577,20 @@ function fetchVideoMeta(pageUrl) {
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      YTDLP_BIN,
-      [
-        key,
-        "-J",
-        "--no-warnings",
-        "--no-download",
-        "--no-playlist",
-        "--skip-download",
-        ...ytdlpNetArgs(),
-        ...ytdlpCookieArgs(),
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      killChild(child);
-      reject(Object.assign(new Error("meta_timeout"), { status: 504 }));
-    }, 25_000);
-
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    void runDownloader(YTDLP_BIN, [
+      key,
+      "-J",
+      "--no-warnings",
+      "--no-download",
+      "--no-playlist",
+      "--skip-download",
+      ...ytdlpNetArgs(),
+      ...ytdlpCookieArgs(),
+    ], { timeoutMs: 25_000, timeoutError: "meta_timeout" }).then(({ code, stdout, stderr, error }) => {
+      if (error) {
+        reject(error);
+        return;
+      }
       if (code !== 0) {
         reject(
           Object.assign(
@@ -3665,41 +3663,21 @@ function fetchVideoMeta(pageUrl) {
 function listPlaylistEntries(pageUrl, opts = {}) {
   const limit = Math.min(Math.max(Number(opts.limit) || 40, 1), 500);
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      YTDLP_BIN,
-      [
-        pageUrl,
-        "--flat-playlist",
-        "-J",
-        "--no-warnings",
-        "--no-download",
-        "--yes-playlist",
-        `--playlist-end=${limit}`,
-        ...ytdlpNetArgs(),
-        ...ytdlpCookieArgs(),
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      killChild(child);
-      reject(Object.assign(new Error("playlist_timeout"), { status: 504 }));
-    }, 45_000);
-
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    void runDownloader(YTDLP_BIN, [
+      pageUrl,
+      "--flat-playlist",
+      "-J",
+      "--no-warnings",
+      "--no-download",
+      "--yes-playlist",
+      `--playlist-end=${limit}`,
+      ...ytdlpNetArgs(),
+      ...ytdlpCookieArgs(),
+    ], { timeoutMs: 45_000, timeoutError: "playlist_timeout" }).then(({ code, stdout, stderr, error }) => {
+      if (error) {
+        reject(error);
+        return;
+      }
       if (code !== 0) {
         reject(
           Object.assign(
@@ -4201,6 +4179,17 @@ function readBody(req, limit = 8_192) {
   });
 }
 
+/**
+ * Is the message longer than [limit]? Then it is read to its end (an app that
+ * is still sending doesn't see an answer) and the caller can say so.
+ */
+async function tooLong(req, limit) {
+  const bytes = req.mpBody?.length || Number(req.headers["content-length"]) || 0;
+  if (bytes <= limit || bytes > 50_000_000) return false;
+  if (!req.mpBody) for await (const _ of req);
+  return true;
+}
+
 function sendJson(res, status, body) {
   if (status >= 500) res.mpError = body?.error;
   const payload = JSON.stringify(body);
@@ -4256,7 +4245,7 @@ function jamPositionMs(session) {
   return Math.max(0, session.basePositionMs);
 }
 
-function publicJamStatus(session) {
+function publicJamStatus(session, shown = publicTrack) {
   const current =
     session.index >= 0 && session.index < session.queue.length
       ? session.queue[session.index]
@@ -4265,21 +4254,79 @@ function publicJamStatus(session) {
     roomId: session.roomId,
     status: session.status,
     index: session.index,
-    current: current && blocks.flag([publicTrack(current)])[0],
-    queue: blocks.flag(session.queue.map(publicTrack)),
+    current: current && blocks.flag([shown(current)])[0],
+    queue: blocks.flag(session.queue.map((t) => shown(t))),
     hostOnly: hostOnly(session),
+    enqueueMany: JAM_MAX_QUEUE, // so many songs one "enqueue" may bring
     positionMs: jamPositionMs(session),
     serverTime: Date.now(),
-    messages: (session.messages || []).slice(-JAM_MAX_MESSAGES),
-    // Recent reactions only; clients float each one once.
-    reactions: (session.reactions || []).filter((r) => Date.now() - r.ts < 15_000),
-    listeners: [...(session.seen || new Map()).entries()]
-      .filter(([, at]) => Date.now() - at < 12_000)
-      .map(([n]) => n),
   };
 }
 
+/** What [who] gets to see of the room: its songs, and the people as they may meet them. */
+function jamStatusFor(session, who) {
+  const host = Boolean(session.host) && who === session.host;
+  const apart = (a, b) => Boolean(friends?.apart(a, b));
+  return {
+    ...publicJamStatus(session, trackFor(session, who, { apart })),
+    ...talk(session, who, { apart }),
+    ...(host ? { isHost: true, guests: guestsOf(session, { nameOf: (uid) => friendName(session.host, uid) }) } : {}),
+  };
+}
+
+const friendName = (uid, other) => {
+  if (!friends?.are(uid, other)) return null;
+  const username = accounts.usernameOf(other);
+  return (username && accounts.profile(username).displayName) || username;
+};
+
+/** This room isn't open to [who]: the host removed them, or one blocked the other. */
+const jamClosedTo = (session, who) =>
+  Boolean(who && session.host && who !== session.host && (isOut(session, who) || friends?.apart(session.host, who)));
+
+/** After [uid] blocked somebody: whoever a host no longer meets has no place in that room. */
+function jamAfterBlock(uid) {
+  for (const s of jamSessions.values()) {
+    for (const guest of Object.keys(s.seats || {})) {
+      if ((s.host === uid || guest === uid) && friends.apart(s.host, guest)) {
+        vacate(s, guest);
+        s.quiet = true;
+      }
+    }
+  }
+  saveJamSoon();
+}
+
+/** [uid] signed out somewhere: seats are free at once (another device of theirs sits down again). */
+function jamSignedOut(uid) {
+  for (const s of jamSessions.values()) {
+    vacate(s, uid);
+    if (s.host === uid) s.hostAt = 0;
+  }
+}
+
+/** The sign-ins that ended stop showing what they play. [sub], [id]: the /account route. */
+function afterSignOut(sub, session, id) {
+  const { uid, sid } = session;
+  if (sub === "devices/signout-others") friendsNow.signedOut(uid, (x) => x !== sid);
+  else if (sub === "devices/signout") friendsNow.signedOut(uid, (x) => !x || x === id);
+  else if (sub === "logout") friendsNow.signedOut(uid, (x) => !x || x === sid);
+  else if (sub === "logout-all" || sub === "delete") friendsNow.signedOut(uid);
+  else return;
+  if (!sub.startsWith("devices/")) jamSignedOut(uid);
+}
+
+/** [uid] answered the invite into [room] ([device] says so, or they joined): it closes on their other devices. */
+function inviteAnswered(uid, room, device = null) {
+  if (!friendsNow.answered(uid, room)) return;
+  connect.drop(uid, "invite", (a) => a.room === room);
+  connect.push(uid, "inviteClosed", { room }, { except: device });
+}
+
 const JAM_MAX_MESSAGES = 40;
+/** A song's id in a room (everybody there gets it with every answer), and one person's rooms. */
+const JAM_MAX_ID = 300;
+const JAM_MAX_ROOMS = 20;
 const JAM_REACTIONS = new Set(["❤️", "🔥", "😂", "👏", "🎉", "😮"]);
 
 function jamName(name) {
@@ -4288,9 +4335,9 @@ function jamName(name) {
 }
 
 /** Presence: who polled this room recently. */
-function jamSeen(session, name) {
+function jamSeen(session, who, name) {
   if (typeof name !== "string" || !name.trim()) return;
-  (session.seen ||= new Map()).set(jamName(name), Date.now());
+  seen(session, who, jamName(name));
 }
 
 function getJam(roomId) {
@@ -4325,6 +4372,13 @@ function loadJamRooms() {
     for (const s of JSON.parse(readFileSync(JAM_FILE, "utf8"))) {
       if (s && isValidRoomId(s.roomId) && Date.now() - s.updatedAt < JAM_IDLE_TTL_MS) {
         restoreSeats(s, s.updatedAt);
+        const now = s.queue?.[s.index];
+        const fit = (s.queue || []).filter((t) => String(t?.id).length <= JAM_MAX_ID && String(t?.url).length <= MAX_URL_LEN);
+        if (fit.length !== s.queue?.length) {
+          s.queue = fit;
+          s.index = fit.indexOf(now);
+          if (s.index < 0) Object.assign(s, { status: "idle", basePositionMs: 0, startedAtMs: null });
+        }
         jamSessions.set(s.roomId, { ...s, seen: new Map() });
       }
     }
@@ -4338,6 +4392,9 @@ loadJamRooms();
 function createJamSession(host = null) {
   let roomId = randomRoomId(8);
   while (jamSessions.has(roomId)) roomId = randomRoomId(8);
+  // Of many rooms of one person, the one unused for longest ends.
+  const own = host ? [...jamSessions.values()].filter((s) => s.host === host) : [];
+  if (own.length >= JAM_MAX_ROOMS) jamSessions.delete(own.sort((a, b) => a.updatedAt - b.updatedAt)[0].roomId);
   /** @type {JamSession} */
   const session = {
     roomId,
@@ -4370,6 +4427,14 @@ function jamEnqueue(session, track) {
   return publicJamStatus(session);
 }
 
+/** Adds as many [tracks] as fit, in order, as one change of the room. Returns how many. */
+function jamEnqueueMany(session, tracks) {
+  const fit = tracks.slice(0, Math.max(1, JAM_MAX_QUEUE - session.queue.length));
+  jamEnqueue(session, fit[0]); // queue_full; starts the music in an idle room
+  session.queue.push(...fit.slice(1));
+  return fit.length;
+}
+
 function jamPause(session) {
   if (session.status !== "playing") return publicJamStatus(session);
   session.basePositionMs = jamPositionMs(session);
@@ -4395,8 +4460,10 @@ function jamResume(session) {
  * player reaches the end of a song they all ask to skip; only the first one
  * counts (the rest would skip the following songs for everyone).
  */
-function jamSkip(session, from) {
+function jamSkip(session, from, id) {
   if (Number.isInteger(from) && from !== session.index) return publicJamStatus(session);
+  // [id]: the song it moves on from (songs shift when one is removed).
+  if (typeof id === "string" && id && session.index >= 0 && session.queue[session.index]?.id !== id) return publicJamStatus(session);
   if (session.queue.length === 0) {
     session.index = -1;
     session.status = "idle";
@@ -4460,12 +4527,14 @@ function jamRemove(session, index) {
   } else if (index < session.index) {
     session.index -= 1;
   } else if (index === session.index) {
-    if (session.index >= session.queue.length) {
-      session.index = session.queue.length - 1;
-    }
     session.basePositionMs = 0;
-    session.startedAtMs =
-      session.status === "playing" ? Date.now() : null;
+    if (session.index >= session.queue.length) {
+      // The last song, playing: the room ends as after Next on it, and the
+      // song before doesn't start again.
+      session.index = -1;
+      session.status = "idle";
+    }
+    session.startedAtMs = session.status === "playing" ? Date.now() : null;
   }
   touchJam(session);
   return publicJamStatus(session);
@@ -4497,6 +4566,7 @@ function parseJamTrack(body) {
   const id =
     (typeof body.id === "string" && body.id.trim()) ||
     `jam_${Buffer.from(url).toString("base64url").slice(0, 24)}`;
+  if (id.length > JAM_MAX_ID) return null;
   return {
     id,
     url,
@@ -4531,17 +4601,36 @@ function findContinuation(node) {
   return null;
 }
 
-/** JSON reply, gzip-compressed when the client accepts it (≈10× smaller). */
-function sendMaybeGzip(req, res, status, text, extra = {}) {
+const gzipped = promisify(gzip); // off the main thread
+const gunzipped = promisify(gunzip);
+
+/**
+ * A YouTube Music answer as it is kept: compressed (about 10x smaller), with
+ * the songs it names. [clean]: without the blocked songs of list [cleanFor].
+ */
+async function packYtm(status, text) {
+  return { status, gz: await gzipped(text), clean: null, cleanFor: -1, interest: null };
+}
+
+/** JSON reply of a packYtm answer; as it is when the client accepts gzip. */
+async function sendYtm(req, res, out, extra = {}) {
+  if (blocks.size > 0 && out.cleanFor !== blocks.version) {
+    const version = blocks.version;
+    const text = (await gunzipped(out.gz)).toString("utf8");
+    const hidden = blocks.hideYtm(text);
+    out.clean = hidden === text ? null : await gzipped(hidden);
+    out.cleanFor = version;
+  }
+  const gz = (blocks.size > 0 && out.clean) || out.gz;
   const headers = { "Content-Type": "application/json", ...extra };
   if (/\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
-    const body = gzipSync(text);
-    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", "Content-Length": body.length });
-    res.end(body);
+    res.writeHead(out.status, { ...headers, "Content-Encoding": "gzip", "Content-Length": gz.length });
+    res.end(gz);
     return;
   }
-  res.writeHead(status, headers);
-  res.end(text);
+  const plain = await gunzipped(gz);
+  res.writeHead(out.status, headers);
+  res.end(plain);
 }
 
 /**
@@ -4550,7 +4639,7 @@ function sendMaybeGzip(req, res, status, text, extra = {}) {
  * refreshing, and failures are remembered for 30 s. Never used for calls that
  * carry a listener's YouTube session (see ytmIsSignedIn).
  */
-const upstreamCache = new UpstreamCache({ maxEntries: 2000, maxBytes: 40 * 1024 * 1024 });
+const upstreamCache = new UpstreamCache({ maxEntries: 2000, maxBytes: cacheBytes(0.06, 40) });
 setInterval(() => {
   const line = upstreamCache.summary();
   if (line) console.log(line);
@@ -4687,9 +4776,8 @@ const LYRICS_ROUTES = {
   },
 };
 const LYRICS_CACHE_MS = 6 * 60 * 60 * 1000;
-const LYRICS_CACHE_MAX = 500;
-/** @type {Map<string, {at: number, status: number, type: string, body: string}>} */
-const lyricsCache = new Map();
+/** url -> {at, status, type, body} */
+const lyricsCache = new SizedMap({ maxBytes: cacheBytes(0.02, 16), maxEntries: 2000 });
 
 /** Counts every request for the dashboard (time to first byte, errors). */
 function trackRequest(req, res, url) {
@@ -4875,14 +4963,9 @@ async function hdThumb(id) {
 }
 
 /** Archive the songs in a YouTube Music answer the app just asked for (see interest.js). */
-function queueInterest(endpoint, body, text) {
-  let json;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return;
-  }
-  for (const { ids, reason } of interestFor(endpoint, body, json)) {
+async function queueInterest(endpoint, body, answer) {
+  answer.interest ??= interestFor(endpoint, body, JSON.parse((await gunzipped(answer.gz)).toString("utf8")));
+  for (const { ids, reason } of answer.interest) {
     archive.home.enqueue(ids, reason).catch(() => {});
   }
 }
@@ -4950,6 +5033,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         extractor: "yt-dlp",
+        early: Boolean(archive), // GET /audio understands X-MP-Early (Archive.serveEarly)
         publicApi: serverAuth.configured,
         jamRooms: jamSessions.size,
       });
@@ -5064,7 +5148,7 @@ const server = http.createServer(async (req, res) => {
       }
       const device = connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state });
       if (device && friends && photosOn(req.mpUser)) {
-        friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends, room: body.room });
+        friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends === true && !notCounted(req), room: body.room, sid: req.mpSession?.sid });
         for (const invite of friendsNow.take(req.mpUser)) connect.push(req.mpUser, "invite", invite);
         for (const song of friends.songs.take(req.mpUser)) connect.push(req.mpUser, "song", song);
       }
@@ -5087,7 +5171,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const jamMatch = url.pathname.match(
-      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react|leave|vote|control))?$/,
+      /^\/jam\/([a-z0-9]{8,40})(?:\/(enqueue|pause|resume|skip|seek|stop|playAt|remove|chat|react|leave|vote|control|removeGuest))?$/,
     );
     if (jamMatch) {
       if (!requireApiToken(req, res)) return;
@@ -5108,6 +5192,18 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: true });
         return;
       }
+      const closed = () => {
+        if (!room || !jamClosedTo(room, who)) return false;
+        const r = refusal({
+          closed: true,
+          knowsSeats: url.searchParams.get("seats") === "1",
+          polling: action !== "status" || url.searchParams.has("name"),
+        });
+        if (r.json) sendJson(res, r.status, r.json);
+        else res.writeHead(r.status, { "Content-Type": "text/plain; charset=utf-8" }).end(r.text);
+        return true;
+      };
+      if (closed()) return;
       if (room) {
         const seat = sit(room, who, { limitOf: (host) => limitsOf(host).jamListeners });
         if (!seat.ok) {
@@ -5120,10 +5216,13 @@ const server = http.createServer(async (req, res) => {
           else res.writeHead(r.status, { "Content-Type": "text/plain; charset=utf-8" }).end(r.text);
           return;
         }
-        if (seat.added) saveJamSoon();
+        if (seat.added) {
+          saveJamSoon();
+          if (req.mpUser) inviteAnswered(req.mpUser, roomId);
+        }
         hostSeen(room, who);
       }
-      const answer = (status) => sendJson(res, 200, { ...status, ...(room.host && who === room.host ? { isHost: true } : {}) });
+      const answer = (more) => sendJson(res, 200, { ...more, ...jamStatusFor(room, who) });
 
       if (action === "status" && req.method === "GET") {
         const existing = room;
@@ -5132,9 +5231,8 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         existing.updatedAt = Date.now(); // a poll keeps the room, no save
-        jamSeen(existing, url.searchParams.get("name"));
+        jamSeen(existing, who, url.searchParams.get("name"));
         answer({
-          ...publicJamStatus(existing),
           // The host's app says that a friend didn't fit.
           ...(existing.refusedAt && req.mpUser === existing.host ? { refusedAt: existing.refusedAt } : {}),
         });
@@ -5151,7 +5249,13 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const body = (await readBody(req).catch(() => null)) || {};
+      const most = action === "enqueue" ? 256 * 1024 : 8 * 1024;
+      if (await tooLong(req, most)) {
+        sendJson(res, 413, { error: "too_big" });
+        return;
+      }
+      const body = (await readBody(req, most).catch(() => null)) || {};
+      if (closed()) return; // while the message was on its way
       if (!mayControl(session, who, action, body, { positionMs: jamPositionMs(session) })) {
         sendJson(res, 403, { error: "host_only", message: "Only the host controls the music in this room." });
         return;
@@ -5175,6 +5279,32 @@ const server = http.createServer(async (req, res) => {
         answer(publicJamStatus(session));
         return;
       }
+      if (action === "removeGuest") {
+        if (!session.host || who !== session.host) {
+          sendJson(res, 403, { error: "host_only", message: "Only the host can change this." });
+          return;
+        }
+        if (!putOut(session, typeof body.id === "string" ? body.id : "")) {
+          sendJson(res, 404, { error: "guest_not_found" });
+          return;
+        }
+        touchJam(session);
+        answer(publicJamStatus(session));
+        return;
+      }
+      if (action === "enqueue" && Array.isArray(body.tracks)) {
+        // A whole list: what a room can't play is left out.
+        const sent = body.tracks.slice(0, 1000);
+        const from = { uid: who, by: jamName(body.name) };
+        const tracks = sent.map((t) => (t && typeof t === "object" && !blocks.isTrack(t) ? parseJamTrack(t) : null)).filter(Boolean);
+        if (!tracks.length) {
+          sendJson(res, 400, { error: "invalid_track" });
+          return;
+        }
+        const added = jamEnqueueMany(session, tracks.map((t) => stamp(session, t, from)));
+        answer({ ...publicJamStatus(session), added, full: tracks.length - added, skipped: sent.length - tracks.length });
+        return;
+      }
       if (action === "enqueue") {
         const track = parseJamTrack(body);
         if (!track) {
@@ -5193,7 +5323,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (action === "skip") {
-        answer(jamSkip(session, Number.isInteger(body?.from) ? body.from : undefined));
+        answer(jamSkip(session, Number.isInteger(body?.from) ? body.from : undefined, body?.id));
         return;
       }
       if (action === "stop") {
@@ -5221,11 +5351,12 @@ const server = http.createServer(async (req, res) => {
           name: jamName(body.name),
           text: text.slice(0, 300),
           ts: Date.now(),
+          uid: who,
           // The sending device's random tag: "mine" by device, not by name.
           ...(typeof body.from === "string" && /^[a-z0-9]{6,24}$/.test(body.from) ? { from: body.from } : {}),
         });
         if (msgs.length > JAM_MAX_MESSAGES) msgs.splice(0, msgs.length - JAM_MAX_MESSAGES);
-        jamSeen(session, body.name);
+        jamSeen(session, who, body.name);
         touchJam(session);
         answer(publicJamStatus(session));
         return;
@@ -5241,9 +5372,10 @@ const server = http.createServer(async (req, res) => {
           name: jamName(body.name),
           emoji: body.emoji,
           ts: Date.now(),
+          uid: who,
         });
         if (list.length > 30) list.splice(0, list.length - 30);
-        jamSeen(session, body.name);
+        jamSeen(session, who, body.name);
         touchJam(session);
         answer(publicJamStatus(session));
         return;
@@ -5261,7 +5393,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/share") {
       if (!requireApiToken(req, res)) return;
       const body = await readJsonMaybeGzip(req, 600_000);
-      const tracks = (Array.isArray(body.tracks) ? body.tracks : [])
+      const sent = Array.isArray(body.tracks) ? body.tracks.length : 0;
+      const tracks = (sent ? body.tracks : [])
         .slice(0, 500)
         .map(cleanShareTrack)
         .filter(Boolean);
@@ -5277,7 +5410,8 @@ const server = http.createServer(async (req, res) => {
       const code = shareCode();
       shares.set(code, { name, tracks, at: Date.now() });
       saveSharesSoon();
-      sendJson(res, 200, { code });
+      // [total]: more songs than a code can hold; the app may say so.
+      sendJson(res, 200, { code, count: tracks.length, ...(sent > 500 ? { total: sent } : {}) });
       return;
     }
     // --- MiniPlayer app updates: latest.json + release files (public, no
@@ -5407,7 +5541,8 @@ const server = http.createServer(async (req, res) => {
 
     // --- Invites: redeem a code (public, rate-limited per address).
     if (req.method === "GET" && url.pathname === "/invite/status") {
-      sendJson(res, 200, { ...invites.status(), ...(verify?.features() ?? { sms: false, email: false }), signupQueue: signupQueueOn(req, { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") }) });
+      sendJson(res, 200, { ...invites.status(), ...(verify?.features() ?? { sms: false, email: false }), signupQueue: signupQueueOn(req, { build: url.searchParams.get("build"), platform: url.searchParams.get("platform") }),
+        googleLinkCode: !HOME_URL && googleVerifier.enabled && desktopGoogleOn() }); // /account/link/google takes a computer's code
       return;
     }
     if (req.method === "POST" && url.pathname === "/invite/redeem") {
@@ -5434,13 +5569,19 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 409, { error: "has_account" });
           return;
         }
-        const refused = mine ? null : launchCodes.refusal(body.code);
-        if (refused || (!mine && launchPlaceLimiter.full(ip))) {
+        // Sent again by the same device because the answer got lost: its place.
+        const had = mine ? null : launchCodes.placeOfDevice(body.code, body.device);
+        if (had?.refusal === "invite_used") {
+          sendJson(res, 409, { error: "has_account" });
+          return;
+        }
+        const refused = mine ? null : launchCodes.refusal(body.code, body.device);
+        if (refused || (!mine && !had && launchPlaceLimiter.full(ip))) {
           sendJson(res, refused ? 403 : 429, { error: refused || "too_many_today" });
           return;
         }
-        const uid = mine ? holder : launchCodes.claim(body.code);
-        if (!mine) launchPlaceLimiter.hit(ip);
+        const uid = mine ? holder : launchCodes.claim(body.code, body.device);
+        if (!mine && !had) launchPlaceLimiter.hit(ip);
         const since = Date.parse(launchCodes.placeOf(body.code, uid).created);
         sendJson(res, 200, { token: safety.issue(uid), name: null, accountBy: new Date(since + PLACE_KEEP_MS).toISOString() });
         return;
@@ -5455,7 +5596,14 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 409, { error: "has_account" });
         return;
       }
-      const entry = invites.redeem(body.code);
+      // A one-time code sent again by the same device because the answer got
+      // lost: its place again. Only by [device], a long random number the app
+      // makes up: addresses and app names are shared by many people.
+      const device = deviceNumber(body.device);
+      const key = device && Repeats.key(device, "redeem", normalizeCode(body.code));
+      const again = key && redeems.get(key);
+      const entry = (again && peeked?.uid === again ? peeked : null) || invites.redeem(body.code);
+      if (key && entry && !entry.disabled) redeems.keep(key, entry.uid);
       if (!entry || entry.disabled) redeemFailLimiter.hit(ip);
       if (!entry) {
         sendJson(res, 404, { error: "invalid_code" });
@@ -5504,6 +5652,7 @@ const server = http.createServer(async (req, res) => {
         }
         const body = devicePost ? await readBody(req, 2_000).catch(() => ({})) : {};
         const r = await safety.route(sub, { session: req.mpSession, token: extractBearerOrHeader(req), body });
+        if (r.status === 200) afterSignOut(sub, req.mpSession, body.id);
         res.setHeader("Cache-Control", "no-store");
         sendJson(res, r.status, r.body);
         return;
@@ -5517,6 +5666,7 @@ const server = http.createServer(async (req, res) => {
         const body = sub === "delete" ? await readBody(req, 8_000).catch(() => ({})) : {};
         const r = await safety.route(sub, { session: req.mpSession, token: extractBearerOrHeader(req), body });
         if (sub === "delete") dataCache.clear();
+        if (r.status === 200) afterSignOut(sub, req.mpSession);
         sendJson(res, r.status, r.body);
         return;
       }
@@ -5567,6 +5717,23 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 429, { error: "too_many_attempts" });
           return;
         }
+        // The same again after a lost answer (only what worked is remembered):
+        // by the signed-in account, for a recovery by its secrets, or for a
+        // sign-up with a code by the app's own number for its device, and only
+        // while the password in it is the account's password. Logins are made
+        // new, never remembered.
+        const device = sub === "register" && body.inviteCode ? deviceNumber(body.device) : null;
+        const who = sub === "recover" ? "recover" : ["signup", "password", "recovery/rotate"].includes(sub) ? req.mpUser : device;
+        const once = who && Repeats.key(who, sub, device ? [normalizeCode(body.inviteCode), String(body.username).trim().toLowerCase(), body.password] : body);
+        const before = once && repeats.get(once);
+        if (before && !isBlocked(before.uid) && accounts.holds(before.uid, { password: body.newPassword ?? body.password, recoveryCode: before.answer.recoveryCode })) {
+          sendJson(res, 200, { ...(before.login ? { token: safety.issue(before.uid) } : {}), ...before.answer });
+          return;
+        }
+        const worked = (uid, { token, ...answer }) => {
+          repeats.keep(once, { uid, login: Boolean(token), answer });
+          sendJson(res, 200, { ...(token ? { token } : {}), ...answer });
+        };
         if (sub === "register") {
           const r = passwordSignUp({
             body,
@@ -5586,7 +5753,8 @@ const server = http.createServer(async (req, res) => {
             isMirror: Boolean(HOME_URL),
             makeToken: (uid) => safety.issue(uid),
           });
-          sendJson(res, r.status, r.body);
+          if (once && r.status === 200) worked(r.body.uid, r.body);
+          else sendJson(res, r.status, r.body);
           return;
         }
         if (sub === "signup") {
@@ -5597,7 +5765,7 @@ const server = http.createServer(async (req, res) => {
           try {
             const { recoveryCode } = accounts.signup({ username: body.username, password: body.password, uid: req.mpUser });
             invites.namePlace(req.mpUser, accounts.usernameOf(req.mpUser));
-            sendJson(res, 200, {
+            worked(req.mpUser, {
               token: safety.issue(req.mpUser),
               username: accounts.usernameOf(req.mpUser),
               recoveryCode,
@@ -5625,7 +5793,7 @@ const server = http.createServer(async (req, res) => {
               currentPassword: body.currentPassword,
               newPassword: body.newPassword,
             });
-            sendJson(res, 200, { ok: true });
+            worked(req.mpUser, { ok: true });
           } catch (e) {
             const code = String(e.message);
             if (code === "wrong_password") safety.limiter.fail(accounts.usernameOf(req.mpUser));
@@ -5646,7 +5814,7 @@ const server = http.createServer(async (req, res) => {
               return;
             }
             const { recoveryCode } = accounts.rotateRecovery({ uid: req.mpUser, password: body.password });
-            sendJson(res, 200, { recoveryCode });
+            worked(req.mpUser, { recoveryCode });
           } catch (e) {
             const code = String(e.message);
             if (code === "wrong_password") safety.limiter.fail(accounts.usernameOf(req.mpUser));
@@ -5667,6 +5835,11 @@ const server = http.createServer(async (req, res) => {
         }
         if (sub === "google" || sub === "google/desktop" || sub === "link/google") {
           let idToken = String(body.idToken || "");
+          if (sub === "link/google" && !idToken && body.code !== undefined) {
+            const r = req.mpUser ? await googleLink.byCode(req.mpSession || { uid: req.mpUser }, body) : { status: 400, body: { error: "no_user" } };
+            sendJson(res, r.status, r.body);
+            return;
+          }
           if (sub === "google/desktop") {
             const x = await exchangeDesktopCode(body);
             if (x.error) {
@@ -5689,32 +5862,15 @@ const server = http.createServer(async (req, res) => {
               sendJson(res, 400, { error: "no_user" });
               return;
             }
-            // Like changing the phone or email: a stolen session alone must
-            // not be able to attach the thief's Google account.
-            const refusal = safety.confirm(req.mpSession || { uid: req.mpUser }, body);
-            if (refusal) {
-              sendJson(res, refusal.status, refusal.body);
-              return;
-            }
-            try {
-              const r = accounts.linkGoogle({
-                uid: req.mpUser,
-                googleSub: verified.sub,
-                googleEmail: verified.email,
-                googleName: verified.name,
-                googlePicture: verified.picture,
-              });
-              sendJson(res, 200, { ...r, googleEmail: verified.email });
-            } catch (e) {
-              const code = String(e.message);
-              sendJson(res, code === "google_taken" ? 409 : 400, { error: code });
-            }
+            const r = googleLink.link(req.mpSession || { uid: req.mpUser }, body, verified);
+            sendJson(res, r.status, r.body);
             return;
           }
           // Login or register with Google.
           const r = googleSignIn({
             verified,
             inviteCode: body.inviteCode,
+            device: body.device,
             holderUid: optionalUser(req),
             codeLimiter: signupCodeLimiter,
             guesses: guessesOf(ip),
@@ -5751,11 +5907,13 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (isBlocked(uid)) {
-          sendJson(res, 403, { error: "blocked" });
+          sendJson(res, 403, { error: "blocked", ...(safety.isDeleting(uid) ? { deleting: true } : {}) });
           return;
         }
         const username = accounts.usernameOf(uid);
-        sendJson(res, 200, { token: safety.issue(uid), username, ...(sub === "login" ? { uid } : {}) });
+        const answer = { token: safety.issue(uid), username, ...(sub === "login" ? { uid } : {}) };
+        if (once) worked(uid, answer);
+        else sendJson(res, 200, answer);
         return;
       }
       // Per-user invite wallet.
@@ -5787,7 +5945,11 @@ const server = http.createServer(async (req, res) => {
           }
           const body = await readBody(req, 2_000).catch(() => ({}));
           try {
-            const made = invites.createForUser(req.mpUser, body.name);
+            // [id]: the app's own number for this tap, so a repeat makes no second invite.
+            const key = typeof body.id === "string" && body.id.length >= 8 ? Repeats.key(req.mpUser, sub, body) : null;
+            const before = key && repeats.get(key);
+            const made = (before && invites.peek(before.code)?.createdBy === req.mpUser ? before : null) || invites.createForUser(req.mpUser, body.name);
+            if (key) repeats.keep(key, made);
             sendJson(res, 200, { ...made, link: `${SONG_LINK_BASE}/i/${linkCode(made.code)}` });
           } catch (e) {
             const code = String(e.message);
@@ -5923,6 +6085,11 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           const body = await readBody(req, 2_000).catch(() => null);
+          if (body?.answered === true) {
+            inviteAnswered(uid, String(body.room || ""), typeof body.device === "string" ? body.device : null);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
           const to = friends.friendUid(uid, body?.user);
           const room = typeof body?.room === "string" ? getJam(body.room) : null;
           // Only into a room one is in.
@@ -6030,7 +6197,9 @@ const server = http.createServer(async (req, res) => {
                 : friends.list(uid));
             } else if (req.method === "POST" && !find) {
               const body = await readBody(req, 2_000).catch(() => null);
-              sendJson(res, 200, friends.act(uid, body && typeof body === "object" ? body : {}));
+              const list = friends.act(uid, body && typeof body === "object" ? body : {});
+              if (body.action === "block") jamAfterBlock(uid);
+              sendJson(res, 200, list);
             } else sendJson(res, 405, { error: "method" });
           } catch (e) {
             const code = String(e.message);
@@ -6129,14 +6298,24 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, accounts.getData(req.mpUser));
           return;
         }
+        // Too big by its own word: it is read to its end (an app that is still
+        // sending doesn't see an answer) and told so, or it would try for ever.
+        if (await tooLong(req, 2_500_000)) {
+          sendJson(res, 413, { error: "too_big" });
+          return;
+        }
         const body = await readBody(req, 2_500_000).catch(() => null);
         if (!body || !("data" in body)) {
           sendJson(res, 400, { error: "bad_body" });
           return;
         }
         try {
-          sendJson(res, 200, { updatedAt: accounts.putData(req.mpUser, body.data) });
-        } catch {
+          sendJson(res, 200, { updatedAt: accounts.putData(req.mpUser, body.data, Date.now(), { basedOn: typeof body.basedOn === "number" ? body.basedOn : null }) });
+        } catch (e) {
+          if (e.message === "changed") {
+            sendJson(res, 409, { error: "changed" });
+            return;
+          }
           sendJson(res, 413, { error: "too_big" });
           return;
         }
@@ -6163,6 +6342,11 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         sendJson(res, 200, { changed: playHistory.add(req.mpUser, body.plays), now: Date.now() });
+        try {
+          planGifts?.listened(req.mpUser, inviteRewardsOn);
+        } catch (e) {
+          console.error("[gifts]", e.message);
+        }
         return;
       }
       sendJson(res, 404, { error: "not_found" });
@@ -6481,12 +6665,11 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (req.method === "PUT" && url.pathname === "/lyrics/song") {
-          sendJson(res, 200, { stored: await archive.home.lyricsPut(id, body.lyrics, body.picked === true) });
+          sendJson(res, 200, { stored: await archive.home.lyricsPut(id, body.lyrics, { picked: body.picked === true, uid: req.mpUser || null }) });
           return;
         }
         if (req.method === "POST" && url.pathname === "/lyrics/song/reject") {
-          await archive.home.lyricsReject(id, body.lyrics || null);
-          sendJson(res, 200, { ok: true });
+          sendJson(res, 200, { ok: true, removed: await archive.home.lyricsReject(id, body.lyrics || null, req.mpUser || null) });
           return;
         }
       } catch (e) {
@@ -6506,7 +6689,7 @@ const server = http.createServer(async (req, res) => {
         .map((x) => String(x).replace(/^yt_/, ""))
         .filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
         .slice(0, 300);
-      const queued = archive ? await archive.home.enqueue(ids, "interest").catch(() => 0) : 0;
+      const queued = archive && !notCounted(req) ? await archive.home.enqueue(ids, "interest").catch(() => 0) : 0;
       sendJson(res, 200, { queued });
       return;
     }
@@ -6524,7 +6707,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, blocks.hide(recommendSimilarAnswer(activeRecommender, url)));
           return;
         }
-        sendJson(res, 200, blocks.hide(recommendAnswer(activeRecommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid })));
+        sendJson(res, 200, blocks.hide(await recommendAnswer(activeRecommender, url, { mpUser: req.mpUser, isMaster: isMasterToken(req), ownerUid })));
       } catch (e) {
         console.error("[recommend]", e.message);
         sendJson(res, 500, { error: "recommend_failed" });
@@ -6636,7 +6819,7 @@ const server = http.createServer(async (req, res) => {
         if (!accounts || !body) throw new Error("bad_body");
         const out = accounts.setAccess(String(body.uid || ""), body);
         console.log(`[accounts] admin set ${String(body.uid).slice(0, 12)}: ${out.group}, ${out.plan.id}`);
-        sendJson(res, 200, out);
+        sendJson(res, 200, { ...out, frozenTime: accounts.frozenTime(String(body.uid || "")) });
       } catch (e) {
         sendJson(res, 400, { error: String(e.message) });
       }
@@ -6926,7 +7109,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const room = roomPageLimiter.hit(clientIp(req)) ? getJam(code) : null;
-      const song = room && blocks.flag(room.queue.slice(room.index, room.index + 1))[0];
+      const song = room && !room.quiet && blocks.flag(room.queue.slice(room.index, room.index + 1))[0];
       res.writeHead(room ? 200 : 404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(req.method === "HEAD" ? undefined : renderRoomPage(room && { song: song && !song.blocked ? song : null }, { code }));
       return;
@@ -7065,15 +7248,14 @@ const server = http.createServer(async (req, res) => {
     // songs played by >= CHARTS_MIN_LISTENERS different people appear.
     if (req.method === "GET" && url.pathname === "/charts/weekly") {
       if (!requireApiToken(req, res)) return;
-      if (!globalThis.__chart || Date.now() - globalThis.__chart.at > 10 * 60_000) {
-        globalThis.__chart = {
-          at: Date.now(),
-          items: buildWeeklyChart(joinPath(SHARES_DIR, "users"), {
-            minListeners: Number(process.env.CHARTS_MIN_LISTENERS) || 2,
-          }),
-        };
+      if (!chart.making && Date.now() - chart.at > 10 * 60_000) {
+        chart.making = weeklyChart(joinPath(SHARES_DIR, "users"), { minListeners: Number(process.env.CHARTS_MIN_LISTENERS) || 2 })
+          .then((items) => Object.assign(chart, { at: Date.now(), items }))
+          .finally(() => (chart.making = null));
+        chart.making.catch((e) => console.error("[charts]", e.message));
       }
-      sendJson(res, 200, { items: blocks.hide(globalThis.__chart.items), week: true });
+      if (!chart.items) await chart.making; // else the last one, while a new one is made
+      sendJson(res, 200, { items: blocks.hide(chart.items), week: true });
       return;
     }
 
@@ -7131,7 +7313,7 @@ const server = http.createServer(async (req, res) => {
         const str = (v, n) => (typeof v === "string" ? v.slice(0, n) : undefined);
         const lines = (Array.isArray(body.events) ? body.events : [])
           .slice(0, 500)
-          .filter((e) => e && kinds.has(e.t))
+          .filter((e) => e && kinds.has(e.t) && !(e.ctx === DONT_COUNT && ["play", "skip", "complete"].includes(e.t)))
           .map((e) =>
             JSON.stringify({
               t: e.t,
@@ -7193,12 +7375,14 @@ const server = http.createServer(async (req, res) => {
       }).filter((a) => a.name);
       try {
         const t0 = Date.now();
-        const items = await releases.forArtists(artists, { limit: 20 });
-        console.log(`[releases] ${artists.length} artists → ${items.length} songs (${Date.now() - t0} ms)`);
+        const { items, waiting } = await releases.look(artists, { limit: 20, who: req.mpUser || null });
+        console.log(`[releases] ${artists.length} artists → ${items.length} songs${waiting ? `, ${waiting} later` : ""} (${Date.now() - t0} ms)`);
         // Get them into the archive so they start fast.
         archive?.home.enqueue(items.slice(0, 10).map((x) => x.videoId), "prefetch").catch(() => {});
         sendJson(res, 200, {
           items: blocks.hide(items.map((x) => ({ id: `yt_${x.videoId}`, title: x.title, artist: x.artist, publishedAt: x.publishedAt }))),
+          // Artists not looked up yet: their songs come with a later request.
+          ...(waiting ? { waiting } : {}),
         });
       } catch (e) {
         console.error("[releases]", e.message);
@@ -7333,6 +7517,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const uid = req.mpUser || (isMasterToken(req) ? ownerUid() : null);
+      await recommender?.ready();
       sendJson(res, 200, blocks.hide(songRelated(catalog, activeRecommender, url.searchParams.get("id"), uid)));
       return;
     }
@@ -7610,7 +7795,8 @@ const server = http.createServer(async (req, res) => {
             name: body.name, description: body.description, tag: body.tag, tags: body.tags, tracks: body.tracks,
           });
           console.log(`[explore] publish -> 200 ${id} (${Array.isArray(body.tracks) ? body.tracks.length : 0} songs sent)`);
-          sendJson(res, 200, { id });
+          const sent = Array.isArray(body.tracks) ? body.tracks.length : 0;
+          sendJson(res, 200, { id, ...(sent > MAX_TRACKS ? { count: MAX_TRACKS, total: sent } : {}) });
           return;
         }
         const m = url.pathname.match(/^\/explore\/p\/([A-Z2-9]{8})(?:\/(play|save|report|delete))?$/);
@@ -7621,7 +7807,7 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         if (m && req.method === "POST" && (m[2] === "play" || m[2] === "save")) {
-          sendJson(res, 200, { counted: publicPlaylists.note(m[1], uid, m[2]) });
+          sendJson(res, 200, { counted: !(m[2] === "play" && notCounted(req)) && publicPlaylists.note(m[1], uid, m[2]) });
           return;
         }
         if (m && req.method === "POST" && m[2] === "report") {
@@ -7681,6 +7867,40 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           sendJson(res, 400, { error: ["not_found", "rejected_lyrics"].includes(e.message) ? e.message : "bad_request" });
         }
+        return;
+      }
+    }
+
+    // --- Dashboard: what listeners changed in shared lyrics, and votes (home only).
+    if (url.pathname === "/admin/api/lyric-changes" || url.pathname === "/admin/api/lyric-changes/decide") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!catalog) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      const votes = catalog.lyricVotes;
+      if (req.method === "GET" && url.pathname === "/admin/api/lyric-changes") {
+        const name = (uid) => (uid ? accounts?.usernameOf(uid) || `listener ${uid.slice(0, 6)}` : null);
+        sendJson(res, 200, {
+          needed: LYRIC_VOTES,
+          changes: votes.changes().map(({ uid, ...c }) => ({ ...c, who: name(uid) })),
+          open: votes.open().map((o) => ({ ...o, wrong: o.wrong.map(name), picks: o.picks.map(({ uids, ...p }) => ({ ...p, who: uids.map(name) })) })),
+        });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/admin/api/lyric-changes/decide") {
+        const body = await readBody(req, 4_000).catch(() => ({}));
+        const id = String(body.videoId || "");
+        const song = /^[A-Za-z0-9_-]{11}$/.test(id);
+        const ok = body.action === "undo" ? votes.undo(Number(body.id) || 0)
+          : !song ? false
+          : body.action === "remove" ? votes.remove(id)
+          : body.action === "keep" ? votes.keep(id)
+          : body.action === "use" ? votes.use(id, String(body.exact || "")) : false;
+        sendJson(res, 200, { ok });
         return;
       }
     }
@@ -7757,7 +7977,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const headers = { Authorization: `Bearer ${SERVER_TOKEN}`, "X-MP-Hop": "1" };
         for (const [k, v] of Object.entries(req.headers)) {
-          if (/^(x-yt-|x-goog-|x-youtube-|content-type$|accept-encoding$)/i.test(k) && typeof v === "string") headers[k] = v;
+          if (/^(x-yt-|x-goog-|x-youtube-|x-mp-context$|content-type$|accept-encoding$)/i.test(k) && typeof v === "string") headers[k] = v;
         }
         const body = req.method === "POST" ? await readBody(req, 64_000).then((b) => JSON.stringify(b)) : undefined;
         const r = await fetch(`${YTM_RELAY}${url.pathname}${url.search}`, {
@@ -7935,12 +8155,11 @@ const server = http.createServer(async (req, res) => {
           status = r.status;
           text = await r.text();
         }
-        return { status, text };
+        return packYtm(status, text);
         };
         // Cache ONLY anonymous calls of the listed endpoints (never a listener's session).
         const ttlMs = YTM_CACHE_TTL_MS[ytmMatch[1]];
-        let status;
-        let text;
+        let answer;
         let cacheState = "BYPASS";
         if (ttlMs && !ytmIsSignedIn(req)) {
           const key = `ytm|${ytmMatch[1]}|${pages}|${skip}|${stableJson(body)}`;
@@ -7952,24 +8171,24 @@ const server = http.createServer(async (req, res) => {
                 // Throttling / outages are remembered (30 s) and replayed; other
                 // non-200 answers are passed through without being stored.
                 if (out.status >= 500 || out.status === 429) throw Object.assign(new Error("ytm_status"), { ytm: out });
-                return { value: out, bytes: Buffer.byteLength(out.text), cache: out.status === 200 };
+                return { value: out, bytes: out.gz.length + 2000, cache: out.status === 200 };
               },
               { ttlMs, route: `ytm/${ytmMatch[1]}` },
             );
-            ({ status, text } = r.value);
+            answer = r.value;
             cacheState = r.state;
           } catch (e) {
             if (!e?.ytm) throw e;
-            ({ status, text } = e.ytm);
+            answer = e.ytm;
             cacheState = "MISS";
           }
         } else {
-          ({ status, text } = await compute());
+          answer = await compute();
         }
-        sendMaybeGzip(req, res, status, blocks.hideYtm(text), { "X-MP-Cache": cacheState });
+        await sendYtm(req, res, answer, { "X-MP-Cache": cacheState });
         // The artist crawl borrowing this server (X-MP-Crawl) is no listener: it
         // queued ~80k "interest" songs a day ahead of what friends opened.
-        if (status === 200 && archive && req.headers["x-mp-crawl"] !== "1") setImmediate(() => queueInterest(ytmMatch[1], body, text));
+        if (answer.status === 200 && archive && req.headers["x-mp-crawl"] !== "1" && !notCounted(req)) void queueInterest(ytmMatch[1], body, answer).catch(() => undefined);
       } catch {
         sendJson(res, 502, { error: "ytm_upstream_failed" });
       }
@@ -8146,10 +8365,7 @@ const server = http.createServer(async (req, res) => {
             status: r.status,
             type: r.headers.get("content-type") || "application/json",
             body,
-          });
-          if (lyricsCache.size > LYRICS_CACHE_MAX) {
-            lyricsCache.delete(lyricsCache.keys().next().value);
-          }
+          }, body.length * 2);
         }
         res.writeHead(r.status, relayedHeaders(r.headers.get("content-type") || "application/json"));
         res.end(body);
@@ -8182,8 +8398,7 @@ const server = http.createServer(async (req, res) => {
         }
         const status = out ? 200 : 404;
         const body = JSON.stringify(out || { error: "not_found" });
-        lyricsCache.set(key, { at: Date.now(), status, type: "application/json", body });
-        if (lyricsCache.size > LYRICS_CACHE_MAX) lyricsCache.delete(lyricsCache.keys().next().value);
+        lyricsCache.set(key, { at: Date.now(), status, type: "application/json", body }, body.length * 2);
         res.writeHead(status, { "Content-Type": "application/json" });
         res.end(body);
       } catch {

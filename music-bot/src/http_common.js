@@ -3,6 +3,12 @@
 
 export { clientIp } from "./client_ip.js";
 
+/** What the app marks a play with while its "Don't count this" is on. */
+export const DONT_COUNT = "dont_count";
+
+/** The song plays as always, but no record of what was listened to may mention it. */
+export const notCounted = (req) => req?.headers?.["x-mp-context"] === DONT_COUNT;
+
 export function extractBearerOrHeader(req) {
   const auth = req.headers.authorization || "";
   if (auth.toLowerCase().startsWith("bearer ")) {
@@ -35,7 +41,7 @@ export function corsAndPackedHeaders(req, res, url) {
   }
   if (!req.headers.origin) return false;
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Expose-Headers", "X-MP-Source, X-MP-New-Token, Content-Range, Content-Length, Accept-Ranges");
+  res.setHeader("Access-Control-Expose-Headers", "X-MP-Source, X-MP-Early, X-MP-New-Token, Content-Range, Content-Length, Accept-Ranges");
   if (req.method !== "OPTIONS") return false;
   res.writeHead(204, {
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",

@@ -4,14 +4,24 @@
 // Listener (signed in, the app's token; needs the support_chat switch):
 //   GET  /support/thread?after=&read=0   messages, unread
 //   GET  /support/unread
-//   POST /support/messages {text, image? (base64), log?, version?, platform?}
+//   POST /support/messages {text, image? (base64), log?, version?, platform?, key?}
 //   GET  /support/image?id=              one of their own screenshots
 // Admin:
 //   GET  /admin/api/support              threads, waiting count
 //   GET  /admin/api/support/thread?id=   one thread (marks it read)
 //   GET  /admin/api/support/image?id= | log?id=
 //   POST /admin/api/support/reply {id, text} | block {id, blocked}
+import { cleanJpeg } from "./profile_photos.js";
 import { MAX_IMAGE, MAX_LOG, SupportError } from "./support.js";
+
+/** Without the camera's details (place, phone model); a file we can't read stays as it is. */
+function withoutDetails(image) {
+  try {
+    return cleanJpeg(image, 10_000);
+  } catch {
+    return image;
+  }
+}
 
 /** Screenshot and log as JSON. */
 const BODY_LIMIT = Math.ceil((MAX_IMAGE * 4) / 3) + MAX_LOG * 2 + 20_000;
@@ -47,7 +57,7 @@ export async function handleSupport({ req, res, url, support, uid, enabled, name
     }
     if (req.method === "POST" && path === "/support/messages") {
       const b = await readBody(req, BODY_LIMIT);
-      const image = typeof b?.image === "string" && b.image ? Buffer.from(b.image, "base64") : null;
+      const image = typeof b?.image === "string" && b.image ? withoutDetails(Buffer.from(b.image, "base64")) : null;
       const { message } = support.fromUser({
         uid,
         name: name(),
@@ -56,6 +66,7 @@ export async function handleSupport({ req, res, url, support, uid, enabled, name
         log: b?.log,
         version: b?.version,
         platform: b?.platform,
+        key: b?.key,
       });
       return sendJson(res, 200, { message });
     }

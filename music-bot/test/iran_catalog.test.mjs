@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -223,7 +224,7 @@ test("suggestions answer what home's recommender gives for the same plays and li
       [`?uid=${OTHER}`, user, UID], // a friend can't ask for another
       [`?uid=${OTHER}`, { ...master, "x-mp-user": UID }, UID],
     ]) {
-      const expected = recommendAnswer(recommender, new URL(`http://x/recommend${query}`), { mpUser, isMaster: headers !== user, ownerUid: owner });
+      const expected = await recommendAnswer(recommender, new URL(`http://x/recommend${query}`), { mpUser, isMaster: headers !== user, ownerUid: owner });
       assert.ok(expected.items.length, query);
       const r = await answers(`/recommend${query}`, expected, { headers });
       assert.equal(r.headers.get("cache-control"), null);

@@ -3,10 +3,16 @@
 // people played it, and the result carries no ids of people — only songs.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { runInSteps, runNow } from "./steps.js";
 
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 
-export function buildWeeklyChart(usersDir, { now = Date.now(), minListeners = 2, limit = 30 } = {}) {
+export const buildWeeklyChart = (usersDir, opts) => runNow(chartSteps(usersDir, opts));
+
+/** The same without holding up the server while it reads everybody's files. */
+export const weeklyChart = (usersDir, opts) => runInSteps(chartSteps(usersDir, opts));
+
+function* chartSteps(usersDir, { now = Date.now(), minListeners = 2, limit = 30 } = {}) {
   const songs = new Map();
   let files = [];
   try {
@@ -15,6 +21,7 @@ export function buildWeeklyChart(usersDir, { now = Date.now(), minListeners = 2,
     return [];
   }
   for (const f of files) {
+    yield;
     const path = join(usersDir, f);
     try {
       if (now - statSync(path).mtimeMs > WEEK_MS) continue; // idle all week
@@ -29,7 +36,9 @@ export function buildWeeklyChart(usersDir, { now = Date.now(), minListeners = 2,
     }
     // One person counts once per song, however often they replay it.
     const seen = new Map();
+    let lines = 0;
     for (const line of text.split("\n")) {
+      if (++lines % 500 === 0) yield;
       if (!line) continue;
       let e;
       try {

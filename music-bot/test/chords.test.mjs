@@ -81,7 +81,8 @@ test("ChordStore works a song out on a worker thread and keeps it", async (t) =>
     t.skip("no ffmpeg");
     return;
   }
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { writeFileSync } = await import("node:fs");
+  const { mkdtempSync } = await import("./temp_dirs.mjs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { ChordStore } = await import("../src/chords.js");
@@ -105,4 +106,12 @@ test("ChordStore works a song out on a worker thread and keeps it", async (t) =>
   assert.ok(store.has("aaaaaaaaaaa"));
   await store.get("aaaaaaaaaaa");
   assert.equal(asked, 1, "kept on disk, not worked out again");
+  // The last worker's end is heard while a new one is at work.
+  const old = store.worker;
+  store.worker = null;
+  const second = store.get("bbbbbbbbbbb");
+  while (!store.jobs.size || !store.worker) await new Promise((r) => setTimeout(r, 1));
+  old.emit("exit", 0);
+  assert.equal((await second).chords.length, r.chords.length);
+  await old.terminate();
 });

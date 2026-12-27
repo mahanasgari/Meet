@@ -9,7 +9,7 @@
 // doesn't sync to the mirrors. Covers in shares/uploads/art/<id>.jpg.
 import { normSearch } from "./search_text.js";
 import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";

@@ -142,6 +142,11 @@ export class Friends {
     return Boolean(this.#get("SELECT 1 FROM blocks WHERE uid = ? AND blocked = ?", a, b));
   }
 
+  /** One of them blocked the other. */
+  apart(a, b) {
+    return this.#blocks(a, b) || this.#blocks(b, a);
+  }
+
   /** Requests waiting for [uid]'s answer (blocked senders left out). */
   #waiting(uid) {
     return this.#all(
@@ -401,10 +406,10 @@ ${who ? `<div class="face" aria-hidden="true">${esc([...(who.name || who.usernam
 <script>
   var open = document.getElementById('open'), ua = navigator.userAgent;
   if (/Android/i.test(ua)) open.href = 'intent://f/${c}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;end';
-  // No friends in the web app yet (it will open /?f=<code>).
+  // No app there: the web app reads the code from its address.
   else if (/iPhone|iPad|iPod/.test(ua)) {
-    open.remove();
-    document.getElementById('note').textContent = 'Open this link on an Android phone or a PC with the MiniPlayer app.';
+    open.href = '/?f=${c}';
+    document.getElementById('note').textContent = 'Opens MiniPlayer in the browser.';
   }
 </script>` : `<h1>${title}</h1><p>Ask your friend for a new one.</p>`}
 </main></body></html>`;

@@ -12,6 +12,7 @@ const SONG = /^yt_[A-Za-z0-9_-]{11}$/;
 const AFTER_END_MS = 60_000;
 const UNKNOWN_LENGTH_MS = 10 * 60_000;
 const INVITE_MS = 10 * 60_000;
+const MAX_DEVICES = 30;
 
 export class FriendsNow {
   /** [hosts](room, uid): that open room was made by [uid], who is in it. */
@@ -21,15 +22,18 @@ export class FriendsNow {
     this.playing = new Map();
     /** uid -> invites not picked up yet */
     this.waiting = new Map();
+    /** uid -> rooms they were asked into and haven't answered */
+    this.asked = new Map();
     this.inviting = new RateLimiter(30, 3_600_000);
     this.sameFriend = new RateLimiter(1, 30_000);
   }
 
   /**
    * [device] of [uid] checked in. [state]: as connect.js keeps it, [share]:
-   * friends may see it, [room]: the Listen Together room it is in.
+   * friends may see it, [room]: the Listen Together room it is in, [sid]:
+   * the sign-in it came with, when known.
    */
-  report(uid, device, { state, share, room } = {}) {
+  report(uid, device, { state, share, room, sid } = {}) {
     const mine = this.playing.get(uid);
     if (share !== true || !state?.playing || !SONG.test(state.track?.id || "")) {
       mine?.delete(device);
@@ -41,11 +45,15 @@ export class FriendsNow {
       track: { id, title, artist, art },
       positionMs: state.positionMs,
       durationMs: state.durationMs,
-      room: typeof room === "string" ? room : null,
+      room: typeof room === "string" && room.length <= 40 ? room : null,
+      sid: sid || null,
       at: this.now(),
     };
-    if (mine) mine.set(device, entry);
-    else this.playing.set(uid, new Map([[device, entry]]));
+    if (mine) {
+      mine.delete(device);
+      mine.set(device, entry);
+      if (mine.size > MAX_DEVICES) mine.delete(mine.keys().next().value);
+    } else this.playing.set(uid, new Map([[device, entry]]));
   }
 
   /** What [uid] plays now, as a friend sees it, or null. */
@@ -80,6 +88,23 @@ export class FriendsNow {
     const list = (this.waiting.get(to) || []).filter((i) => now - i.at < INVITE_MS && i.by !== from);
     list.push({ ...invite, by: from, at: now });
     this.waiting.set(to, list.slice(-5));
+    if (invite.room) {
+      const rooms = this.asked.get(to) || new Set();
+      rooms.delete(invite.room);
+      rooms.add(invite.room);
+      if (rooms.size > 20) rooms.delete(rooms.values().next().value);
+      this.asked.set(to, rooms);
+    }
+    return true;
+  }
+
+  /** [uid] answered the invite into [room], or joined it. False when none was open. */
+  answered(uid, room) {
+    const rooms = this.asked.get(uid);
+    if (!rooms?.delete(room)) return false;
+    if (!rooms.size) this.asked.delete(uid);
+    const list = this.waiting.get(uid)?.filter((i) => i.room !== room);
+    if (list) this.waiting.set(uid, list);
     return true;
   }
 
@@ -91,9 +116,18 @@ export class FriendsNow {
     return list.filter((i) => this.now() - i.at < INVITE_MS).map(({ by, at, ...i }) => i);
   }
 
+  /** The sign-ins [gone](sid) names have ended: what they played isn't shown any more. */
+  signedOut(uid, gone = () => true) {
+    const mine = this.playing.get(uid);
+    if (!mine) return;
+    for (const [device, e] of mine) if (gone(e.sid)) mine.delete(device);
+    if (!mine.size) this.playing.delete(uid);
+  }
+
   removeAll(uid) {
     this.playing.delete(uid);
     this.waiting.delete(uid);
+    this.asked.delete(uid);
   }
 }
 
@@ -134,7 +168,7 @@ ${room ? `${song ? `<p>Playing now: ${esc(song)}</p>` : ""}
   if (/Android/i.test(navigator.userAgent)) {
     document.getElementById('open').href = 'intent://j/${c}#Intent;scheme=miniplayer;package=com.miniplayer.mini_player;end';
   } else if (/iPhone|iPad/i.test(navigator.userAgent)) {
-    document.getElementById('open').remove(); // no app to open there: the code it is
+    document.getElementById('open').href = '/?j=${c}'; // no app there: the web app reads the code
   }
 </script>` : "<p>Ask your friend to start a new one.</p>"}
 </main></body></html>`;

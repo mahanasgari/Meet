@@ -6,6 +6,7 @@ const REQUEST_SIZE = 512 * 1024; // divides 1 MiB, multiple of 4096
 const MSG_TTL_MS = 30 * 60 * 1000;
 const CONNECT_RETRY_GAP_MS = 30 * 1000;
 const MAX_FLOOD_RETRIES = 3;
+const MAX_MSGS = 300; // remembered messages (several KB each)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const errText = (e) => String(e?.errorMessage || e?.message || e || "");
@@ -228,7 +229,9 @@ export class TgStore {
     const res = await this._client.getMessages(this._peer, { ids: [msgId] });
     const msg = Array.isArray(res) ? res[0] : res;
     if (!msg || !msg.media) { this._msgs.delete(msgId); throw new Error("message not found"); }
+    this._msgs.delete(msgId);
     this._msgs.set(msgId, { msg, at: this.now() });
+    if (this._msgs.size > MAX_MSGS) this._msgs.delete(this._msgs.keys().next().value);
     return msg;
   }
 

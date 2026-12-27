@@ -186,7 +186,7 @@ export class SignupStore {
   #announce(record) {
     const day = new Date(this.now()).toISOString().slice(0, 10);
     const today = Object.values(this.data).filter((x) => String(x.createdAt).startsWith(day)).length;
-    let run = () => this.onNew?.(publicRecord(record));
+    let run = () => this.onNew?.(this.#forAdmin(record));
     if (today > this.dailyCap) {
       if (this.capAlertedOn === day) return;
       this.capAlertedOn = day;
@@ -253,7 +253,13 @@ export class SignupStore {
     return Object.values(this.data)
       .filter((r) => status !== "pending" || r.status === "pending")
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-      .map(publicRecord);
+      .map((r) => this.#forAdmin(r));
+  }
+
+  /** What the admin sees: also the accounts that have this address already. */
+  #forAdmin(r) {
+    const same = r.status === "pending" && r.email ? this.accounts?.namesWithEmail?.(r.email) || [] : [];
+    return same.length ? { ...publicRecord(r), sameEmail: same.slice(0, 3) } : publicRecord(r);
   }
 
   /**
@@ -353,11 +359,12 @@ export const refusalStatus = (why) => (why === "code_limit_today" || why === "to
  * whose uid already has an account is that person's (admin invites can be
  * redeemed again and again). Launch codes have their own rules and no limit
  * on tries. [guesses] (a limiter bound to the caller's address) counts codes
- * that don't exist.
+ * that don't exist. [device]: the app's own number for its device, so that a
+ * launch code sent again gives the same place (launch_codes.js).
  */
-export function inviteRefusal(invites, accounts, code, { holderUid = null, codeLimiter = null, guesses = null } = {}) {
+export function inviteRefusal(invites, accounts, code, { holderUid = null, codeLimiter = null, guesses = null, device = null } = {}) {
   if (guesses?.full()) return "too_many_attempts";
-  if (code && invites.launch?.get(code)) return invites.launch.refusal(code);
+  if (code && invites.launch?.get(code)) return invites.launch.refusal(code, device);
   const entry = code ? invites.peek(code) : null;
   if (!entry) {
     guesses?.miss();
@@ -375,8 +382,8 @@ export function inviteRefusal(invites, accounts, code, { holderUid = null, codeL
  * or null. A code another device redeemed already (admin invites never run
  * out) gives a new uid: theirs has their library. A launch code always does.
  */
-export function takeInvite(invites, code, { holderUid = null } = {}) {
-  if (invites.launch?.get(code)) return invites.launch.claim(code);
+export function takeInvite(invites, code, { holderUid = null, device = null } = {}) {
+  if (invites.launch?.get(code)) return invites.launch.claim(code, device);
   const known = invites.peek(code);
   if (known?.uid === holderUid) return known.uid;
   const first = !(known?.redeemed > 0);
@@ -456,12 +463,12 @@ export function passwordSignUp({ body, ip, holderUid = null, accounts, invites, 
   const code = String(body.inviteCode || "").trim();
   const held = heldInvite(invites, accounts, holderUid) && !isBlocked(holderUid);
   if (code || held) {
-    const refused = held ? null : inviteRefusal(invites, accounts, code, { holderUid, codeLimiter, guesses });
+    const refused = held ? null : inviteRefusal(invites, accounts, code, { holderUid, codeLimiter, guesses, device: body.device });
     if (refused) return fail(refusalStatus(refused), refused);
     // The name and password first: a refusal must not use up the code.
     const bad = accounts.newAccountProblem(username, password, { overPending: true });
     if (bad) return problem(bad);
-    const uid = held ? holderUid : takeInvite(invites, code, { holderUid });
+    const uid = held ? holderUid : takeInvite(invites, code, { holderUid, device: body.device });
     if (!uid) return fail(403, "invalid_code");
     const own = ownRequest().uid;
     const { recoveryCode } = accounts.signup({ username, password, uid, overPending: true });
@@ -520,7 +527,7 @@ export function pendingLogin({ body, accounts, signups, safety, isMirror = false
  * returns { status, body }. A mirror ([isMirror], answering because home is
  * down) only logs existing accounts in: home decides who gets a new one.
  */
-export function googleSignIn({ verified, inviteCode, holderUid = null, codeLimiter = null, guesses = null, accounts, invites, signups, isMirror, isBlocked, makeToken }) {
+export function googleSignIn({ verified, inviteCode, device = null, holderUid = null, codeLimiter = null, guesses = null, accounts, invites, signups, isMirror, isBlocked, makeToken }) {
   const fail = (status, error) => ({ status, body: { error } });
   // Someone who came in by a code to this same address has an account already:
   // Google opens that one and is linked to it, instead of making a second.
@@ -546,9 +553,9 @@ export function googleSignIn({ verified, inviteCode, holderUid = null, codeLimit
       return { status: 202, body: { pending: true, request: token, email: request.email, name: request.name } };
     }
     if (mode !== "open") {
-      const refused = inviteRefusal(invites, accounts, inviteCode, { holderUid, codeLimiter, guesses });
+      const refused = inviteRefusal(invites, accounts, inviteCode, { holderUid, codeLimiter, guesses, device });
       if (refused && refusalStatus(refused) === 429) return fail(429, refused);
-      uidForNew = refused ? null : takeInvite(invites, inviteCode, { holderUid });
+      uidForNew = refused ? null : takeInvite(invites, inviteCode, { holderUid, device });
       // A missing or wrong code keeps the answer older apps know.
       if (!uidForNew) return fail(403, !refused || refused === "invalid_code" ? "invite_required" : refused);
     } else {

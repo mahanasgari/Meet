@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -489,6 +490,9 @@ test("videoClaim: download, wait, stored, none, failed retry after 1h", () => {
 
   c.videoFailed("n", "s1", "Requested format is not available", { none: true }, NOW);
   assert.deepEqual(c.videoClaim("n", "s1", NOW + 99 * HOUR), { action: "none" });
+  assert.equal(c.videoClaim("n", "s1", NOW + 8 * 24 * HOUR).action, "download", "not a clear answer: asked again after a week");
+  c.videoFailed("i", "s1", "Only images are available", { none: true }, NOW);
+  assert.equal(c.videoClaim("i", "s1", NOW + 8 * 24 * HOUR).action, "none");
 
   assert.equal(c.videoClaim("f", "s1", NOW).action, "download");
   c.videoFailed("f", "s1", "boom", {}, NOW);
@@ -604,29 +608,19 @@ test("enqueue moves a waiting song up, never down", () => {
   assert.deepEqual(c.nextJobs("s1", 1, NOW + MIN, { urgentOnly: true }), ["a"]);
 });
 
-test("shared lyrics: first find kept, a pick replaces it, wrong ones never come back", () => {
+test("shared lyrics: the first find is kept; a decided copy replaces it", () => {
   const c = open();
   const auto = { source: "LRCLIB", sync: "line", score: 0.9, lines: [{ t: 1000, text: "hello" }] };
   const other = { source: "KuGou", sync: "line", lines: [{ t: 900, text: "something else" }] };
   assert.equal(c.lyricsGet("vid00000001"), null);
   assert.equal(c.lyricsPut("vid00000001", auto, {}, NOW), true);
   assert.deepEqual(c.lyricsGet("vid00000001").lyrics, auto);
-  // Another automatic find doesn't replace it; a listener's pick does.
+  // Another find doesn't replace it, nor one listener's choice (more: lyric_votes.test.mjs).
   assert.equal(c.lyricsPut("vid00000001", other, {}, NOW), false);
-  assert.equal(c.lyricsPut("vid00000001", other, { picked: true }, NOW), true);
-  assert.equal(c.lyricsGet("vid00000001").picked, true);
-  // Reported wrong: gone, and the same lyrics are refused even as a pick.
-  c.lyricsReject("vid00000001", NOW);
-  assert.equal(c.lyricsGet("vid00000001").lyrics, null);
-  assert.equal(c.lyricsPut("vid00000001", { ...other, lines: [{ t: 5, text: "something else" }] }, { picked: true }), false);
-  assert.equal(c.lyricsPut("vid00000001", auto, {}, NOW), true);
+  assert.equal(c.lyricsPut("vid00000001", other, { picked: true, uid: "aaaaaaaaaaaa" }, NOW), false);
   assert.deepEqual(c.lyricsStats(), { songs: 1, picked: 0 });
-  // Rejecting lyrics that aren't the shared copy keeps the shared copy.
-  c.lyricsReject("vid00000001", other, NOW);
-  assert.deepEqual(c.lyricsGet("vid00000001").lyrics, auto);
-  // A rejection before anyone shared is remembered.
-  c.lyricsReject("vid00000003", auto, NOW);
-  assert.equal(c.lyricsPut("vid00000003", auto, {}, NOW), false);
+  assert.equal(c.lyricsSet("vid00000001", other, NOW), true);
+  assert.equal(c.lyricsGet("vid00000001").picked, true);
 });
 
 test("shared lyrics: junk is refused", () => {

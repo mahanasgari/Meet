@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -25,6 +25,8 @@ test("a sent song: told once, unseen until looked at, twice in a minute is one",
   assert.equal(s.send(U.ali, U.bahar, song(), "  listen to this  "), true);
   assert.equal(s.send(U.ali, U.bahar, song(), "again"), false);
   assert.equal(s.unseen(U.bahar), 1);
+  assert.equal(s.list(U.bahar)[0].note, "again"); // words added to it are kept
+  s.send(U.ali, U.bahar, song(), "listen to this");
   const [got] = s.take(U.bahar);
   assert.deepEqual([got.user, got.track.title, got.note, got.seen], ["ali", "Song a", "listen to this", false]);
   assert.deepEqual(s.take(U.bahar), []);
@@ -129,4 +131,21 @@ test("through the real server: send, hear of it, see, a friend's page", async ()
   assert.deepEqual((await get("/account/friends", ali)).body.shows, { artists: true });
   await s.post("/account/friends/show", { artists: false }, ali);
   assert.equal((await page(bahar, "ali_s")).body.artists, null);
+});
+
+test("full: whoever sent the most makes room, one friend can't push the others out", () => {
+  const { f, s, clock } = make();
+  const cyrus = "cccccccccccc";
+  f.accounts.data.users.cyrus = { uid: cyrus };
+  f.act(cyrus, { action: "request", user: "bahar" });
+  f.act(U.bahar, { action: "accept", user: "cyrus" });
+  s.send(cyrus, U.bahar, song("z"), "for you");
+  for (let i = 0; i < MAX_KEPT + 10; i++) {
+    clock.t += 61_000;
+    s.send(U.ali, U.bahar, song("a", { id: `yt_${String(i).padStart(11, "0")}` }));
+  }
+  const list = s.list(U.bahar);
+  assert.equal(list.length, MAX_KEPT);
+  assert.equal(list.at(-1).note, "for you");
+  assert.equal(list[0].track.id, `yt_${String(MAX_KEPT + 9).padStart(11, "0")}`);
 });

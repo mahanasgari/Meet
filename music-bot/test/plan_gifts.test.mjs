@@ -1,6 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -81,6 +82,29 @@ test("inviter: 14 days and an invite per friend who really listens, once", () =>
   assert.equal(g.reward(bob), 0); // the friend gets nothing for being invited here
 });
 
+test("the page says what this inviter really gets, and how many a year", () => {
+  const { open, join1, left, heard, accounts, clock } = make();
+  const me = "aaaaaaaaaaaa";
+  const g = open();
+  const says = (on = true) => g.summary(me, { on });
+  assert.deepEqual([says().daysPerFriend, says().perYear], [14, GIFTS.perYear]);
+  accounts.extendPlan(me, { plan: "plus", days: 30, orderId: "p" }, clock.t);
+  assert.equal(says().daysPerFriend, 14);
+  accounts.extendPlan(me, { plan: "family", days: 30, orderId: "f" }, clock.t);
+  const had = left(me);
+  const { daysPerFriend } = says();
+  assert.equal(daysPerFriend, 7);
+  heard[join1("bob")] = plays(12, 3);
+  assert.equal(g.reward(me), 1);
+  assert.equal(left(me) - had, daysPerFriend); // what it said is what came
+  assert.equal(says().earnedDays, 7);
+  // A member of somebody's Family gets them on their own plan, later.
+  const kid = join1("kid");
+  accounts.joinFamily(me, kid, clock.t);
+  assert.equal(g.summary(kid, { on: true }).daysPerFriend, 14);
+  assert.equal(g.summary("nobody", { on: true }).daysPerFriend, 14);
+});
+
 test("a year has an end, and a broken file is not an empty one", () => {
   const { open, join1, heard, invites, dir, clock } = make();
   const g = open();
@@ -94,6 +118,51 @@ test("a year has an end, and a broken file is not an empty one", () => {
   assert.equal(g.reward(me), 2);
   writeFileSync(join(dir, "plan_gifts.json"), "{broken");
   assert.throws(open);
+});
+
+test("a friend who listened is not forgotten: the days come later, once", () => {
+  const { open, join1, left, heard, accounts, clock, invites } = make();
+  const me = "aaaaaaaaaaaa";
+  let g = open();
+  const [bob, own] = [join1("bob"), "bbbbbbbbbbbb"];
+  accounts.signup({ username: "owner", password: "password1", uid: own });
+  accounts.extendPlan(own, { plan: "family", days: 400, orderId: "f" }, clock.t);
+  accounts.joinFamily(own, me, clock.t);
+  assert.equal(g.listened(bob), false); // nothing heard yet
+  heard[bob] = plays(12, 3);
+  assert.equal(g.listened(bob, () => false), false); // switched off for the inviter
+  assert.equal(g.listened(bob), true);
+  assert.equal(g.listened(bob), false); // written down once
+  assert.equal(g.reward(me), 0); // in a family: not now
+  clock.t += 70 * DAY; // long after the months that are looked at
+  accounts.leaveFamily(own, me, clock.t);
+  g = open();
+  assert.equal(g.reward(me), 1);
+  assert.deepEqual([left(me), invites.quotaOf(me), g.rewarded(bob)], [14, 4, true]);
+  assert.deepEqual([g.listened(bob), g.reward(me), open().reward(me), left(me)], [false, 0, 0, 14]);
+});
+
+test("asking while in a family writes it down too; the yearly end counts what still waits", () => {
+  const { open, join1, heard, accounts, clock, invites, left } = make();
+  const me = "aaaaaaaaaaaa";
+  const own = "bbbbbbbbbbbb";
+  invites.setQuota(me, 30);
+  const friends = Array.from({ length: GIFTS.perYear + 2 }, (_, i) => join1(`friend${i}`));
+  accounts.signup({ username: "owner", password: "password1", uid: own });
+  accounts.extendPlan(own, { plan: "family", days: 400, orderId: "f" }, clock.t);
+  accounts.joinFamily(own, me, clock.t);
+  heard[friends[0]] = plays(12, 3);
+  const g = open();
+  assert.equal(g.reward(me), 0);
+  assert.equal(g.listened(friends[0]), false); // written down by the ask
+  for (const f of friends.slice(1)) {
+    heard[f] = plays(12, 3);
+    g.listened(f);
+  }
+  accounts.leaveFamily(own, me, clock.t);
+  assert.equal(g.reward(me), GIFTS.perYear);
+  assert.equal(left(me), GIFTS.perYear * 14);
+  assert.equal(g.reward(me), 0);
 });
 
 test("support: people with a plan are answered first, but only while they wait", () => {

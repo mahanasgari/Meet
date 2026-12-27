@@ -6,15 +6,19 @@
 // places out; it does so in one step, so the maximum always holds.
 import { randomBytes } from "node:crypto";
 import { newCode, normalizeCode } from "./invites.js";
+import { Repeats, deviceNumber } from "./repeats.js";
 
 /** A place nobody made an account on is given back after this. */
 export const PLACE_KEEP_MS = 30 * 86_400_000;
 const MAX_PEOPLE = 100_000;
+/** A device that asks again this soon (its answer got lost) has its place already. */
+const SAME_DEVICE_MS = 30 * 60_000;
 
 export class LaunchCodes {
   /** [backend] (shared_docs) keeps the codes; [readOnly]: a mirror. */
   constructor({ invites, accounts, backend, readOnly = false, now = Date.now }) {
     Object.assign(this, { invites, accounts, backend, readOnly, now });
+    this.given = new Repeats({ keepMs: SAME_DEVICE_MS, max: 5000, now: () => this.now() }); // device + code -> uid
     const load = () => Object.assign(Object.create(null), backend.load());
     this.data = load();
     backend.onChange(() => (this.data = load()));
@@ -32,6 +36,23 @@ export class LaunchCodes {
   /** The place [uid] has on [code], or null. */
   placeOf(code, uid) {
     return (uid && this.#places(normalizeCode(code)).find((e) => e.uid === uid)) || null;
+  }
+
+  #given(device, key) {
+    return deviceNumber(device) && Repeats.key(device, "launch", key);
+  }
+
+  /**
+   * The place [device] (the app's own number) just got on [code], or null:
+   * { uid, created, refusal }. [refusal]: why it can't be had again. Once it
+   * is an account, the number opens nothing (invite_used).
+   */
+  placeOfDevice(code, device) {
+    const key = this.#given(device, normalizeCode(code));
+    const place = key && this.placeOf(code, this.given.get(key));
+    if (!place) return null;
+    const refusal = place.disabled ? "blocked" : this.accounts.usernameOf(place.uid) ? "invite_used" : null;
+    return { uid: place.uid, created: place.created, refusal };
   }
 
   #clean({ label, max, endsAt, paused }) {
@@ -65,23 +86,35 @@ export class LaunchCodes {
     return this.describe(key);
   }
 
-  /** Why nobody new can use [code] now (code_paused, code_ended, code_full), or null. */
-  refusal(code) {
+  /**
+   * Why nobody new can use [code] now (code_paused, code_ended, code_full), or
+   * null. A [device] that has a place already isn't new (placeOfDevice).
+   */
+  refusal(code, device = null) {
     const key = normalizeCode(code);
     const c = this.data[key];
     if (!c) return "invalid_code";
+    const had = this.placeOfDevice(key, device);
+    if (had) return had.refusal;
     if (c.paused) return "code_paused";
     if (c.endsAt && this.now() >= Date.parse(c.endsAt)) return "code_ended";
     this.sweep();
     return this.#places(key).length >= c.max ? "code_full" : null;
   }
 
-  /** A new uid with a place on [code]; the check and the taking are one step. Null when refused. */
-  claim(code) {
+  /**
+   * A new uid with a place on [code], or the one [device] got just now; the
+   * check and the taking are one step. Null when refused.
+   */
+  claim(code, device = null) {
     if (this.readOnly) throw new Error("home_unreachable");
-    if (this.refusal(code)) return null;
+    if (this.refusal(code, device)) return null;
     const key = normalizeCode(code);
-    const uid = randomBytes(6).toString("hex");
+    const had = this.placeOfDevice(key, device);
+    const uid = had?.uid || randomBytes(6).toString("hex");
+    const given = this.#given(device, key);
+    if (given) this.given.keep(given, uid);
+    if (had) return uid;
     this.invites.member({ uid, name: `${this.data[key].label}: no account yet`, source: "launch", launch: key, now: this.now() });
     return uid;
   }

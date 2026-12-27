@@ -116,3 +116,71 @@ test("through the real server: friends see it, others don't; an invite reaches a
   await poll(ali, { friends: false, room });
   assert.deepEqual((await get("/account/friends/now", bahar)).body.friends, []);
 });
+
+test("a room invite answered on one device closes on the others, once", async () => {
+  const [host, me] = [who.cyrus_now, who.ali_now]; // friends since the test above
+  const since = new Map();
+  const poll = async (device) => {
+    const r = await s.post("/connect/poll", { device, name: device, platform: "android", wait: 0, since: since.get(device) || 0 }, me);
+    const c = r.body.commands;
+    if (c.length) since.set(device, c.at(-1).seq);
+    return c.map((x) => [x.cmd, x.args.room]);
+  };
+  const all = async () => [await poll("phone"), await poll("pc"), await poll("tab")];
+  await all();
+  const answer = (room, device, u = me) => s.post("/account/friends/invite", { answered: true, room, device }, u);
+
+  // "Not now" on the phone; the tablet hasn't asked since.
+  const room = (await s.post("/jam", {}, host)).body.roomId;
+  assert.equal((await s.post("/account/friends/invite", { user: "ali_now", room }, host)).status, 200);
+  assert.deepEqual([await poll("phone"), await poll("pc")], [[["invite", room]], [["invite", room]]]);
+  // Somebody else's answer, or another room's, closes nothing.
+  assert.equal((await answer(room, "phone", who.bahar_now)).status, 200);
+  assert.equal((await answer("zzzzzzzz", "phone")).status, 200);
+  assert.deepEqual([await poll("phone"), await poll("pc")], [[], []]);
+  assert.equal((await answer(room, "phone")).status, 200);
+  assert.deepEqual(await all(), [[], [["inviteClosed", room]], [["inviteClosed", room]]]); // no dead invite on the tablet
+  await answer(room, "phone");
+  assert.deepEqual(await all(), [[], [], []]);
+});
+
+test("joining the room is an answer too, also from an older app; a join without an invite is nothing", () => {
+  const clock = { t: 1_000_000 };
+  const f = new FriendsNow({ now: () => clock.t });
+  f.invite("ali", "bahar", { room: "r1" });
+  assert.equal(f.answered("bahar", "r2"), false);
+  assert.equal(f.answered("cyrus", "r1"), false);
+  assert.equal(f.answered("bahar", "r1"), true);
+  assert.deepEqual(f.take("bahar"), []); // not handed out any more
+  assert.equal(f.answered("bahar", "r1"), false);
+  clock.t += 31_000;
+  f.invite("ali", "bahar", { room: "r1" }); // asked again: open again
+  assert.deepEqual(f.take("bahar"), [{ room: "r1" }]);
+  f.removeAll("bahar");
+  assert.equal(f.answered("bahar", "r1"), false);
+});
+
+test("through the real server: a seat in the room closes the invite everywhere", async () => {
+  const cyrus = who.cyrus_now;
+  const poll = async (device, since = 0) => (await s.post("/connect/poll", { device, name: device, platform: "android", wait: 0, since }, cyrus)).body.commands;
+  await poll("pc");
+  const room = (await s.post("/jam", {}, who.bahar_now)).body.roomId;
+  await s.post("/account/friends", { action: "request", user: "cyrus_now" }, who.bahar_now);
+  await s.post("/account/friends", { action: "accept", user: "bahar_now" }, cyrus);
+  assert.equal((await s.post("/account/friends/invite", { user: "cyrus_now", room }, who.bahar_now)).status, 200);
+  const got = (await poll("pc")).at(-1);
+  assert.deepEqual([got.cmd, got.args.room], ["invite", room]);
+  assert.equal((await s.call("GET", `/jam/${room}?name=Cyrus&seats=1`, undefined, cyrus)).status, 200);
+  const next = await poll("pc", got.seq);
+  assert.deepEqual(next.map((c) => [c.cmd, c.args]), [["inviteClosed", { room }]]);
+  await s.call("GET", `/jam/${room}?name=Cyrus&seats=1`, undefined, cyrus); // and not at every look
+  assert.deepEqual(await poll("pc", next[0].seq), []);
+});
+
+test("an app can't keep more here than a song and its room", () => {
+  const f = new FriendsNow({ hosts: () => true });
+  const state = { playing: true, track: { id: "yt_aaaaaaaaaaa", title: "T", artist: "A", art: null }, positionMs: 0, durationMs: 9e5 };
+  for (let i = 0; i < 100; i++) f.report("ali", `d${i}`, { state, share: true, room: "r".repeat(500_000) });
+  assert.equal(f.playing.get("ali").size, 30);
+  assert.equal(f.of("ali").room, null);
+});

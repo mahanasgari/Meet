@@ -9,6 +9,20 @@ import { GRACE_MS, GROUPS, PLANS, activePlan } from "./app_channels.js";
 // No 0/O/1/I/L: recovery codes get written down and typed by hand.
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const MAX_DATA = 2_000_000;
+/** Links to shared playlists: so many, so long (as text) with the songs they had; then without those. */
+const MAX_LINKS = 1_000;
+const MAX_LINKS_TEXT = 500_000;
+
+const withoutSongs = (links) => Object.fromEntries(Object.entries(links).map(([key, { songs: _, ...link }]) => [key, link]));
+
+/** The links that can be links ("songs" may be left out of one: not known). */
+function cleanLinks(links) {
+  const good = Object.fromEntries(Object.entries(links)
+    .filter(([key, v]) => key.length <= 200 && v && typeof v === "object" && typeof v.id === "string" && v.id.length <= 64)
+    .slice(0, MAX_LINKS));
+  if (JSON.stringify(good).length <= MAX_LINKS_TEXT) return good;
+  return Object.fromEntries(Object.entries(good).map(([key, { id, at }]) => [key, { id, at }]));
+}
 
 const hashSecret = (secret, salt) => scryptSync(secret, salt, 64).toString("hex");
 
@@ -60,6 +74,10 @@ export function usernameShapeProblem(name) {
   if (RESERVED_USERNAMES.has(n) || RESERVED_USERNAMES.has(n.replace(/[._]/g, ""))) return "reserved";
   return null;
 }
+
+const GMAIL_RE = /@(gmail|googlemail)\.com$/;
+/** One spelling per Gmail mailbox: dots and "+…" in the name don't count there. */
+const mailbox = (mail) => (GMAIL_RE.test(mail) ? `${mail.split("@")[0].split("+")[0].replace(/\./g, "")}@gmail.com` : mail);
 
 export class AccountStore {
   /** [backend] (shared_docs): accounts kept in the synced store, shared by every server. */
@@ -249,6 +267,9 @@ export class AccountStore {
     this.dataDocs?.delete("account_data", uid);
     rmSync(join(this.dir, "data", `${uid}.json`), { force: true });
     for (const [name, u] of Object.entries(this.data.users)) if (u.uid === uid) delete this.data.users[name];
+    // Their seat in a family is free again; a family of theirs is over, and
+    // its members get their own time back.
+    this.#settle(this.now());
     this.#save();
   }
 
@@ -279,9 +300,12 @@ export class AccountStore {
 
   /**
    * The operator's choices for an account: [group] (which builds it gets) and
-   * [plan] with [until] (ISO day or null = no end). Missing ones stay.
+   * [plan] with [until] (ISO day or null = no end). Missing ones stay, and so
+   * does a plan that is already the one in force (the dashboard sends the plan
+   * along when only the group changes). Time frozen by a family is never
+   * dropped: it starts when the plan set here ends (at once for "free").
    */
-  setAccess(uid, { group, plan, until } = {}) {
+  setAccess(uid, { group, plan, until } = {}, now = this.now()) {
     const name = this.usernameOf(uid);
     if (!name) throw new Error("no_account");
     const u = this.data.users[name];
@@ -293,6 +317,11 @@ export class AccountStore {
       if (!Number.isFinite(t)) throw new Error("bad_until");
       end = new Date(t).toISOString();
     }
+    if (plan !== undefined) {
+      const cur = this.access(uid, now).plan;
+      const day = /^\d{4}-\d\d-\d\d$/.test(String(until || ""));
+      if (plan === cur.id && (plan === "free" ? true : end === null ? !cur.until : day ? String(cur.until || "").slice(0, 10) === until : cur.until === end)) plan = undefined;
+    }
     if (group !== undefined) {
       if (group === "everyone") delete u.group;
       else u.group = group;
@@ -301,35 +330,39 @@ export class AccountStore {
       // Out of a family it was in, and members back to their own plans.
       if (u.plan?.owner) {
         const owner = this.#user(u.plan.owner);
-        if (owner?.family) owner.family.members = owner.family.members.filter((m) => m !== uid);
-        delete u.savedPlan;
+        if (owner?.family?.members) owner.family.members = owner.family.members.filter((m) => m !== uid);
       }
       if (plan !== "family" && u.family) {
-        for (const m of u.family.members || []) this.#restoreMember(m, Date.now());
+        for (const m of u.family.members || []) this.#restoreMember(m, now, { ended: uid });
         delete u.family;
       }
       if (plan === "free") delete u.plan;
-      else u.plan = { id: plan, until: end, since: new Date().toISOString(), source: "operator" };
+      else u.plan = { id: plan, until: end, since: new Date(now).toISOString(), source: "operator" };
       if (plan === "family") u.family ||= { members: [] };
+      delete u.familyEndedAt;
+      this.#thaw(u, now);
     }
     this.#save();
-    return this.access(uid);
+    return this.access(uid, now);
   }
 
   /**
    * { group, plan: { id, until } } of an account; the plan is the one in
    * force (3 days of grace after its end: grace: true). A Family member's plan
-   * follows the owner's (plan.family: { role, owner }).
+   * follows the owner's (plan.family: { role, owner }). Their own time counts
+   * from the moment no family is in force for them, also in the minute before
+   * settleFamilies() writes it down (and on a mirror, which never does).
    */
   access(uid, now = Date.now()) {
     const u = this.data.users[this.usernameOf(uid)];
     const group = GROUPS.includes(u?.group) ? u.group : "everyone";
     if (u?.plan?.owner) {
-      const owner = this.#user(u.plan.owner);
-      const ok = owner?.plan?.id === "family" && !owner.plan.owner && (owner.family?.members || []).includes(uid);
-      const p = ok ? activePlan(owner.plan, now, { graceMs: GRACE_MS }) : { id: "free", until: null };
-      return { group, plan: p.id === "family" ? { ...p, family: { role: "member", owner: this.usernameOf(u.plan.owner) } } : p };
+      const p = this.#familyPlan(u, now);
+      if (p) return { group, plan: { ...p, family: { role: "member", owner: this.usernameOf(u.plan.owner) } } };
     }
+    const due = this.#dueTime(u, now);
+    if (due) return { group, plan: { id: due.id, until: due.ms == null ? null : new Date(now + due.ms).toISOString() } };
+    if (u?.plan?.owner) return { group, plan: { id: "free", until: null } };
     const p = activePlan(u?.plan, now, { graceMs: GRACE_MS });
     if (p.id === "family") p.family = { role: "owner", members: (u.family?.members || []).length };
     return { group, plan: p };
@@ -339,9 +372,138 @@ export class AccountStore {
     return this.data.users[this.usernameOf(uid)] || null;
   }
 
+  /** The Family plan a member record is in, or null when none is in force for it. */
+  #familyPlan(u, now, owner = this.#user(u.plan.owner)) {
+    if (owner?.plan?.id !== "family" || owner.plan.owner || !(owner.family?.members || []).includes(u.uid)) return null;
+    const p = activePlan(owner.plan, now, { graceMs: GRACE_MS });
+    return p.id === "family" ? p : null;
+  }
+
+  /**
+   * The frozen time (savedPlan) of [u] that should be running: they have some,
+   * and neither a family nor a plan of their own is in force.
+   */
+  #dueTime(u, now) {
+    const s = u?.savedPlan;
+    if (!s || s.id === "free" || !PLANS.includes(s.id)) return null;
+    if (u.plan?.owner) return this.#familyPlan(u, now) ? null : s;
+    // An owner's members keep the 3 days of grace; a plan of one's own needs none.
+    return activePlan(u.plan, now, { graceMs: u.plan?.id === "family" ? GRACE_MS : 0 }).id === "free" ? s : null;
+  }
+
+  /** Someone in no family whose plan ended: their frozen time starts now. */
+  #thaw(u, now) {
+    if (u.plan?.owner || !this.#dueTime(u, now)) return false;
+    this.#startSaved(u, now);
+    return true;
+  }
+
+  /** The frozen time becomes the plan, counted from [now] (moved, never copied). */
+  #startSaved(u, now) {
+    const s = u.savedPlan;
+    delete u.savedPlan;
+    if (s && s.id !== "free" && PLANS.includes(s.id)) u.plan = { id: s.id, until: s.ms == null ? null : new Date(now + s.ms).toISOString(), since: new Date(now).toISOString(), source: s.source || "restored" };
+    else delete u.plan;
+  }
+
+  /**
+   * The end of [uid]'s own time (ms), whether it runs or waits while a family
+   * is in force, and since when it has run without a break: { end, since }.
+   * end null: none, or no end; since null: not known.
+   */
+  ownTime(uid, now = this.now()) {
+    const u = this.#user(uid);
+    const p = u?.plan?.owner ? null : activePlan(u?.plan, now, { graceMs: GRACE_MS });
+    const run = p?.until ? Date.parse(p.until) : null;
+    const wait = u?.savedPlan?.ms ? Math.max(run ?? 0, now) + u.savedPlan.ms : null;
+    return { end: wait ?? run, since: run ? Date.parse(u.plan.since) || null : null };
+  }
+
+  /** Time of their own that waits while a family (or a plan set by hand) runs: { id, days } (days null: no end), or null. */
+  frozenTime(uid) {
+    const s = this.#user(uid)?.savedPlan;
+    return s ? { id: s.id, days: s.ms == null ? null : Math.round(s.ms / DAY) } : null;
+  }
+
+  /** Did [uid]'s family end without them leaving it? Said for [days] after. */
+  familyEnded(uid, now = Date.now(), days = 14) {
+    const u = this.#user(uid);
+    if (u?.plan?.owner && this.#familyPlan(u, now)) return false;
+    // Still a member of an owner who has another plan now: since that began.
+    return Date.parse((u?.plan?.owner ? this.#user(u.plan.owner)?.plan?.since : u?.familyEndedAt) || "") > now - days * DAY;
+  }
+
+  /**
+   * Every member gets their own time back once their family is no longer in
+   * force (owner deleted, on another plan, or past the 3 days of grace), and
+   * seats of accounts that are gone are free again. Home runs this every
+   * minute. The time moves out of savedPlan in the same write that starts it,
+   * so running it again finds nothing to do.
+   *
+   * A member with no time of their own keeps the seat while the owner's
+   * account exists: an owner who renews late has them back without inviting
+   * again. One whose own time started has left the family: freezing it again
+   * needs their yes (a new invite).
+   *
+   * Returns the members taken out: [{ uid, owner, plan: { id, until } | null }].
+   */
+  settleFamilies(now = this.now()) {
+    const { changed, out } = this.#settle(now);
+    if (changed) this.#save();
+    return out;
+  }
+
+  #settle(now) {
+    const users = Object.values(this.data.users);
+    const byUid = new Map(users.map((u) => [u.uid, u]));
+    const out = [];
+    let changed = false;
+    for (const u of users) {
+      const list = u.family?.members;
+      if (!Array.isArray(list) || !list.length) continue;
+      const keep = list.filter((m) => byUid.get(m)?.plan?.owner === u.uid);
+      if (keep.length === list.length) continue;
+      u.family.members = keep;
+      changed = true;
+    }
+    for (const u of users) {
+      if (!u.plan?.owner) {
+        if (u.savedPlan && this.#thaw(u, now)) changed = true;
+        continue;
+      }
+      const owner = byUid.get(u.plan.owner) || null;
+      if (this.#familyPlan(u, now, owner)) continue;
+      const seat = Boolean(owner && !owner.plan?.owner && (owner.family?.members || []).includes(u.uid));
+      if (seat && !u.savedPlan) continue;
+      const from = u.plan.owner;
+      if (seat) owner.family.members = owner.family.members.filter((m) => m !== u.uid);
+      this.#startSaved(u, now);
+      u.familyEndedAt = new Date(now).toISOString();
+      changed = true;
+      out.push({ uid: u.uid, owner: from, plan: u.plan ? { id: u.plan.id, until: u.plan.until } : null });
+    }
+    return { changed, out };
+  }
+
   /** Was [orderId] already added to the account? */
   hasApplied(uid, orderId) {
     return Boolean(this.#user(uid)?.appliedOrders?.includes(orderId));
+  }
+
+  /** [days] of [plan] added to an account on plan [cur]: the plan it is then ([final]) and the time that comes. */
+  #onTop(cur, { plan, days, ratio = 2 }) {
+    const tier = (id) => (id === "family" ? Math.max(1, Number(ratio) || 2) : id === "free" ? 0 : 1);
+    let final = plan;
+    if (cur !== "free" && (tier(cur) > tier(plan) || (tier(cur) === tier(plan) && plan === "gift"))) final = cur;
+    return { tier, final, addedMs: Math.round((days * DAY * tier(plan)) / tier(final)) };
+  }
+
+  /** How many days a gift of [days] is for [uid] now (a Family owner's are worth more). Changes nothing. */
+  giftDays(uid, days, now = Date.now()) {
+    const { plan } = this.access(uid, now);
+    // Somebody else's Family: the gift comes on their own plan, later.
+    const cur = plan.family?.role === "member" ? "free" : plan.id;
+    return this.#onTop(cur, { plan: "gift", days }).addedMs / DAY;
   }
 
   /**
@@ -366,21 +528,25 @@ export class AccountStore {
       if (this.inActiveFamily(uid, now)) throw new Error("in_family");
       this.#detachMember(uid, now);
     }
-    const tier = (id) => (id === "family" ? Math.max(1, Number(ratio) || 2) : id === "free" ? 0 : 1);
+    this.#thaw(u, now);
     // A plan in grace still counts: renewing then keeps its days running on.
     const cur = activePlan(u.plan, now, { graceMs: GRACE_MS });
-    let final = plan;
-    if (cur.id !== "free" && (tier(cur.id) > tier(plan) || (tier(cur.id) === tier(plan) && plan === "gift"))) final = cur.id;
     if (cur.id !== "free" && !cur.until) throw new Error("no_end_plan");
-    const addedMs = Math.round((days * DAY * tier(plan)) / tier(final));
+    const { tier, final, addedMs } = this.#onTop(cur.id, { plan, days, ratio });
     let until = null;
     if (cur.id === "free" || cur.until) {
       const left = cur.id === "free" ? 0 : Math.max(0, Date.parse(cur.until) - now);
       until = new Date(now + Math.round((left * tier(cur.id)) / tier(final)) + addedMs).toISOString();
     }
     const since = cur.id === final && u.plan?.since ? u.plan.since : new Date(now).toISOString();
-    u.plan = { id: final, until, since, source };
+    // What a Family began on, and the orders it rests on: refunded, all of
+    // them, the time goes back to the plan before it (removePlanDays).
+    let was = final === "family" ? (cur.id === "family" ? u.plan.was : { id: cur.id === "free" ? "plus" : cur.id, source: u.plan?.source || source, orders: [] }) : null;
+    if (was && plan === "family" && orderId) was = { ...was, orders: [...was.orders, orderId] };
+    if (was?.id === "gift" && plan === "plus") was = { ...was, id: "plus", source };
+    u.plan = { id: final, until, since, source, ...(was ? { was } : {}) };
     if (final === "family") u.family ||= { members: [] };
+    delete u.familyEndedAt;
     if (orderId) u.appliedOrders = [...(u.appliedOrders || []), orderId].slice(-KEEP_ORDERS);
     this.#save();
     return { access: this.access(uid, now), addedMs, plan: final, already: false };
@@ -404,20 +570,37 @@ export class AccountStore {
       const raw = Math.max(0, Number(ms) || 0);
       return plan && tier(to) > 0 ? Math.round((raw * tier(plan)) / tier(to)) : raw;
     };
-    if (u.plan?.owner) {
+    const fromSaved = (part = 1) => {
       const s = u.savedPlan;
-      if (s && s.ms != null) {
-        s.ms -= worth(s.id);
-        if (s.ms <= 0) delete u.savedPlan;
-      }
-    } else if (u.plan && u.plan.until) {
-      const end = Date.parse(u.plan.until) - worth(u.plan.id);
+      if (!s || s.ms == null) return;
+      s.ms -= Math.round(worth(s.id) * part);
+      if (s.ms <= 0) delete u.savedPlan;
+    };
+    if (u.plan?.owner) fromSaved();
+    else if (u.plan && u.plan.until) {
+      const off = worth(u.plan.id);
+      const end = Date.parse(u.plan.until) - off;
       if (end <= now) {
+        // More than this plan had left: the rest was bought before a family froze it.
+        if (off > 0) fromSaved(Math.min(1, (now - end) / off));
         // Members go back to their own plans: the family is gone.
-        for (const m of u.family?.members || []) this.#restoreMember(m, now);
+        for (const m of u.family?.members || []) this.#restoreMember(m, now, { ended: uid });
         delete u.plan;
         delete u.family;
-      } else u.plan.until = new Date(end).toISOString();
+        this.#thaw(u, now);
+      } else {
+        u.plan.until = new Date(end).toISOString();
+        const was = u.plan.id === "family" ? u.plan.was : null;
+        if (was?.orders.includes(orderId)) {
+          was.orders = was.orders.filter((x) => x !== orderId);
+          if (!was.orders.length) {
+            // No Family is paid for any more: the rest is the plan it was made of.
+            for (const m of u.family?.members || []) this.#restoreMember(m, now, { ended: uid });
+            delete u.family;
+            u.plan = { id: was.id, until: new Date(now + Math.round((end - now) * tier("family"))).toISOString(), since: u.plan.since, source: was.source };
+          }
+        }
+      }
     }
     this.#save();
     return this.access(uid, now);
@@ -471,8 +654,17 @@ export class AccountStore {
     const m = this.#user(memberUid);
     // Still listed in a family that ended: out of it first (own time back).
     if (m.plan?.owner) this.#detachMember(memberUid, now);
+    this.#thaw(m, now);
     const own = activePlan(m.plan, now);
-    if (own.id !== "free") m.savedPlan = { id: own.id, ms: own.until ? Math.max(0, Date.parse(own.until) - now) : null, source: m.plan.source || null };
+    if (own.id !== "free") {
+      // Added to time that already waits (behind a plan set by hand).
+      const ms = own.until ? Math.max(0, Date.parse(own.until) - now) : null;
+      const s = m.savedPlan;
+      m.savedPlan = s
+        ? { id: own.id === "plus" ? own.id : s.id, ms: s.ms == null || ms == null ? null : s.ms + ms, source: m.plan.source || s.source || null }
+        : { id: own.id, ms, source: m.plan.source || null };
+    }
+    delete m.familyEndedAt;
     m.plan = { id: "family", owner: ownerUid, since: new Date(now).toISOString() };
     owner.family ||= { members: [] };
     owner.family.members.push(memberUid);
@@ -495,22 +687,25 @@ export class AccountStore {
     this.#restoreMember(memberUid, now);
   }
 
-  #restoreMember(memberUid, now) {
+  /** [ended]: the owner whose family is over (the member is told); other families' members are left alone. */
+  #restoreMember(memberUid, now, { ended = null } = {}) {
     const m = this.#user(memberUid);
-    if (!m) return;
-    const s = m.savedPlan;
-    if (s && PLANS.includes(s.id)) m.plan = { id: s.id, until: s.ms == null ? null : new Date(now + s.ms).toISOString(), since: new Date(now).toISOString(), source: s.source || "restored" };
-    else delete m.plan;
-    delete m.savedPlan;
+    if (!m?.plan?.owner || (ended && m.plan.owner !== ended)) return;
+    this.#startSaved(m, now);
+    if (ended) m.familyEndedAt = new Date(now).toISOString();
   }
 
-  /** The owner removes a member, or a member leaves ([memberUid] = themselves). */
+  /**
+   * The owner removes a member, or a member leaves ([memberUid] = themselves).
+   * A seat whose account is gone is freed the same way.
+   */
   leaveFamily(ownerUid, memberUid, now = Date.now()) {
     const owner = this.#user(ownerUid);
-    const m = this.#user(memberUid);
-    if (!owner || !m || m.plan?.owner !== ownerUid) throw new Error("not_member");
-    owner.family.members = (owner.family?.members || []).filter((x) => x !== memberUid);
-    this.#restoreMember(memberUid, now);
+    const mine = this.#user(memberUid)?.plan?.owner === ownerUid;
+    const seat = Boolean(owner?.family?.members?.includes(memberUid));
+    if (!owner || (!mine && !seat)) throw new Error("not_member");
+    if (seat) owner.family.members = owner.family.members.filter((x) => x !== memberUid);
+    if (mine) this.#restoreMember(memberUid, now);
     this.#save();
     return this.access(memberUid, now);
   }
@@ -632,6 +827,12 @@ export class AccountStore {
     u.lastLoginAt = new Date().toISOString();
     this.#save();
     return u.uid;
+  }
+
+  /** Is [password], and the recovery code when one is given, what [uid]'s account has now? */
+  holds(uid, { password, recoveryCode = null }) {
+    const u = this.data.users[this.usernameOf(uid)];
+    return this.checkPassword({ uid, password }) && (!recoveryCode || matches(normalizeRecovery(recoveryCode), u.recoverySalt, u.recoveryHash));
   }
 
   recover({ username, recoveryCode, newPassword }) {
@@ -805,11 +1006,21 @@ export class AccountStore {
     if (!mail) return null;
     const own = this.#findBy("email", mail);
     if (own) return own;
-    for (const [username, u] of Object.entries(this.data.users)) {
-      // An account that confirmed another address since is not this one's.
-      if (!u.email && u.googleSub && String(u.googleEmail || "").trim().toLowerCase() === mail) return { username, ...u };
-    }
-    return null;
+    // An account that confirmed another address since is not this one's.
+    const google = (same) => Object.entries(this.data.users).find(([, u]) => !u.email && u.googleSub && u.googleEmail && same(String(u.googleEmail).trim().toLowerCase()));
+    const box = mailbox(mail);
+    const found =
+      google((m) => m === mail) ||
+      // The same Gmail mailbox written another way (dots, "+…", googlemail).
+      (GMAIL_RE.test(mail) ? Object.entries(this.data.users).find(([, u]) => u.email && mailbox(u.email) === box) || google((m) => mailbox(m) === box) : null);
+    return found ? { username: found[0], ...found[1] } : null;
+  }
+
+  /** The names of accounts that use [email] in any way, for the admin: may be the same person. */
+  namesWithEmail(email) {
+    const box = mailbox(String(email || "").trim().toLowerCase());
+    if (!box) return [];
+    return Object.entries(this.data.users).filter(([, u]) => [u.email, u.googleEmail].some((m) => m && mailbox(String(m).trim().toLowerCase()) === box)).map(([name]) => name);
   }
 
   #link(uid, field, value) {
@@ -845,7 +1056,7 @@ export class AccountStore {
   #loginOrRegisterBy(field, value, uid) {
     const existing = field === "email" ? this.findForEmail(value) : this.#findBy(field, value);
     if (existing) {
-      if (field === "email") this.data.users[existing.username].email = value;
+      if (field === "email") this.data.users[existing.username].email ||= value;
       this.data.users[existing.username].lastLoginAt = new Date().toISOString();
       this.#save();
       return { uid: existing.uid, username: existing.username, created: false };
@@ -875,8 +1086,37 @@ export class AccountStore {
     return this.#fileData(uid);
   }
 
-  putData(uid, data, now = Date.now()) {
-    const text = JSON.stringify({ data, updatedAt: now });
+  /**
+   * Saves [uid]'s synced data and returns its time. [basedOn]: the time of
+   * the copy it was merged from; throws "changed" when a newer one is stored
+   * (the app reads and merges again). Older apps don't send it.
+   *
+   * `changes` (what was added and removed when) and `savedLists` (which shared
+   * playlist a saved one follows) stay when an app that doesn't know them
+   * leaves them out, so the newer apps still have them. When there is no room
+   * for both, the links go first: `changes` is long and grows again.
+   */
+  putData(uid, data, now = Date.now(), { basedOn = null } = {}) {
+    const old = this.getData(uid);
+    if (Number.isFinite(basedOn) && old.updatedAt !== basedOn) throw new Error("changed");
+    // Each save has its own time, also two in the same millisecond.
+    if (basedOn !== null) now = Math.max(now, old.updatedAt + 1);
+    const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+    if (plain(data) && plain(data.savedLists)) data = { ...data, savedLists: cleanLinks(data.savedLists) };
+    let text = JSON.stringify({ data, updatedAt: now });
+    const keep = (key, value) => {
+      const kept = { ...data, [key]: value };
+      const more = JSON.stringify({ data: kept, updatedAt: now });
+      if (more.length > MAX_DATA) return false;
+      data = kept;
+      text = more;
+      return true;
+    };
+    for (const key of ["savedLists", "changes"]) {
+      const value = old.data?.[key];
+      if (!plain(data) || key in data || !plain(value)) continue;
+      if (!keep(key, value) && key === "savedLists") keep(key, withoutSongs(value));
+    }
     if (text.length > MAX_DATA) throw new Error("too_big");
     this.dataDocs?.put("account_data", uid, { data, updatedAt: now }, now);
     const d = join(this.dir, "data");

@@ -18,12 +18,26 @@ registerHooks({
     /^(@livekit\/|livekit-server-sdk|telegram(\/|$)|big-integer)/.test(name) ? { url: stand, shortCircuit: true } : next(name, ctx),
 });
 
+const used = new Set();
 const real = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === "string" ? input : (input.url ?? input.href));
   if (url.hostname === "127.0.0.1") return real(input, init);
   if (url.href === "https://www.googleapis.com/oauth2/v3/certs") return Response.json({ keys: [JSON.parse(process.env.TEST_GOOGLE_JWK)] });
   // The desktop exchange: the test's "code" is the ID token itself.
-  if (url.href === "https://oauth2.googleapis.com/token") return Response.json({ id_token: new URLSearchParams(init.body).get("code") });
+  // With TEST_GOOGLE_ONCE it takes a moment, works once per code (as Google's),
+  // is written to the log, and "down" gets no answer.
+  if (url.href === "https://oauth2.googleapis.com/token") {
+    const code = new URLSearchParams(init.body).get("code");
+    if (process.env.TEST_GOOGLE_ONCE) {
+      console.log("[test] google asked");
+      await new Promise((r) => setTimeout(r, 200));
+      if (code === "down") throw new Error("offline");
+      if (used.has(code)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      used.add(code);
+    }
+    return Response.json({ id_token: code });
+  }
+  if (process.env.TEST_YTM && url.pathname === "/youtubei/v1/next") return new Response(process.env.TEST_YTM, { headers: { "content-type": "application/json" } });
   throw new Error(`offline: ${url.hostname}`);
 };

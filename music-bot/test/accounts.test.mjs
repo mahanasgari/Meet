@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -47,6 +47,60 @@ test("data round trip and size limit", () => {
   assert.deepEqual(s.getData(U), { data: { a: [1, 2] }, updatedAt: 123 });
   assert.throws(() => s.putData(U, "x".repeat(2_000_001)), /too_big/);
   assert.deepEqual(s.getData(U).data, { a: [1, 2] });
+});
+
+test("removals stay when an older app saves without them", () => {
+  const s = store();
+  const changes = { favorites: { a: -100 }, artists: {}, playlists: {} };
+  s.putData(U, { favorites: [{ id: "b" }], changes }, 1);
+  s.putData(U, { favorites: [{ id: "a" }, { id: "b" }] }, 2);
+  assert.deepEqual(s.getData(U), { data: { favorites: [{ id: "a" }, { id: "b" }], changes }, updatedAt: 2 });
+  // An app that knows them replaces them.
+  s.putData(U, { favorites: [], changes: { favorites: { a: 5 } } }, 3);
+  assert.deepEqual(s.getData(U).data.changes, { favorites: { a: 5 } });
+  // The links of playlists saved from Explore stay the same way.
+  const savedLists = { pl_1: { id: "AAAA1111", at: 5, songs: ["a"] } };
+  s.putData(U, { favorites: [], changes: {}, savedLists }, 3);
+  s.putData(U, { favorites: [], changes: {} }, 3);
+  assert.deepEqual(s.getData(U).data.savedLists, savedLists);
+  s.putData(U, { favorites: [] }, 3);
+  assert.deepEqual(s.getData(U).data, { favorites: [], changes: {}, savedLists });
+  s.putData(U, { favorites: [], changes: { favorites: { a: 5 } }, savedLists: {} }, 3);
+  assert.deepEqual(s.getData(U).data.savedLists, {}, "an app that knows them may empty them");
+  // No room for all: the library itself is saved.
+  s.putData(U, { favorites: [], changes: { favorites: { a: 5 } }, savedLists }, 3);
+  const big = "x".repeat(1_999_940);
+  s.putData(U, { big }, 4);
+  assert.deepEqual(Object.keys(s.getData(U).data), ["big"]);
+});
+
+test("links to shared playlists: only what can be one; they stay before the list of removals", () => {
+  const s = store();
+  const link = { id: "AAAA1111", at: 5, songs: ["a"] };
+  s.putData(U, { savedLists: { ok: link, ["k".repeat(300)]: link, a: 5, b: { id: 7 }, c: { id: "x".repeat(90_000) } } }, 1);
+  assert.deepEqual(s.getData(U).data.savedLists, { ok: link });
+  // Too long with their songs: the links alone.
+  const songs = [...Array(3000)].map((_, i) => `yt_${String(i).padStart(11, "0")}`);
+  const many = Object.fromEntries([...Array(1200)].map((_, i) => [`pl_${i}`, { id: "AAAA1111", at: i, songs }]));
+  s.putData(U, { favorites: [], savedLists: many }, 2);
+  const kept = s.getData(U).data.savedLists;
+  assert.deepEqual([Object.keys(kept).length, kept.pl_7], [1000, { id: "AAAA1111", at: 7 }]);
+  // An older app's library leaves room for one of the two.
+  s.putData(U, { changes: { favorites: { ["y".repeat(1000)]: 1 } }, savedLists: { pl: { id: "AAAA1111", at: 5, songs: ["z".repeat(800)] } } }, 3);
+  s.putData(U, { big: "x".repeat(1_999_800) }, 4);
+  assert.deepEqual(s.getData(U).data.savedLists, { pl: { id: "AAAA1111", at: 5 } });
+  assert.equal(s.getData(U).data.changes, undefined);
+});
+
+test("a save based on an older copy is refused; without a base it works as before", () => {
+  const s = store();
+  assert.equal(s.putData(U, { n: 1 }, 10, { basedOn: 0 }), 10);
+  assert.throws(() => s.putData(U, { n: 2 }, 11, { basedOn: 0 }), /changed/);
+  assert.deepEqual(s.getData(U).data, { n: 1 });
+  // Two saves in one millisecond still have different times.
+  assert.equal(s.putData(U, { n: 2 }, 10, { basedOn: 10 }), 11);
+  assert.throws(() => s.putData(U, { n: 3 }, 12, { basedOn: 10 }), /changed/);
+  assert.equal(s.putData(U, { n: 4 }, 12), 12);
 });
 
 test("change password and rotate recovery", () => {

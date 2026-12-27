@@ -33,7 +33,7 @@ ENV NODE_ENV=production \
 EXPOSE 4100
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4100)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD curl -fsS -o /dev/null --max-time 4 "http://127.0.0.1:${PORT:-4100}/health" || exit 1
 
 USER node
 CMD ["node", "src/index.js"]

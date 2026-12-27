@@ -40,13 +40,45 @@ export function sit(session, uid, { limitOf, now = Date.now() }) {
       return { ok: false, limit: cap };
     }
   }
-  seats[uid] = { at: now, limit: cap };
+  seats[uid] = { ...mine, at: now, limit: cap };
   return { ok: true, added: true };
 }
 
 /** [uid] left: the seat is free at once (older apps just stop asking). */
 export function leaveSeat(session, uid) {
   if (session.seats && Object.hasOwn(session.seats, uid)) session.seats[uid].at = 0;
+}
+
+/**
+ * The guests here now, for the host's app: { id, name }. The id belongs to
+ * the person's place in this room; accounts are never sent out. [nameOf](uid):
+ * what to call a guest who set no name for rooms, or null.
+ */
+export function guestsOf(session, { nameOf = () => null, now = Date.now() } = {}) {
+  return Object.entries(session.seats || {})
+    .filter(([, s]) => live(s, now))
+    .map(([uid, s]) => {
+      s.id ||= `g${(session.guestNo = (session.guestNo || 0) + 1)}`;
+      return { id: s.id, name: s.name && s.name !== "Guest" ? s.name : nameOf(uid) || "Guest" };
+    });
+}
+
+/** The host removed guest [id]: this room is closed to them. False: no such guest. */
+export function putOut(session, id) {
+  const uid = Object.keys(session.seats || {}).find((u) => id && session.seats[u].id === id);
+  if (!uid) return false;
+  (session.out ||= []).push(uid);
+  vacate(session, uid);
+  session.quiet = true;
+  return true;
+}
+
+export const isOut = (session, uid) => Boolean(session.out?.includes(uid));
+
+/** [uid] is gone: the seat and the name in the list too. */
+export function vacate(session, uid) {
+  leaveSeat(session, uid);
+  for (const [key, p] of session.seen || []) if (p.uid === uid) session.seen.delete(key);
 }
 
 /** After a restart: everyone who was in gets a minute to come back. */
@@ -59,10 +91,17 @@ export function restoreSeats(session, savedAt, now = Date.now()) {
  * Releases up to 94 don't send seats=1. They print the body of a refused join
  * as it is, so it is plain text; and they ask again for ever on any refusal
  * of a room they are in except 404, which makes them leave it.
+ *
+ * [closed]: the room isn't open to this person. 2.0.1 leaves a room only on
+ * room_full (it shows the message), so that is the word for both.
  */
-export function refusal({ limit, knowsSeats, polling }) {
-  const message = `This room is full: its host can have ${limit} guest${limit === 1 ? "" : "s"} at a time.`;
-  if (knowsSeats) return { status: 403, json: { error: "room_full", message, limit } };
+export function refusal({ limit, closed = false, knowsSeats, polling }) {
+  const message = closed
+    ? polling
+      ? "You left the room. Start your own or join another."
+      : "You can’t join this room. Start your own or join another."
+    : `This room is full: its host can have ${limit} guest${limit === 1 ? "" : "s"} at a time.`;
+  if (knowsSeats) return { status: 403, json: { error: "room_full", message, ...(closed ? { closed } : { limit }) } };
   if (polling) return { status: 404, json: { error: "room_not_found" } };
   return { status: 403, text: message };
 }

@@ -125,7 +125,7 @@ export class LyricTiming {
   #apply(rows, body, by, now) {
     const videoId = rows[0].video_id;
     const before = this.c.lyricsGet(videoId)?.lyrics ?? null;
-    const stored = this.c.lyricsPut(videoId, body, { picked: true }, now);
+    const stored = this.c.lyricsSet(videoId, body, now);
     if (!stored) throw new Error("rejected_lyrics");
     this.db.prepare("UPDATE lyrics SET timing_at=?, timing_req=? WHERE video_id=?").run(now, rows[0].id, videoId);
     const mark = this.db.prepare("UPDATE lyric_timing SET status='approved', decided_by=?, decided_at=?, before=? WHERE id=?");
@@ -155,8 +155,8 @@ export class LyricTiming {
     if (!r) return false;
     const prev = this.db.prepare("SELECT body FROM lyric_timing WHERE video_id=? AND status='approved' AND id<>? AND sig=? ORDER BY decided_at DESC LIMIT 1")
       .get(r.video_id, id, r.sig);
-    if (prev) this.c.lyricsPut(r.video_id, JSON.parse(prev.body), { picked: true }, now);
-    else if (r.before) this.c.lyricsPut(r.video_id, JSON.parse(r.before), { picked: true }, now);
+    if (prev) this.c.lyricsSet(r.video_id, JSON.parse(prev.body), now);
+    else if (r.before) this.c.lyricsSet(r.video_id, JSON.parse(r.before), now);
     this.db.prepare("UPDATE lyrics SET timing_at=? WHERE video_id=?").run(now, r.video_id);
     this.db.prepare("UPDATE lyric_timing SET status='rejected', decided_by='admin', decided_at=? WHERE id=?").run(now, id);
     return true;

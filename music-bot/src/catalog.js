@@ -9,7 +9,9 @@ import { normSearch, cleanTag } from "./search_text.js";
 import { MoodModel, MOOD_FELT, FELT_TAG } from "./mood_model.js";
 import { PERSIAN_WEIGHT, persianWeight } from "./persian.js";
 import { LyricTiming } from "./lyric_timing.js";
+import { LyricVotes } from "./lyric_votes.js";
 import { BlockList } from "./blocked_songs.js";
+import { DONT_COUNT } from "./http_common.js";
 
 const MIN = 6e4;
 const HOUR = 36e5;
@@ -261,6 +263,7 @@ const MIGRATIONS = [
 export const MOOD_COLUMNS = { happy: "happy", sad: "sad", relaxed: "relaxed", aggressive: "aggressive", party: "party", dance: "danceability", energy: "energy" };
 const VIDEO_LEASE_MS = 10 * MIN;
 const VIDEO_RETRY_MS = HOUR;
+const VIDEO_NONE_MS = 7 * 24 * HOUR;
 const CTX_RE = /^[a-z_]{1,20}$/;
 const CRAWL_OK_MS = 30 * DAY;
 const CRAWL_FAIL_MS = DAY;
@@ -714,7 +717,13 @@ export class Catalog {
     });
   }
 
-  failed(videoId, server, error, { blocked = false, unavailable = false, refused = false } = {}, now = Date.now()) {
+  failed(videoId, server, error, { blocked = false, unavailable = false, refused = false, later = false } = {}, now = Date.now()) {
+    // The server gave the song back untried (busy): no attempt is counted.
+    if (later) {
+      this.#sql(`UPDATE jobs SET state='queued', server=NULL, lease_until=NULL, next_at=?, updated_at=?
+        WHERE video_id=? AND state='running' AND server=?`).run(now + BACKOFF[0], now, videoId, server);
+      return;
+    }
     if (refused && server) this.#noteRefused(server, videoId, now);
     this.#tx(() => {
       this.#ensureSong(videoId, now);
@@ -754,6 +763,8 @@ export class Catalog {
    *                     Scan of the songs table (~840k rows), est. 10-60 s on home's disk.
    *   artists_failed    artists(page_ok) WHERE page_ok=0: a few thousand rows.
    *                     Scan of the artists table, est. 3-6 s.
+   *   spotify_tracks_release  spotify_tracks(release_date): "New" by release
+   *                     date without sorting them all. A few seconds.
    * CATALOG_BG_INDEX=0 turns the timers off (build them offline with sqlite3
    * using the same CREATE INDEX statements instead).
    */
@@ -762,6 +773,8 @@ export class Catalog {
         WHERE state='queued' AND reason IS NOT 'crawl'`],
     ["songs_played", "CREATE INDEX IF NOT EXISTS songs_played ON songs(plays) WHERE plays>0"],
     ["artists_failed", "CREATE INDEX IF NOT EXISTS artists_failed ON artists(page_ok) WHERE page_ok=0"],
+    ["spotify_tracks_release", `CREATE INDEX IF NOT EXISTS spotify_tracks_release ON spotify_tracks(release_date)
+        WHERE spotify_id IS NOT NULL AND release_date IS NOT NULL`],
   ];
 
   #haveIndex = new Set();
@@ -923,6 +936,7 @@ export class Catalog {
   recordPlays(events) {
     this.#tx(() => {
       for (const e of events) {
+        if (e.ctx === DONT_COUNT) continue; // from a server of an earlier version
         const at = e.at ?? Date.now();
         const ctx = typeof e.ctx === "string" && CTX_RE.test(e.ctx) ? e.ctx : null;
         this.#sql("INSERT INTO plays(video_id,at,server,source,uid,ctx) VALUES(?,?,?,?,?,?)")
@@ -977,7 +991,8 @@ export class Catalog {
     return this.#tx(() => {
       const v = this.videoLookup(videoId);
       if (v?.status === "stored") return { action: "stored", video: v };
-      if (v?.status === "none") return { action: "none" };
+      // "Requested format" may also mean that a program failed on the server: asked again after a while.
+      if (v?.status === "none" && !(/requested format/i.test(v.error || "") && (v.storedAt ?? 0) < now - VIDEO_NONE_MS)) return { action: "none" };
       if (v?.status === "failed" && (v.storedAt ?? 0) > now - VIDEO_RETRY_MS) {
         return { action: "none", failed: true, error: v.error, retryAt: v.storedAt + VIDEO_RETRY_MS };
       }
@@ -1323,44 +1338,30 @@ export class Catalog {
   }
 
   /**
-   * Keep [body] for the song. A listener's own pick replaces anything; an
-   * automatic find only fills an empty slot. Lyrics reported wrong are refused.
-   * Returns true when stored.
+   * Lyrics a listener's app sends ([uid]: whose; [picked]: a source they chose).
+   * True when they are the shared copy now. Who may change it: lyric_votes.js.
    */
-  lyricsPut(videoId, body, { picked = false } = {}, now = Date.now()) {
+  lyricsPut(videoId, body, { picked = false, uid = null } = {}, now = Date.now()) {
+    return this.lyricVotes.put(videoId, body, { picked, uid }, now);
+  }
+
+  /** The shared copy as decided (an accepted timing fix). Refused (false) when these lyrics were reported wrong. */
+  lyricsSet(videoId, body, now = Date.now()) {
     const text = cleanLyrics(body);
     if (!text) return false;
     const sig = lyricsSig(text);
-    const cur = this.#sql("SELECT body, picked, rejected_json FROM lyrics WHERE video_id=?").get(videoId);
-    if (cur) {
-      if (parse(cur.rejected_json, []).includes(sig)) return false;
-      if (cur.body && !picked) return false;
-    }
-    this.#sql(`INSERT INTO lyrics(video_id, body, sig, picked, updated_at) VALUES(?,?,?,?,?)
+    const cur = this.#sql("SELECT rejected_json FROM lyrics WHERE video_id=?").get(videoId);
+    if (parse(cur?.rejected_json, []).includes(sig)) return false;
+    this.#sql(`INSERT INTO lyrics(video_id, body, sig, picked, updated_at) VALUES(?,?,?,1,?)
       ON CONFLICT(video_id) DO UPDATE SET body=excluded.body, sig=excluded.sig, picked=excluded.picked,
         updated_at=excluded.updated_at`)
-      .run(videoId, text, sig, picked ? 1 : 0, now);
+      .run(videoId, text, sig, now);
     return true;
   }
 
-  /**
-   * "Wrong lyrics": never take [lyrics] for the song again, and drop the
-   * shared copy when it's those. Without [lyrics], the shared copy is meant.
-   */
-  lyricsReject(videoId, lyrics = null, now = Date.now()) {
-    const cur = this.#sql("SELECT sig, rejected_json FROM lyrics WHERE video_id=?").get(videoId);
-    const text = lyrics ? cleanLyrics(lyrics) : null;
-    const sig = text ? lyricsSig(text) : cur?.sig;
-    if (!sig) return;
-    const rejected = [...new Set([...parse(cur?.rejected_json, []), sig])].slice(-20);
-    if (!cur) {
-      this.#sql("INSERT INTO lyrics(video_id, rejected_json, updated_at) VALUES(?,?,?)").run(videoId, JSON.stringify(rejected), now);
-    } else if (cur.sig === sig) {
-      this.#sql("UPDATE lyrics SET body=NULL, sig=NULL, picked=0, rejected_json=?, updated_at=? WHERE video_id=?")
-        .run(JSON.stringify(rejected), now, videoId);
-    } else {
-      this.#sql("UPDATE lyrics SET rejected_json=? WHERE video_id=?").run(JSON.stringify(rejected), videoId);
-    }
+  /** "Wrong lyrics" from [uid] about [lyrics], or the shared copy: one vote. True when they are gone for everyone. */
+  lyricsReject(videoId, lyrics = null, uid = null, now = Date.now()) {
+    return this.lyricVotes.wrong(videoId, lyrics, uid, now);
   }
 
   lyricsStats() {
@@ -3003,4 +3004,7 @@ export class Catalog {
   /** Listeners' lyric timing fixes (lyric_timing.js). */
   get timing() { return (this.#timing ??= new LyricTiming(this)); }
   #timing = null;
+  /** Who may change shared lyrics, and the versions before (lyric_votes.js). Home only. */
+  get lyricVotes() { return (this.#lyricVotes ??= new LyricVotes(this)); }
+  #lyricVotes = null;
 }

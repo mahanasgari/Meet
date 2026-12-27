@@ -21,7 +21,7 @@ const okUid = (u) => /^[a-f0-9]{12}$/.test(u || "");
  * Error: bad_image. Walks the segments, so a file that only starts like a
  * JPEG is refused.
  */
-export function cleanJpeg(buf) {
+export function cleanJpeg(buf, maxSide = MAX_SIDE) {
   const bad = () => new Error("bad_image");
   if (!Buffer.isBuffer(buf) || buf.length < 100 || buf[0] !== 0xff || buf[1] !== 0xd8) throw bad();
   const out = [buf.subarray(0, 2)];
@@ -50,7 +50,7 @@ export function cleanJpeg(buf) {
     if (!((m >= 0xe1 && m <= 0xef) || m === 0xfe)) out.push(seg);
     i += 2 + len;
   }
-  if (!size.w || !size.h || size.w > MAX_SIDE || size.h > MAX_SIDE) throw bad();
+  if (!size.w || !size.h || size.w > maxSide || size.h > maxSide) throw bad();
   return Buffer.concat(out);
 }
 

@@ -184,7 +184,7 @@ export function createIranCatalog({
   // v2's rec_neighbors table (local, never synced): v2 then finds neighbours
   // at request time ("light" mode), same answers' shape.
   if (usersDir) {
-    const base = new Recommender({ catalog, usersDir });
+    const base = new Recommender({ catalog, usersDir, background: true });
     const recommender = chooseRecommender(base, recommenderVersion === "v2"
       ? new RecommenderV2({ catalog, base, weights: weightsFromEnv(), ytWeight: ytWeightFromEnv(), log }) : null, recommenderVersion);
     const isMaster = (req) => extractBearerOrHeader(req) === token;
@@ -194,8 +194,8 @@ export function createIranCatalog({
         const uid = req.mpUser || (isMaster(req) ? ownerUid() : null);
         send(res, 200, catalog.blocked.hide(songRelated(catalog, recommender, url.searchParams.get("id"), uid)));
       },
-      "GET /recommend": (req, res, url) => {
-        send(res, 200, catalog.blocked.hide(recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMaster(req), ownerUid })));
+      "GET /recommend": async (req, res, url) => {
+        send(res, 200, catalog.blocked.hide(await recommendAnswer(recommender, url, { mpUser: req.mpUser, isMaster: isMaster(req), ownerUid })));
       },
       "GET /recommend/similar": (req, res, url) => {
         send(res, 200, catalog.blocked.hide(recommendSimilarAnswer(recommender, url)));

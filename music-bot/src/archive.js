@@ -3,37 +3,32 @@
 // recorded in the home server's catalog. Later plays — by anyone, on any
 // server — come from the local disk cache or the channel instead of YouTube.
 // A server YouTube is blocking hands its listeners to a healthy peer.
-import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
 import { youtubeId as videoIdFromUrl } from "./blocked_songs.js";
 import { wantedArchivedIds } from "./catalog_reads.js";
+import { AHEAD, ASK, BACKGROUND, BusyError, PLAY, downloaders, spawn } from "./child.js";
 import { DiskCache, parseRange, serveFile } from "./disk_cache.js";
+import { GrowingFile, drainOrClose } from "./growing_file.js";
+import { notCounted } from "./http_common.js";
+import { memoryFreeMb, systemKills } from "./memory.js";
 
-export { videoIdFromUrl };
+export { drainOrClose, videoIdFromUrl };
 
 const ARCHIVE_FORMAT = "bestaudio[ext=m4a]/bestaudio";
 
-/**
- * Resolves when [res] can take more (drain) or is gone (close/error), and
- * removes its listeners either way. Racing two events.once() calls left the
- * loser's listeners attached: one more per wait, hundreds on a long song
- * to a slow phone (MaxListenersExceededWarning on home).
- */
-export function drainOrClose(res) {
-  return new Promise((resolve) => {
-    const done = () => {
-      res.off("drain", done);
-      res.off("close", done);
-      res.off("error", done);
-      resolve();
-    };
-    res.on("drain", done);
-    res.on("close", done);
-    res.on("error", done);
-  });
+/** Ends a write stream; true when everything reached the disk. */
+async function endFile(file) {
+  file.end();
+  try {
+    await once(file, "finish");
+    return true;
+  } catch {
+    return false; // its error handler removed the piece
+  }
 }
+
 const COOL_MS = 20 * 60_000;
 // Songs fetched ahead at once per server, and how long a play waits for a
 // download already running here before asking YouTube itself.
@@ -41,6 +36,49 @@ const WARM_MAX = 4;
 // Fetching ahead stops when the disk gets this low (plays still work).
 const WARM_MIN_FREE = 2 * 1024 ** 3;
 const WAIT_INFLIGHT_MS = 45_000;
+// How long a play waits for a free downloader here before a peer is asked.
+const SLOT_WAIT_MS = 8_000;
+// The first bytes a peer needs for a song it has to download itself.
+const PEER_ANSWER_MS = 30_000;
+// ... and in all, before it is told to try again; a song fetched ahead waits longer.
+const PLAY_WAIT_MS = 30_000;
+const AHEAD_WAIT_MS = 60_000;
+// Peers without a place are asked again after this.
+const ASK_AGAIN_MS = 1_500;
+// With so many listeners in line here, a peer's listener is sent on at once.
+const PEER_LINE = 2;
+// A server YouTube refuses tries a song itself only this often (and only when its peers can't).
+const TRY_MS = 60_000;
+/** When a play that finds everything busy is told so. */
+const until = (req) => req.mpUntil ?? Date.now() + PLAY_WAIT_MS;
+/** The first words of an answer that isn't a song. */
+const sayingOf = async (r) => {
+  try {
+    return (await r.text()).slice(0, 2000);
+  } catch {
+    return "";
+  }
+};
+// Channel songs still being kept on disk after their listener left, at once.
+const MAX_LEFT_FILLS = 3;
+// A listener who starts this far into a song had its first piece already
+// (fetched early): the song is still kept whole for the next time.
+const NEAR_START = 1024 * 1024;
+// "Early" requests (X-MP-Early): the first piece of a song that may be played
+// soon. Never a download, this much at most, and only when nothing else waits.
+const EARLY_BYTES = 512 * 1024;
+const EARLY_MAX = 2;
+const EARLY_WAIT_MS = 1_500;
+const EARLY_MIN_FREE_MB = 60;
+// HTTP 403 again and again: background downloads rest here, longer each time.
+const FORBIDDEN_RE = /HTTP Error 403|403:? Forbidden/i;
+const FORBIDDEN_MAX = 3;
+const FORBIDDEN_REST_MS = 10 * 60_000;
+const FORBIDDEN_REST_MAX_MS = 2 * 3600_000;
+// A song no server could get: the same quick answer for this long.
+const NOWHERE_MS = 60 * 60_000;
+const NOWHERE_SHORT_MS = 30_000;
+const NOWHERE_MAX = 5_000;
 // A download that sends nothing for this long is stuck (an ffmpeg yt-dlp
 // started can hang on YouTube's connection for hours).
 const STALL_MS = 2 * 60_000;
@@ -59,9 +97,21 @@ const UNAVAILABLE_RE = /private video|has been removed|account associated with t
 // Not retried on THIS server for 30 days once yt-dlp said so (about 540 failed
 // runs a day asked YouTube again and again). Only this server skips: others
 // still try, because YouTube also says "Video unavailable" to a server it
-// distrusts. "Sign in to confirm you're not a bot" is never in here (BLOCKED_RE).
-export const PERMANENT_RE = /video unavailable|this video is not available|requested format is not available/i;
+// distrusts. "Sign in to confirm you're not a bot" is never in here (BLOCKED_RE),
+// nor "Requested format is not available": yt-dlp says that too when a program
+// it needs has failed here.
+export const PERMANENT_RE = /video unavailable|this video is not available/i;
+/** Does yt-dlp's [error] say the song itself can't be had (not: try again)? */
+export const isGone = (error) => !BLOCKED_RE.test(error) && (PERMANENT_RE.test(error) || UNAVAILABLE_RE.test(error));
+/** Did YouTube say what is wrong (not: a program failed here)? */
+export const isClear = (error) => [BLOCKED_RE, PERMANENT_RE, UNAVAILABLE_RE, SERVER_REFUSED_RE, FORBIDDEN_RE].some((re) => re.test(error));
 export const DEAD_MS = 30 * 864e5;
+// Songs remembered by an earlier version, which took unclear answers too: they
+// count for a day, then the song is asked for again. So many an hour, for
+// listeners and for work nobody waits for.
+const OLD_DEAD_MS = 864e5;
+const OLD_LOOKS = 60;
+const OLD_LOOKS_BACKGROUND = 10;
 const DEAD_MAX = 100_000;
 const SERVER_REFUSED_RE = /video unavailable|this video is unavailable|not available in your country|uploader has not made this video available/i;
 
@@ -235,6 +285,16 @@ export class HomeLink {
       return null;
     }
   }
+  /** An archived copy of the same song (Catalog.standInFor), or null. */
+  standIn(id) {
+    if (this.catalog) return this.catalog.standInFor(id);
+    return this.#replicaRead((r) => r.standInFor(id));
+  }
+  /** A stored song as this server's own copy of the catalog knows it, or null. */
+  storedHere(id) {
+    const song = this.#replicaRead((r) => r.lookup(id));
+    return song?.status === "stored" && song.msgId ? song : null;
+  }
   async stored(id, info) {
     if (this.catalog) return this.catalog.stored(id, info);
     return this.#write("/archive/stored", { id, info }, 15000, (r) => r.stored(id, info));
@@ -333,14 +393,16 @@ export class HomeLink {
       throw e;
     }
   }
-  async lyricsPut(id, lyrics, picked) {
-    if (this.catalog) return this.catalog.lyricsPut(id, lyrics, { picked });
-    const r = await this.#write("/archive/lyrics-put", { id, lyrics, picked }, 8000, (c) => ({ stored: c.lyricsPut(id, lyrics, { picked }) }));
-    return r.stored === true;
+  // Only home changes them (it counts who agrees: lyric_votes.js), so the
+  // listener's account id [uid] goes along. Home down: nothing changes; the
+  // listener's own device keeps what they chose.
+  async lyricsPut(id, lyrics, { picked = false, uid = null } = {}) {
+    if (this.catalog) return this.catalog.lyricsPut(id, lyrics, { picked, uid });
+    return (await this.post("/archive/lyrics-put", { id, lyrics, picked, uid }, 8000)).stored === true;
   }
-  async lyricsReject(id, lyrics = null) {
-    if (this.catalog) return this.catalog.lyricsReject(id, lyrics);
-    await this.#write("/archive/lyrics-reject", { id, lyrics }, 8000, (c) => c.lyricsReject(id, lyrics));
+  async lyricsReject(id, lyrics = null, uid = null) {
+    if (this.catalog) return this.catalog.lyricsReject(id, lyrics, uid);
+    return (await this.post("/archive/lyrics-reject", { id, lyrics, uid }, 8000)).removed === true;
   }
   // Lyric timing fixes (lyric_timing.js): sent to home, a listener's own read from the copy.
   async timingSubmit(fix) {
@@ -390,14 +452,21 @@ export class Archive {
     this.deadFile = o.dir ? join(o.dir, "unavailable-ids.json") : null;
     /** @type {Map<string, number>} video id -> when yt-dlp last said it is unavailable */
     this.dead = new Map();
+    /** Those of [dead] an earlier version wrote down. */
+    this.oldDead = new Set();
+    this.oldLooks = [];
     try {
-      for (const [id, at] of JSON.parse(readFileSync(this.deadFile, "utf8"))) this.dead.set(id, at);
+      for (const [id, at, clear] of JSON.parse(readFileSync(this.deadFile, "utf8"))) {
+        this.dead.set(id, Math.min(at, Date.now()));
+        if (!clear) this.oldDead.add(id);
+      }
     } catch {
       // none yet
     }
     this.jobRuns = new Set();
     this.stallMs ??= STALL_MS;
     this.exitGraceMs ??= EXIT_GRACE_MS;
+    this.systemEnded = new Map(); // song -> times the system ended its download
     this.queueDir = join(o.dir, "uploads");
     mkdirSync(this.queueDir, { recursive: true });
     this.coolUntil = 0;
@@ -413,6 +482,17 @@ export class Archive {
     this.stored = new Map();
     this.storedAt = 0;
     this.storedFile = join(o.dir, "stored-index.json");
+    this.slots ??= downloaders;
+    this.systemKills ??= systemKills;
+    /** @type {Map<string, {slot: object, file: GrowingFile | null}>} downloads here, by video id */
+    this.works = new Map();
+    this.starting = 0; // plays that have not sent their first byte yet
+    this.early = 0;
+    this.leftFills = 0;
+    this.forbidden = 0; // HTTP 403s in a row
+    this.restUntil = 0; // background downloads rest until then
+    /** @type {Map<string, {until: number, error: string}>} songs no server could get */
+    this.nowhere = new Map();
     this.jobTimes = [];
     this.peerCache = { at: 0, list: [] };
     this.counters = { disk: 0, telegram: 0, youtube: 0, peer: 0, downloads: 0, uploads: 0, uploadErrors: 0, blocked: 0, bale: 0 };
@@ -422,7 +502,9 @@ export class Archive {
   start() {
     this.tg.connect().catch((e) => this.log.error("[archive] telegram connect:", e.message));
     this.bale?.connect().catch((e) => this.log.error("[archive] bale connect:", e.message));
-    if (!this.home.catalog) {
+    // A mirror with its own copy of the catalog reads it there (newer than
+    // this list, and hundreds of thousands of entries less in memory).
+    if (!this.home.catalog && !this.home.replica) {
       this.loadStored();
       void this.syncStored();
       setInterval(() => void this.syncStored(), 5 * 60_000).unref();
@@ -434,6 +516,35 @@ export class Archive {
 
   cooling() {
     return Date.now() < this.coolUntil;
+  }
+
+  /** YouTube refuses download after download here: no new ones nobody waits for. */
+  resting(now = Date.now()) {
+    return now < this.restUntil;
+  }
+
+  #noteForbidden(now = Date.now()) {
+    if (this.resting(now)) return;
+    if (++this.forbidden < FORBIDDEN_MAX) return;
+    const rest = Math.min(FORBIDDEN_REST_MAX_MS, FORBIDDEN_REST_MS * 2 ** (this.forbidden - FORBIDDEN_MAX));
+    this.restUntil = now + rest;
+    this.log.error(`[archive] ${this.forbidden} downloads in a row refused (403); background downloads rest for ${Math.round(rest / 60_000)} min`);
+  }
+
+  /** No server could get [id]: for a while its plays get the same answer at once ([lasting]: longer). */
+  noteNowhere(id, error, lasting = false, now = Date.now()) {
+    if (!id) return;
+    this.nowhere.delete(id);
+    if (this.nowhere.size >= NOWHERE_MAX) this.nowhere.delete(this.nowhere.keys().next().value);
+    this.nowhere.set(id, { until: now + (lasting ? NOWHERE_MS : NOWHERE_SHORT_MS), error: String(error).slice(0, 200), lasting });
+  }
+
+  #nowhereNow(id, now = Date.now()) {
+    const n = this.nowhere.get(id);
+    if (!n) return null;
+    if (n.until > now) return n;
+    this.nowhere.delete(id);
+    return null;
   }
 
   loadStored() {
@@ -476,6 +587,7 @@ export class Archive {
 
   play(id, source, req) {
     this.counters[source] = (this.counters[source] || 0) + 1;
+    if (notCounted(req)) return;
     const ctx = String(req?.headers?.["x-mp-context"] || "");
     this.events.push({
       videoId: id,
@@ -506,7 +618,77 @@ export class Archive {
   async handleAudio(req, res, pageUrl, quality) {
     const id = videoIdFromUrl(pageUrl);
     if (!id) return false;
+    if (req.headers["x-mp-early"] === "1") {
+      await this.serveEarly(req, res, id);
+      return true;
+    }
+    this.starting++;
+    let counted = true;
+    const begun = () => {
+      if (counted) this.starting--;
+      counted = false;
+    };
+    res.once?.("close", begun);
+    const writeHead = res.writeHead;
+    if (writeHead) {
+      res.writeHead = function (...args) {
+        begun();
+        return writeHead.apply(this, args);
+      };
+    }
+    try {
+      return await this.#playAudio(req, res, id, pageUrl, quality);
+    } finally {
+      // Still on its way (a download started for it): begun() at its first byte.
+      if (!this.works.has(id)) begun();
+    }
+  }
+
+  /**
+   * The first piece of a song that may be played soon (X-MP-Early: 1): from
+   * disk or the channel, 512 KB at most, always 206. It never starts a
+   * download, isn't counted as a play, and waits behind plays: 404 when the
+   * song isn't here, 429 when the server has better things to do.
+   */
+  async serveEarly(req, res, id) {
+    res.setHeader("X-MP-Early", "1");
+    const answer = (status, error) => {
+      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...(status === 429 ? { "Retry-After": "5" } : {}) });
+      res.end(JSON.stringify({ error }));
+    };
+    const asked = parseRange(req.headers.range, Number.MAX_SAFE_INTEGER);
+    const start = asked && asked !== "unsatisfiable" ? asked.start : 0;
+    const end = Math.min(asked && asked !== "unsatisfiable" ? asked.end : Infinity, start + EARLY_BYTES - 1);
+    if (start > NEAR_START) return answer(416, "early_only");
+    const early = { headers: { range: `bytes=${start}-${end}` }, method: req.method, on: (...a) => req.on(...a) };
+    if (this.cache.has(id)) {
+      this.counters.early = (this.counters.early || 0) + 1;
+      return serveFile(early, res, this.cache.path(id), { mime: DiskCache.mimeOf(this.cache.path(id)), extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
+    }
+    const song = this.stored.get(id) || this.home.storedHere?.(id) || (this.home.catalog ? this.home.catalog.lookup(id) : null);
+    if (!song?.msgId || (song.status && song.status !== "stored")) return answer(404, "not_ready");
+    if (this.early >= EARLY_MAX) return answer(429, "busy");
+    this.early++;
+    try {
+      for (let t = Date.now(); this.#busy(); ) {
+        if (Date.now() - t > EARLY_WAIT_MS || res.destroyed) return answer(429, "busy");
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      this.counters.early = (this.counters.early || 0) + 1;
+      if (!(await this.serveFromTelegram(early, res, id, song, { noCache: true }))) answer(404, "not_ready");
+    } finally {
+      this.early--;
+    }
+  }
+
+  /** Is a listener waiting for something, or memory short? */
+  #busy() {
+    return this.starting > 0 || !this.slots.hasRoom(AHEAD) || (this.freeMemoryMb ?? memoryFreeMb)() < EARLY_MIN_FREE_MB;
+  }
+
+  async #playAudio(req, res, id, pageUrl, quality) {
     const hop = req.headers["x-mp-hop"] === "1";
+    req.mpUntil = Date.now() + (this.answerMs ?? PLAY_WAIT_MS);
 
     const fromDisk = () => {
       this.cache.touch(id);
@@ -519,13 +701,25 @@ export class Archive {
     // for that rather than asking YouTube a second time.
     const running = this.pending.get(id);
     if (running) {
+      const work = this.works.get(id);
+      work?.slot.raise(PLAY); // fetched ahead until now; somebody waits for it now
+      if (work) {
+        // It has no place yet: as for a new download, a peer may have one, and
+        // the listener isn't left waiting for good.
+        const where = await this.#placeOrPeer(req, res, pageUrl, quality, work);
+        if (where === "busy") this.#sayBusy(res);
+        if (where !== "here") return true;
+        // From the start: along with the download. (A player that asks for a
+        // range needs the finished file.)
+        if (!req.headers.range && (await this.#follow(req, res, id, work))) return true;
+      }
       await Promise.race([running, new Promise((r) => setTimeout(r, WAIT_INFLIGHT_MS).unref())]);
       if (this.cache.has(id)) return fromDisk();
     }
 
     // Known stored (mirror's own index): straight from the channel, no call
     // to home. If the channel copy fails, the usual path below takes over.
-    const known = this.stored.get(id);
+    const known = this.stored.get(id) || this.home.storedHere?.(id);
     if (known?.msgId && (await this.serveFromTelegram(req, res, id, known))) {
       this.play(id, "telegram", req);
       return true;
@@ -539,7 +733,19 @@ export class Archive {
         this.play(id, "telegram", req);
         return true;
       }
-      if (await this.proxyToPeer(req, res, pageUrl, quality)) return true;
+      if (await this.#askPeers(req, res, pageUrl, quality)) return true;
+    }
+
+    // Another server's listener, and no place for a new song: said without
+    // claiming it (there would be nothing but giving it back). What home knows
+    // about it is still answered below.
+    const no = hop ? this.#notHere(req, hop) : 0;
+    if (no) {
+      const song = await this.home.lookup(id).catch(() => null);
+      if (song?.status !== "stored" && song?.status !== "unavailable") {
+        this.#sayBusy(res, no);
+        return true;
+      }
     }
 
     let c = null;
@@ -569,15 +775,148 @@ export class Archive {
         return true;
       }
     }
+    // Nobody had it a moment ago: the same answer, without asking everyone again.
+    const nowhere = c?.action === "download" || c?.action === "unavailable" ? this.#nowhereNow(id) : null;
+    if (nowhere && !hop && !req.headers["x-yt-cookie"] && !req.headers["x-yt-cookie-b64"]) {
+      if (c.action === "download") void this.#reportFailed(id, nowhere.error, { later: true });
+      if (nowhere.lasting && (await this.#playStandIn(req, res, id))) return true;
+      this.#sayFailed(res, nowhere.error);
+      return true;
+    }
     // Another server is archiving it right now and has (or will soon have)
     // the file on disk: ask that server instead of YouTube.
-    if (c?.action === "wait" && c.server && !hop && (await this.proxyToPeer(req, res, pageUrl, quality, c.server))) return true;
+    if (c?.action === "wait" && c.server && !hop && (await this.proxyToPeer(req, res, pageUrl, quality, { onlyId: c.server, until: until(req) }))) return true;
+    // Not here: YouTube refuses this server, or a peer's listener would only
+    // wait in line. Said at once, so another server is asked.
+    const notNow = no || this.#notHere(req, hop);
+    if (notNow) {
+      if (c?.action === "download") void this.#reportFailed(id, "not tried here", { later: true });
+      this.#sayBusy(res, notNow);
+      return true;
+    }
     if (c?.action === "download" && !this.inflight.has(id)) {
-      this.download(id, pageUrl, { req, res });
+      // Refused here again and again: a server that isn't goes first.
+      if (this.resting() && !hop && (await this.proxyToPeer(req, res, pageUrl, quality, { until: until(req) }))) {
+        void this.#reportFailed(id, "refused here lately, a peer plays it", { later: true });
+        return true;
+      }
+      // Left while home was asked: no download for nobody.
+      if (res.destroyed) {
+        void this.#reportFailed(id, "the listener left", { later: true });
+        return true;
+      }
+      void this.download(id, pageUrl, { req, res }).catch((e) => {
+        this.log.error("[archive] play:", e.message);
+        res.destroy();
+      });
       return true;
     }
     this.play(id, "youtube", req);
     return false;
+  }
+
+  /** Seconds until this server should be asked again for a song it would have to fetch; 0: it fetches it. */
+  #notHere(req, hop) {
+    if (hop && this.cooling()) return 60;
+    if (hop && !this.slots.canStart()) return this.slots.maySoon ? 5 : 60;
+    if (hop) return this.slots.line >= PEER_LINE ? 5 : 0;
+    // Its own listeners: peers were asked and will have a place soon. Without
+    // peers, or when they can't have it either, a try now and then.
+    if (!this.cooling() || !this.peerCache.list.length) return 0;
+    if (req.mpPeersFull || until(req) - Date.now() < 1_000 || Date.now() - (this.triedAt || 0) < TRY_MS) return 10;
+    this.triedAt = Date.now();
+    return 0;
+  }
+
+  /** Asks the peers for the time a listener has; again when they had no place (for now). */
+  async #askPeers(req, res, pageUrl, quality) {
+    for (;;) {
+      if (await this.proxyToPeer(req, res, pageUrl, quality, { until: until(req) })) return true;
+      if (!req.mpPeersFull || until(req) - Date.now() < 2 * ASK_AGAIN_MS) return false;
+      await new Promise((r) => setTimeout(r, ASK_AGAIN_MS));
+      if (res.destroyed) return true;
+    }
+  }
+
+  /**
+   * Waits for [work]'s place here, and after a while for a peer that plays the
+   * song instead. "here": it has begun; "peer": answered (or the listener
+   * left); "busy": neither in the time a listener has.
+   */
+  async #placeOrPeer(req, res, pageUrl, quality, work) {
+    const hop = req.headers["x-mp-hop"] === "1";
+    let here = true;
+    const left = () => {
+      if (here) this.#leave(work);
+      here = false;
+    };
+    work.listeners++;
+    res.once("close", left);
+    if (res.destroyed) left();
+    if (!hop) {
+      // Every downloader is busy: a peer may have one free. (No memory for a
+      // start here: at once.)
+      let wait = this.slots.canStart() ? (this.slotWaitMs ?? SLOT_WAIT_MS) : 0;
+      while (!(await this.#begins(work, wait))) {
+        if (await this.proxyToPeer(req, res, pageUrl, quality, { until: until(req), work, onAnswer: left })) {
+          left();
+          return "peer";
+        }
+        wait = ASK_AGAIN_MS;
+        if (!req.mpPeersFull || until(req) - Date.now() < 2 * wait) break;
+      }
+    }
+    const most = this.slots.canStart() ? Infinity : (this.slotWaitMs ?? SLOT_WAIT_MS);
+    return (await this.#begins(work, Math.min(most, until(req) - Date.now()))) ? "here" : "busy";
+  }
+
+  #reportFailed(id, error, flags) {
+    return Promise.resolve()
+      .then(() => this.home.failed(id, this.serverId, error, flags))
+      .catch(() => undefined);
+  }
+
+  /** 502 with what went wrong. */
+  #sayFailed(res, error) {
+    if (res.headersSent) return;
+    res.mpError = error;
+    res.writeHead(502, { "Content-Type": "application/json", "X-MP-Source": `youtube:${this.serverId}:failed` });
+    res.end(JSON.stringify({ error }));
+  }
+
+  /** Plays an archived copy of the same song when there is one (see Catalog.standInFor). */
+  async #playStandIn(req, res, id) {
+    let s = null;
+    try {
+      s = this.home.standIn?.(id) || null;
+    } catch {
+      // a busy catalog
+    }
+    if (!s?.msgId || !s.videoId || res.headersSent) return false;
+    res.setHeader("X-MP-Stand-In", s.videoId);
+    if (await this.serveFromTelegram(req, res, s.videoId, s)) {
+      this.play(s.videoId, "telegram", req);
+      return true;
+    }
+    res.removeHeader("X-MP-Stand-In");
+    return false;
+  }
+
+  /** Sends a song to [res] while it downloads. False: it failed before its first byte (nothing sent). */
+  async #follow(req, res, id, work) {
+    const over = () => res.headersSent || res.destroyed;
+    if (!work.file) await Promise.race([work.begun, new Promise((r) => setTimeout(r, WAIT_INFLIGHT_MS).unref())]);
+    // (Ended meanwhile: it is on disk, or it failed.)
+    if (!work.file || !(await work.file.started()) || over() || work.file.ended) return over();
+    this.play(id, "youtube", req); // counted once bytes flow (a blocked try isn't a play)
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Accept-Ranges": "none",
+      "X-MP-Source": `youtube:${this.serverId}:archiving`,
+    });
+    await work.file.sendTo(res);
+    return true;
   }
 
   /**
@@ -648,35 +987,70 @@ export class Archive {
       res.end();
       return true;
     }
-    // A full read also fills the disk cache, even if the listener leaves.
+    // A full read also fills the disk cache, even if the listener leaves (a
+    // few at a time). So does one that begins just after the first piece.
     // Not for listeners' uploads (up_…): the cache only takes YouTube ids,
     // and its error here broke every upload's playback (2026-12-08).
-    const tmp = whole && !noCache && DiskCache.validId(id) ? this.cache.tmpPath(id) : null;
-    const file = tmp ? createWriteStream(tmp) : null;
+    const toEnd = end === f.size - 1 && start <= NEAR_START;
+    const tmp = toEnd && !noCache && DiskCache.validId(id) && !this.cache.has(id) ? this.cache.tmpPath(id) : null;
+    let file = tmp ? createWriteStream(tmp, start ? { start } : {}) : null;
+    const drop = () => {
+      file = null;
+      this.cache.discard(tmp);
+    };
+    file?.on("error", (e) => {
+      // A full disk: the listener still gets the song.
+      this.log.error("[archive] keeping a song:", e.message);
+      drop();
+    });
+    const keep = async (chunk) => {
+      const f2 = file;
+      if (f2 && !f2.write(chunk)) await drainOrClose(f2);
+    };
     let gone = false;
-    req.on("close", () => (gone = true));
+    let left = false; // still reading for the disk copy alone
+    let stopped = false;
+    const onGone = () => (gone = true);
+    req.on("close", onGone);
+    const key = source === "bale" ? "baleBytes" : "telegramBytes";
     try {
       for await (const chunk of f.read(start, end - start + 1)) {
-        if (file) file.write(chunk);
-        const key = source === "bale" ? "baleBytes" : "telegramBytes";
+        await keep(chunk);
         this.counters[key] = (this.counters[key] || 0) + chunk.length;
         if (!gone && !res.write(chunk)) await drainOrClose(res);
-        if (gone && !file) break;
+        if (gone && !left) {
+          left = Boolean(file) && this.leftFills < MAX_LEFT_FILLS;
+          if (left) this.leftFills++;
+        }
+        if (gone && !(left && file)) {
+          stopped = true;
+          break;
+        }
       }
-      if (file) {
-        file.end();
-        await once(file, "finish");
+      if (!gone) res.end();
+      if (file && !stopped) {
+        if (!(await endFile(file))) return true;
+        if (start) {
+          file = createWriteStream(tmp, { flags: "r+" });
+          file.on("error", drop);
+          for await (const chunk of f.read(0, start)) await keep(chunk);
+          if (!file || !(await endFile(file))) return true;
+        }
         if (statSync(tmp).size === f.size) this.cache.commit(tmp, id);
         else this.cache.discard(tmp);
+      } else if (file) {
+        file.destroy();
+        this.cache.discard(tmp);
       }
-      res.end();
     } catch (e) {
       this.log.error(`[archive] ${source} read:`, e.message);
       if (file) {
         file.destroy();
         this.cache.discard(tmp);
       }
-      res.destroy();
+      if (!res.writableEnded) res.destroy();
+    } finally {
+      if (left) this.leftFills--;
     }
     return true;
   }
@@ -698,12 +1072,29 @@ export class Archive {
       if (this.dead.size >= DEAD_MAX) this.dead.delete(this.dead.keys().next().value);
     }
     this.dead.set(id, now);
+    this.oldDead.delete(id);
+    this.#saveDead();
+  }
+
+  /** Is it time to ask again for a song an earlier version remembered? Then it is forgotten. */
+  #lookAgain(id, level, now = Date.now()) {
+    if (!this.oldDead.has(id) || now - this.dead.get(id) < OLD_DEAD_MS) return false;
+    this.oldLooks = this.oldLooks.filter((t) => t > now - 3600_000 && t <= now);
+    if (this.oldLooks.length >= (level < AHEAD ? OLD_LOOKS : OLD_LOOKS_BACKGROUND)) return false;
+    this.oldLooks.push(now);
+    this.dead.delete(id);
+    this.oldDead.delete(id);
+    this.#saveDead();
+    return true;
+  }
+
+  #saveDead() {
     if (!this.deadFile || this.deadSaving) return;
     this.deadSaving = setTimeout(() => {
       this.deadSaving = null;
       try {
         const tmp = `${this.deadFile}.tmp`;
-        writeFileSync(tmp, JSON.stringify([...this.dead]));
+        writeFileSync(tmp, JSON.stringify([...this.dead].map(([k, at]) => (this.oldDead.has(k) ? [k, at] : [k, at, 1]))));
         renameSync(tmp, this.deadFile);
       } catch {
         // kept in memory
@@ -715,38 +1106,138 @@ export class Archive {
   /**
    * Downloads [id] from YouTube to the cache (one request), streaming it to
    * the listener when there is one, then queues the upload. The download
-   * finishes even if the listener skips.
+   * goes on when the listener skips (unless others need its place).
+   * [level]: how urgent it is (child.js).
    */
-  download(id, pageUrl, { req = null, res = null } = {}) {
-    if (this.isDead(id)) {
+  download(id, pageUrl, { req = null, res = null, level = res ? PLAY : BACKGROUND } = {}) {
+    if (this.isDead(id) && !this.#lookAgain(id, level)) {
       // yt-dlp already said no here: no new run, same answer as that failure
       // (peers take over, as for a refusal in this server's country).
       const last = "Video unavailable (remembered, not asked again)";
       this.lastRefused = true;
       this.refusedIds.add(id);
-      return Promise.resolve(this.home.failed(id, this.serverId, last, { blocked: true, unavailable: false, refused: true }))
-        .catch(() => undefined)
-        .then(async () => {
-          if (res && !res.headersSent) {
-            const hopped = req?.headers?.["x-mp-hop"] !== "1" && (await this.proxyToPeer(req, res, pageUrl, ""));
-            if (!hopped && !res.headersSent) {
-              res.mpError = last;
-              res.writeHead(502, { "Content-Type": "application/json", "X-MP-Source": `youtube:${this.serverId}:failed` });
-              res.end(JSON.stringify({ error: last }));
-            }
-          }
-          return false;
-        });
+      return this.#reportFailed(id, last, { blocked: true, unavailable: false, refused: true }).then(async () => {
+        if (res) await this.#playElsewhere(req, res, id, pageUrl, { error: last });
+        return false;
+      });
     }
+    const work = this.#startWork(id, pageUrl, level, level === AHEAD ? AHEAD_WAIT_MS : PLAY_WAIT_MS);
+    if (!res) return work.done.then((r) => r.ok);
+    return this.#playWork(req, res, id, pageUrl, work);
+  }
+
+  /** The listener's side of a download started for them. Resolves true when the song is on disk. */
+  async #playWork(req, res, id, pageUrl, work) {
+    const where = await this.#placeOrPeer(req, res, pageUrl, "", work);
+    if (where === "peer") return false;
+    if (where === "busy") {
+      this.#sayBusy(res); // (its place in the line goes when the answer is sent)
+      return (await work.done).ok;
+    }
+    if (await this.#follow(req, res, id, work)) return (await work.done).ok;
+    const r = await work.done;
+    if (r.ok && !res.headersSent) {
+      serveFile(req, res, this.cache.path(id), { mime: DiskCache.mimeOf(this.cache.path(id)), extraHeaders: { "X-MP-Source": `disk:${this.serverId}` } });
+      this.play(id, "disk", req);
+    } else if (!r.ok) {
+      await this.#playElsewhere(req, res, id, pageUrl, r);
+    }
+    return r.ok;
+  }
+
+  /** This server couldn't get the song: a peer, an archived copy, else what went wrong. */
+  async #playElsewhere(req, res, id, pageUrl, { error, unavailable = false, busy = false }) {
+    const over = () => res.headersSent || res.destroyed;
+    if (over()) return;
+    const hop = req?.headers?.["x-mp-hop"] === "1";
+    // Anything but a removed video: let a healthy server try right away.
+    // (Those that said no while this one waited: not again.)
+    const wasBusy = req.mpPeersBusy; // asking again forgets it, also when no time is left
+    if (!unavailable && !hop && (!req.mpPeersAsked || req.mpPeersFull)) {
+      if (!busy && !req.mpPeersFull) req.mpUntil = Math.max(until(req), Date.now() + PEER_ANSWER_MS / 2);
+      if (await this.#askPeers(req, res, pageUrl, "")) return;
+    }
+    if (over()) return;
+    if (busy) return this.#sayBusy(res);
+    const gone = unavailable || PERMANENT_RE.test(error);
+    const later = !hop && !unavailable && (wasBusy || req.mpPeersBusy); // a peer may have it in a moment
+    if (!hop && !later) this.noteNowhere(id, error, gone && (unavailable || req.mpPeersRefused > 0));
+    if (gone && !hop && (await this.#playStandIn(req, res, id))) return;
+    if (later) return this.#sayBusy(res);
+    this.#sayFailed(res, error);
+  }
+
+  #sayBusy(res, again = 10) {
+    if (res.headersSent || res.destroyed) return;
+    res.mpError = "busy";
+    res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": String(again) });
+    res.end(JSON.stringify({ error: "server_busy" }));
+  }
+
+  /** Has [work] its place within [ms] (or ended without one)? */
+  #begins(work, ms) {
+    if (work.file) return Promise.resolve(true);
+    return Promise.race([work.begun.then(() => true), new Promise((r) => setTimeout(r, Math.max(0, ms), false).unref())]);
+  }
+
+  /** A listener of [work] left: nobody waits for it any more, so it gives way to others. */
+  #leave(work) {
+    if (--work.listeners > 0) return;
+    if (work.child) work.slot.lower(AHEAD);
+    else work.givenUp.abort();
+  }
+
+  #startWork(id, pageUrl, level, waitMs) {
+    let begun;
+    const work = { slot: null, file: null, child: null, kill: null, stopped: false, listeners: 0, givenUp: new AbortController(), begun: new Promise((r) => (begun = r)), done: null };
+    work.slot = this.slots.slot(level, {
+      onYield: () => {
+        work.stopped = true;
+        work.kill?.();
+      },
+    });
     this.inflight.add(id);
+    this.works.set(id, work);
+    work.done = this.#runWork(id, pageUrl, work, waitMs, begun)
+      .catch((e) => ({ ok: false, error: String(e?.message || e).slice(0, 200) }))
+      .finally(() => {
+        work.slot.release();
+        this.inflight.delete(id);
+        this.works.delete(id);
+        begun();
+      });
+    const finished = work.done.then((r) => r.ok);
+    this.pending.set(id, finished);
+    void finished.finally(() => this.pending.get(id) === finished && this.pending.delete(id));
+    return work;
+  }
+
+  async #runWork(id, pageUrl, work, waitMs, begun) {
+    try {
+      await work.slot.ready({ waitMs, signal: work.givenUp.signal });
+    } catch {
+      await this.#reportFailed(id, "no free downloader", { later: true });
+      return { ok: false, busy: true, error: "server_busy" };
+    }
     const tmp = this.cache.tmpPath(id);
     const metaFile = `${tmp}.json`;
-    const child = spawn(
-      this.ytdlpBin,
-      ["-f", ARCHIVE_FORMAT, "--no-playlist", "--no-warnings", "--print-to-file", "%()j", metaFile, ...this.ytdlpArgs(), "-o", "-", pageUrl],
-      // Own process group, so a kill also reaches the ffmpeg it starts.
-      { stdio: ["ignore", "pipe", "pipe"], detached: true },
-    );
+    const killsBefore = this.systemKills();
+    const notStarted = async (e) => {
+      this.log.error(`[archive] download ${id} couldn't be started: ${e.message}`);
+      await this.#reportFailed(id, "couldn't be started", { later: true });
+      return { ok: false, error: "server_busy", busy: true };
+    };
+    let child;
+    try {
+      child = spawn(
+        this.ytdlpBin,
+        ["-f", ARCHIVE_FORMAT, "--no-playlist", "--no-warnings", "--print-to-file", "%()j", metaFile, ...this.ytdlpArgs(), "-o", "-", pageUrl],
+        // Own process group, so a kill also reaches the ffmpeg it starts.
+        { stdio: ["ignore", "pipe", "pipe"], detached: true },
+      );
+    } catch (e) {
+      return notStarted(e); // no memory for a new process, for example
+    }
     const kill = () => {
       try {
         process.kill(-child.pid, "SIGKILL");
@@ -754,14 +1245,26 @@ export class Archive {
         child.kill("SIGKILL");
       }
     };
-    const file = createWriteStream(tmp);
+    work.child = child;
+    work.slot.uses(child);
+    work.kill = kill;
+    // The song goes to disk; listeners read it from there at their own pace.
+    const file = new GrowingFile(tmp);
+    file.from(child.stdout);
+    file.out.on("error", kill);
+    work.file = file;
+    begun();
     let stderr = "";
-    let sent = false;
-    let gone = !res;
-    req?.on("close", () => (gone = true));
-    const timer = setTimeout(kill, 10 * 60_000);
+    let late = false; // over its time: whatever is there isn't the whole song
+    let ours = false; // ended by us, not by the system
+    const timer = setTimeout(() => {
+      late = ours = true;
+      kill();
+    }, this.longestMs ?? 10 * 60_000);
     let idle = null;
     const stalled = () => {
+      if (file.behind) return bump(); // the disk stands still, not the download
+      ours = true;
       stderr += `\nstalled: no data for ${Math.round(this.stallMs / 1000)} s`;
       kill();
     };
@@ -774,102 +1277,105 @@ export class Archive {
       stderr = (stderr + d).slice(-4000);
       bump(); // progress lines while yt-dlp fetches the page
     });
-    child.stdout.on("data", (chunk) => {
-      bump();
-      file.write(chunk);
-      if (gone) return;
-      if (!sent) {
-        sent = true;
-        this.play(id, "youtube", req); // counted once bytes flow (a blocked try isn't a play)
-        res.writeHead(200, {
-          "Content-Type": "application/octet-stream",
-          "Cache-Control": "no-store",
-          "Accept-Ranges": "none",
-          "X-MP-Source": `youtube:${this.serverId}:archiving`,
-        });
-      }
-      res.write(chunk);
-    });
-    const done = new Promise((resolve) => {
+    child.stdout.on("data", bump);
+    child.stdout.once("data", () => work.slot.settled());
+    let signal = null;
+    const ended = await new Promise((resolve) => {
       child.on("error", (e) => {
         stderr += String(e?.message || e);
         resolve(-1);
       });
       let closed = false;
-      child.on("close", (code) => {
+      child.on("close", (c, s) => {
         closed = true;
-        resolve(code);
+        signal = s;
+        resolve(c);
       });
       // A leftover child holding the output open would delay "close" forever.
-      child.on("exit", (code) => {
-        setTimeout(() => {
+      // A slow disk does too: what is still on its way to it belongs to the song.
+      child.on("exit", (c) => {
+        const look = () => {
           if (closed) return; // all done (and the group id may be reused)
+          if (!late && (file.behind || Date.now() - file.movedAt < this.exitGraceMs)) return void setTimeout(look, this.exitGraceMs).unref();
           kill();
           child.stdout.destroy();
           child.stderr.destroy();
-          resolve(code);
-        }, this.exitGraceMs).unref();
+          resolve(c);
+        };
+        setTimeout(look, this.exitGraceMs).unref();
       });
     });
-    const finished = done.then(async (code) => {
-      clearTimeout(timer);
-      clearTimeout(idle);
-      file.end();
-      await once(file, "finish").catch(() => undefined);
-      // A download that died midway must look broken to the player (reset),
-      // not finished — otherwise it jumps to the next song.
-      if (sent && !gone) {
-        if (code === 0) res.end();
-        else res.destroy();
-      }
-      const size = existsSync(tmp) ? statSync(tmp).size : 0;
-      let info = {};
-      try {
-        info = songInfoFromYtdlp(JSON.parse(readFileSync(metaFile, "utf8")));
-      } catch {
-        // no metadata
-      }
-      rmSync(metaFile, { force: true });
-      this.inflight.delete(id);
-      if (code === 0 && size > 50_000) {
-        this.cache.commit(tmp, id);
-        this.counters.downloads++;
-        this.queueUpload(id, info);
-        return true;
-      }
-      this.cache.discard(tmp);
-      const last = stderr.trim().split("\n").pop() || `yt-dlp exit ${code}`;
-      // "Sign in to confirm your age" shares words with the bot check but
-      // only means this one song needs an account: never cool the server.
-      const ageGate = /confirm your age|age-restricted|inappropriate for some users/i.test(stderr);
-      const blocked = !ageGate && BLOCKED_RE.test(stderr);
-      const unavailable = ageGate || (!blocked && UNAVAILABLE_RE.test(stderr));
-      // Refused on this server only: skip this server for the song, no cooldown.
-      const refusedHere = !blocked && !unavailable && SERVER_REFUSED_RE.test(stderr);
-      if (!blocked && PERMANENT_RE.test(stderr)) this.markDead(id);
-      this.lastRefused = refusedHere;
-      if (refusedHere) this.refusedIds.add(id); // per song: downloads may run side by side
-      if (blocked) {
-        this.coolUntil = Date.now() + COOL_MS;
-        this.counters.blocked++;
-        this.log.error(`[archive] YouTube is blocking ${this.serverId}; peers take over for 20 min`);
-      }
-      this.log.error(`[archive] download ${id} failed${blocked ? " (blocked)" : unavailable ? " (unavailable)" : ""}: ${last.slice(0, 200)}`);
-      await Promise.resolve(this.home.failed(id, this.serverId, last.slice(0, 200), { blocked: blocked || refusedHere, unavailable, refused: refusedHere })).catch(() => undefined);
-      if (res && !sent && !gone) {
-        // Anything but a removed video: let a healthy server try right away.
-        const hopped = !unavailable && req.headers["x-mp-hop"] !== "1" && (await this.proxyToPeer(req, res, pageUrl, ""));
-        if (!hopped && !res.headersSent) {
-          res.mpError = last.slice(0, 200);
-          res.writeHead(502, { "Content-Type": "application/json", "X-MP-Source": `youtube:${this.serverId}:failed` });
-          res.end(JSON.stringify({ error: last.slice(0, 200) }));
-        }
-      }
-      return false;
-    });
-    this.pending.set(id, finished);
-    void finished.finally(() => this.pending.delete(id));
-    return finished;
+    const code = late ? -1 : ended;
+    clearTimeout(timer);
+    clearTimeout(idle);
+    work.slot.release();
+    // A download that died midway looks broken to its players (reset), not
+    // finished — otherwise they jump to the next song.
+    const complete = await file.end(code === 0);
+    const size = existsSync(tmp) ? statSync(tmp).size : 0;
+    let info = {};
+    try {
+      info = songInfoFromYtdlp(JSON.parse(readFileSync(metaFile, "utf8")));
+    } catch {
+      // no metadata
+    }
+    rmSync(metaFile, { force: true });
+    this.inflight.delete(id);
+    this.works.delete(id);
+    if (complete && size > 50_000) {
+      this.forbidden = 0;
+      this.coolUntil = 0; // YouTube gives songs here again
+      this.nowhere.delete(id);
+      this.cache.commit(tmp, id);
+      this.counters.downloads++;
+      this.queueUpload(id, info);
+      return { ok: true };
+    }
+    this.cache.discard(tmp);
+    if (!child.pid) return notStarted(new Error(stderr.trim()));
+    if (work.stopped || file.error) {
+      // Not the song's fault: it goes back in the queue as it was.
+      const error = file.error ? `disk: ${file.error.message}` : "stopped for a listener";
+      this.log.log(`[archive] download ${id} ${error}`);
+      await this.#reportFailed(id, error, { later: true });
+      return { ok: false, error: "server_busy", busy: true };
+    }
+    // Ended by the system (no memory left), itself or the JS runtime it needs:
+    // not the song's fault either, unless it keeps happening with this one.
+    const killed = signal === "SIGKILL" || (code !== 0 && this.systemKills() > killsBefore && !isClear(stderr));
+    if (killed && !ours && this.#endedBySystem(id) <= 2) {
+      this.log.error(`[archive] download ${id} was ended by the system`);
+      await this.#reportFailed(id, "ended by the system", { later: true });
+      return { ok: false, error: "server_busy", busy: true };
+    }
+    const last = (stderr.trim().split("\n").pop() || `yt-dlp exit ${code}`).slice(0, 200);
+    // "Sign in to confirm your age" shares words with the bot check but
+    // only means this one song needs an account: never cool the server.
+    const ageGate = /confirm your age|age-restricted|inappropriate for some users/i.test(stderr);
+    const blocked = !ageGate && BLOCKED_RE.test(stderr);
+    const unavailable = ageGate || (!blocked && UNAVAILABLE_RE.test(stderr));
+    // Refused on this server only: skip this server for the song, no cooldown.
+    const refusedHere = !blocked && !unavailable && SERVER_REFUSED_RE.test(stderr);
+    if (!blocked && PERMANENT_RE.test(stderr)) this.markDead(id);
+    if (!blocked && FORBIDDEN_RE.test(stderr)) this.#noteForbidden();
+    this.lastRefused = refusedHere;
+    if (refusedHere) this.refusedIds.add(id); // per song: downloads may run side by side
+    if (blocked) {
+      this.coolUntil = Date.now() + COOL_MS;
+      this.counters.blocked++;
+      this.log.error(`[archive] YouTube is blocking ${this.serverId}; peers take over for 20 min`);
+    }
+    this.log.error(`[archive] download ${id} failed${blocked ? " (blocked)" : unavailable ? " (unavailable)" : ""}: ${last}`);
+    await this.#reportFailed(id, last, { blocked: blocked || refusedHere, unavailable, refused: refusedHere });
+    return { ok: false, error: last, unavailable };
+  }
+
+  /** How often the system ended [id]'s download, this time counted. */
+  #endedBySystem(id) {
+    const n = (this.systemEnded.get(id) || 0) + 1;
+    if (this.systemEnded.size >= 500) this.systemEnded.clear();
+    this.systemEnded.set(id, n);
+    return n;
   }
 
   /** Free space where the cache lives (Infinity when it can't be read). */
@@ -890,11 +1396,11 @@ export class Archive {
     if (!/^[A-Za-z0-9_-]{11}$/.test(id || "")) return "invalid";
     if (this.cache.has(id)) return "ready";
     if (this.inflight.has(id) || this.warming.has(id)) return "fetching";
-    if (this.cooling() || this.warming.size + this.inflight.size >= WARM_MAX) return "busy";
+    if (this.cooling() || this.warming.size + this.inflight.size >= WARM_MAX || this.starting > 1 || (this.freeMemoryMb ?? memoryFreeMb)() < EARLY_MIN_FREE_MB) return "busy";
     if (this.freeBytes() < WARM_MIN_FREE) return "low_disk";
     this.warming.add(id);
     this.counters.warms = (this.counters.warms || 0) + 1;
-    void this.localFile(id)
+    void this.localFile(id, AHEAD)
       .catch(() => null)
       .finally(() => this.warming.delete(id));
     return "started";
@@ -923,12 +1429,24 @@ export class Archive {
    * that also serves future plays). Null when another server is archiving
    * it or it can't be had.
    */
-  async localFile(id) {
+  async localFile(id, level = ASK) {
     if (!/^[A-Za-z0-9_-]{11}$/.test(id || "")) return null;
     if (this.cache.has(id)) {
       this.cache.touch(id);
       this.counters.shareFromArchive = (this.counters.shareFromArchive || 0) + 1;
       return this.cache.path(id);
+    }
+    const running = this.pending.get(id);
+    if (running) {
+      const work = this.works.get(id);
+      work?.slot.raise(level);
+      // Somebody waits for the file: it goes on when its other listeners leave.
+      if (work && level < AHEAD) work.listeners++;
+      try {
+        return (await running) && this.cache.has(id) ? this.cache.path(id) : null;
+      } finally {
+        if (work && level < AHEAD) this.#leave(work);
+      }
     }
     let c = null;
     try {
@@ -958,7 +1476,11 @@ export class Archive {
       }
     }
     if (c?.action === "download" && !this.inflight.has(id)) {
-      const ok = await this.download(id, `https://www.youtube.com/watch?v=${id}`);
+      if (level >= AHEAD && this.resting()) {
+        void this.#reportFailed(id, "refused here lately", { later: true });
+        return null;
+      }
+      const ok = await this.download(id, `https://www.youtube.com/watch?v=${id}`, { level });
       return ok && this.cache.has(id) ? this.cache.path(id) : null;
     }
     return null;
@@ -1099,7 +1621,7 @@ export class Archive {
 
   /** Background archiving: jobs the home server hands out (retries, prefetch). */
   async jobTick() {
-    if (this.cooling() || !this.tg.ready) return;
+    if (this.cooling() || this.resting() || !this.tg.ready) return;
     // Up to [parallel] downloads at once: one at a time left the server idle
     // while YouTube took 10-20 s to refuse a song.
     while (this.jobActive < this.parallel) {
@@ -1109,6 +1631,7 @@ export class Archive {
 
   /** Claims one background song and starts downloading it. False: none now. */
   async #startJob() {
+    if (!this.slots.hasRoom(BACKGROUND)) return false;
     const hourAgo = Date.now() - 3600_000;
     this.jobTimes = this.jobTimes.filter((t) => t > hourAgo);
     if (this.jobTimes.length >= this.jobsPerHour) return false;
@@ -1176,15 +1699,35 @@ export class Archive {
     return this.peerCache.list;
   }
 
-  /** Streams /audio from a peer (which archives the song itself). */
-  async proxyToPeer(req, res, pageUrl, quality, onlyId = null) {
-    const list = await this.peerList();
-    for (const peer of onlyId ? list.filter((p) => p.id === onlyId) : list.slice(0, 2)) {
+  /**
+   * Streams /audio from a peer (which archives the song itself).
+   * [until]: when the listener is told something else. [work]: this server's
+   * own download of the song; when that begins, no peer is needed. [onAnswer]:
+   * a peer has the song.
+   */
+  async proxyToPeer(req, res, pageUrl, quality, { onlyId = null, until = null, work = null, onAnswer = null } = {}) {
+    const all = await this.peerList();
+    const list = onlyId ? all.filter((p) => p.id === onlyId) : all.slice(0, 2);
+    if (!onlyId) {
+      req.mpPeersAsked = true;
+      req.mpPeersBusy = req.mpPeersFull = false; // one of them may do it later; soon
+    }
+    for (const peer of list) {
+      // All the time that is left: a peer without a place says so at once, and
+      // one that is silent is fetching the song (the next would fetch it too).
+      const each = Math.min(this.peerAnswerMs ?? PEER_ANSWER_MS, until ? until - Date.now() : Infinity);
+      if (work?.file) req.mpPeersAsked = false; // dropped, not refused: they may be asked again
+      if (each <= 0 || work?.file) break;
       try {
         const u = `${peer.url}/audio?url=${encodeURIComponent(pageUrl)}${quality ? `&q=${encodeURIComponent(quality)}` : ""}`;
         const ac = new AbortController();
-        req.on("close", () => ac.abort());
+        const gone = () => ac.abort();
+        res.on("close", gone);
+        let answered = false;
+        void work?.begun.then(() => work.file && !answered && gone());
+        const slow = setTimeout(gone, each);
         const r = await fetch(u, {
+          method: req.method === "HEAD" ? "HEAD" : "GET",
           headers: {
             Authorization: `Bearer ${this.token}`,
             "X-MP-Hop": "1",
@@ -1193,11 +1736,23 @@ export class Archive {
             ...(req.mpUser ? { "X-MP-User": req.mpUser } : {}),
           },
           signal: ac.signal,
+        }).finally(() => {
+          answered = true;
+          clearTimeout(slow);
         });
         if (!r.ok && r.status !== 206) {
-          await r.body?.cancel().catch(() => undefined);
+          if (r.status === 503) {
+            req.mpPeersBusy = true;
+            const again = Number(r.headers.get("retry-after")); // 0: it didn't say
+            if (again > 0 && again <= 10) req.mpPeersFull = true;
+          }
+          // Only a peer that says the song itself is gone counts as a second
+          // "no": older ones answer 502 for anything.
+          if (r.status === 502 && PERMANENT_RE.test(await sayingOf(r))) req.mpPeersRefused = (req.mpPeersRefused || 0) + 1;
+          else await r.body?.cancel().catch(() => undefined);
           continue;
         }
+        onAnswer?.();
         const h = { "Cache-Control": "no-store" };
         for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
           const v = r.headers.get(k);
@@ -1206,7 +1761,7 @@ export class Archive {
         h["X-MP-Source"] = `peer:${this.serverId}>${r.headers.get("x-mp-source") || peer.id}`;
         res.writeHead(r.status, h);
         this.counters.peer++;
-        for await (const chunk of r.body) {
+        for await (const chunk of r.body ?? []) {
           if (!res.write(chunk)) await drainOrClose(res);
           if (res.destroyed) break;
         }
@@ -1216,6 +1771,11 @@ export class Archive {
         if (res.headersSent) {
           res.destroy();
           return true;
+        }
+        if (res.destroyed) return true; // the listener left
+        if (work?.file) {
+          req.mpPeersAsked = false;
+          break; // it comes from here after all
         }
         this.log.error(`[archive] peer ${peer.id}:`, e.message);
       }
@@ -1243,6 +1803,9 @@ export class Archive {
     };
   }
 }
+
+/** An account id a mirror passed on, or null (servers of an earlier version send none). */
+const listenerId = (v) => (/^[a-f0-9]{12}$/.test(String(v || "")) ? String(v) : null);
 
 /** Home-server routes the other servers call (master token checked by the caller). */
 export async function handleHomeRoute(path, body, { catalog, peers, resolveVideo = null }) {
@@ -1290,10 +1853,9 @@ export async function handleHomeRoute(path, body, { catalog, peers, resolveVideo
     case "/archive/lyrics-get":
       return { entry: catalog.lyricsGet(String(body.id)) };
     case "/archive/lyrics-put":
-      return { stored: catalog.lyricsPut(String(body.id), body.lyrics, { picked: body.picked === true }) };
+      return { stored: catalog.lyricsPut(String(body.id), body.lyrics, { picked: body.picked === true, uid: listenerId(body.uid) }) };
     case "/archive/lyrics-reject":
-      catalog.lyricsReject(String(body.id), body.lyrics || null);
-      return { ok: true };
+      return { ok: true, removed: catalog.lyricsReject(String(body.id), body.lyrics || null, listenerId(body.uid)) };
     case "/archive/timing-submit":
       try {
         return catalog.timing.submit({ ...body, videoId: String(body.videoId || "") });

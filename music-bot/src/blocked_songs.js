@@ -94,6 +94,7 @@ export class BlockList {
   #ttlMs;
   #ids = new Set();
   #at = -Infinity;
+  #version = 0;
   #read = null;
   #file = null;
   #pulled = new Set();
@@ -169,12 +170,20 @@ export class BlockList {
         local = this.#ids;
       }
     }
+    const before = this.#ids;
     this.#ids = new Set(this.#pulled);
     for (const id of local) if (!this.#released.has(id)) this.#ids.add(id);
+    if (before.size !== this.#ids.size || [...this.#ids].some((id) => !before.has(id))) this.#version++;
   }
 
   get size() {
     return this.#set().size;
+  }
+
+  /** Changes whenever the list does. */
+  get version() {
+    this.#set();
+    return this.#version;
   }
 
   has(id) {

@@ -2,7 +2,12 @@ import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { randomBytes } from "node:crypto";
-import { VIDEO_FORMAT, classifyYtdlpError, needsVideo, pickOfficialVideo, serveVideoFromTelegram, videoCaption } from "../src/video.js";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mkdtempSync } from "./temp_dirs.mjs";
+import { PLAY, Slots } from "../src/child.js";
+import { VIDEO_FORMAT, classifyYtdlpError, downloadVideo, needsVideo, pickOfficialVideo, serveVideoFromTelegram, videoCaption } from "../src/video.js";
 
 test("needsVideo", () => {
   assert.equal(needsVideo({ sourceKind: "ytm_track" }), false);
@@ -149,4 +154,27 @@ test("pickOfficialVideo matches Persian-letter variants", () => {
   // Arabic-letter want vs Persian-letter upload.
   const arabicWant = pickOfficialVideo(rows, { title: "بليط يك طرفه", artist: "سوگند", durationS: 210 });
   assert.equal(arabicWant?.videoId, "jjjjjjjjjjj");
+});
+
+test("a video whose download was ended for memory, or found no place, isn't called one that doesn't exist", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vid-"));
+  const ytdlpBin = join(dir, "yt-dlp");
+  writeFileSync(ytdlpBin, "#!/bin/sh\necho 'ERROR: Requested format is not available' >&2; exit 1\n");
+  chmodSync(ytdlpBin, 0o755);
+  const slots = new Slots({ size: 1 });
+  const kind = (more) => downloadVideo("abcdefghijk", { ytdlpBin, ffmpegBin: "false", tmpDir: dir, slots, ...more }).then(() => "ok", (e) => e.kind);
+  let n = 0;
+  assert.equal(await kind({ kills: () => n++ }), "failed");
+  assert.equal(await kind({ kills: () => 0 }), "none");
+  assert.equal(slots.running.size, 0);
+  await slots.slot(PLAY).ready();
+  const real = Slots.prototype.slot;
+  slots.slot = function (...a) {
+    const s = real.apply(this, a);
+    const { ready } = s;
+    s.ready = () => ready.call(s, { waitMs: 20 });
+    return s;
+  };
+  assert.equal(await kind(), "busy");
+  rmSync(dir, { recursive: true, force: true });
 });

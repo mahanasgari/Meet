@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -27,7 +27,7 @@ function setup(card = {}) {
   const accounts = new AccountStore({ dir });
   const prices = parsePrices({ launch: { off: true }, newUser: { percent: 0 } });
   const notes = [];
-  const open = (c = card) => new Payments({ file: join(dir, "payments.db"), accounts, prices: () => prices, card: c, notify: { review: (t) => notes.push(t) } });
+  const open = (c = card) => new Payments({ file: join(dir, "pay", "payments.db"), accounts, prices: () => prices, card: c, notify: { review: (t) => notes.push(t) } });
   let n = 0;
   const user = (name) => {
     const uid = (++n).toString(16).padStart(12, "a");

@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -465,7 +466,7 @@ test("index.js wires the pull, the peer route, playback and Listen Together; the
   assert.match(src, /const mediaUrl = playableUrl\(body\.url\);[\s\S]{0,400}handleEnqueue\(session, mediaUrl\)/);
   assert.match(src, /const pageUrl = playableUrl\([^\n]*\n[\s\S]{0,200}fetchVideoMeta/);
   assert.match(src, /const pageUrl = playableUrl\([^\n]*\n[\s\S]{0,200}archive\.handleAudio/);
-  assert.match(src, /queue: blocks\.flag\(session\.queue\.map\(publicTrack\)\)/);
+  assert.match(src, /queue: blocks\.flag\(session\.queue\.map\(\(t\) => shown\(t\)\)\)/);
   assert.equal(src.match(/blocks\.flagMatches\(/g).length, 2);
   const html = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
   new Function(html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>")));

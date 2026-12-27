@@ -2,7 +2,7 @@
 // artist and the cover embedded (so chat apps show it as music), or with
 // voice=1 as a voice message: mono Ogg/Opus with no tags or cover, the form
 // Telegram and WhatsApp play as a voice note.
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

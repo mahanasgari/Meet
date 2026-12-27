@@ -89,7 +89,7 @@ export function recommendSimilarAnswer(recommender, url) {
  * GET /recommend. [mpUser]: the friend asking; [isMaster]: the server's own
  * secret was sent; [ownerUid]: who the owner is taken to be.
  */
-export function recommendAnswer(recommender, url, { mpUser, isMaster, ownerUid }) {
+export async function recommendAnswer(recommender, url, { mpUser, isMaster, ownerUid }) {
   const limit = recommendLimit(url);
   // A friend gets their own picks; the owner's secret may ask for anyone.
   // (The owner's PC uses the secret: default to the heaviest listener.)
@@ -111,6 +111,7 @@ export function recommendAnswer(recommender, url, { mpUser, isMaster, ownerUid }
     dislikedTracks: p("disliked") ?? "",
     dislikedArtists: p("dislikedArtists") ?? "",
   };
+  await recommender.prepare?.(uid, { seedArtists });
   return recommendItems(recommender.forUser(uid, { limit, seedArtists, ...prefs }).items);
 }
 

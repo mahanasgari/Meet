@@ -1,6 +1,6 @@
 # Terms of use
 
-Version 1.0 · 25 December 2026
+Version 1.0 · 27 December 2026
 
 These terms are an agreement between you and {{PROVIDER_NAME}}, an individual who provides MiniPlayer. By creating an account or using MiniPlayer, you accept them. Contact: {{CONTACT}}.
 
@@ -41,7 +41,7 @@ List prices in toman:
 - Plus: 250,000 for 1 month, 690,000 for 3 months, 2,090,000 for 12 months.
 - Family: 500,000 for 1 month, 1,380,000 for 3 months, 4,180,000 for 12 months.
 
-We may offer launch, new-user or code discounts. Only one discount applies to an order. The price shown when you order is the price you pay for that order. We may change prices for later orders.
+We may offer launch, new-user or code discounts. Only one discount applies to an order. The new-user discount is only for your first payments: the app shows the discount and the price after it before you pay. The price shown when you order is the price you pay for that order. We may change prices for later orders.
 
 ## Paying
 
@@ -56,7 +56,7 @@ We may offer launch, new-user or code discounts. Only one discount applies to an
 - Plans do not renew by themselves. We never take money from your card. To continue, you make a new order.
 - A new payment adds time after your current time. You do not lose days.
 - A plan keeps working for 3 days after it ends. Then the account becomes Free. Your data is not deleted because a plan ended.
-- If you renew the same plan and period before those 3 days are over, you keep the price you paid last time. If the plan lapses longer, the current price applies.
+- If you renew the same plan and period before those 3 days are over, you keep the price you paid last time, without the new-user discount if it had one. If the plan lapses longer, the current price applies.
 
 ## Family
 

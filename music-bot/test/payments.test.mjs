@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountStore } from "../src/accounts.js";
@@ -93,11 +93,11 @@ test("quote: one discount only, the best for the buyer, never below the floor", 
   const p = parsePrices({ launch: { start: "2027-01-01" } });
   const now = Date.parse("2027-02-01");
   // New user 40% off 250k = 150k; launch 149k: launch wins (not both).
-  const a = quote(p, "plus", 1, { now, firstOrder: true });
+  const a = quote(p, "plus", 1, { now, paidOrders: 0 });
   assert.equal(a.price, 149_000);
   assert.equal(a.discount.kind, "launch");
   // A 60% coupon (100k) beats both but stops at the floor (119k).
-  const b = quote(p, "plus", 1, { now, firstOrder: true, coupon: { code: "BIG", percent: 60 } });
+  const b = quote(p, "plus", 1, { now, paidOrders: 0, coupon: { code: "BIG", percent: 60 } });
   assert.equal(b.price, 119_000);
   assert.equal(b.discount.kind, "code");
   // The 12-month launch price (890k) is the owner's: it is what a buyer pays.
@@ -109,11 +109,11 @@ test("quote: one discount only, the best for the buyer, never below the floor", 
   assert.equal(quote(p, "plus", 3, { now: Date.parse("2028-01-01") }).price, 690_000);
 });
 
-test("quote: new_user only on the first order; loyalty keeps the last price within grace", () => {
+test("quote: new_user on the first two payments; loyalty keeps the last price within grace", () => {
   const p = parsePrices({ launch: { off: true } });
   const now = Date.parse("2027-06-01");
-  assert.equal(quote(p, "plus", 1, { now, firstOrder: true }).price, 150_000);
-  assert.equal(quote(p, "plus", 1, { now, firstOrder: false }).price, 250_000);
+  assert.equal(quote(p, "plus", 1, { now, paidOrders: 1 }).price, 150_000);
+  assert.equal(quote(p, "plus", 1, { now, paidOrders: 2 }).price, 250_000);
   const lock = { price: 149_000, until: now - 2 * DAY };
   assert.equal(quote(p, "plus", 1, { now, lock }).price, 149_000);
   assert.equal(quote(p, "plus", 1, { now, lock }).discount.kind, "loyalty");
@@ -332,23 +332,27 @@ test("manual decisions: reject, approve after reject, refund removes days and is
   assert.throws(() => pay.db.exec("DELETE FROM events"), /append_only/);
 });
 
-test("discounts on orders: new user once, then list; price lock on renewal and lost after a lapse", () => {
+test("discounts on orders: new user twice, then list; price lock on renewal and lost after a lapse", () => {
   const { pay, user, clock } = setup({ prices: { launch: { off: true }, newUser: { percent: 40 } } });
   const u = user("a");
   const first = pay.createOrder(u, { plan: "plus", months: 1 }).order;
   assert.equal(first.price, 150_000);
   assert.equal(first.discount.kind, "new_user");
   pay.approve(first.id);
-  // Renewal: the price paid last time (150k) stays: loyalty.
+  // The first renewal has the discount too.
   clock.t += 29 * DAY;
   const q = pay.quote(u, { plan: "plus", months: 1 });
   assert.equal(q.price, 150_000);
-  assert.equal(q.discount.kind, "loyalty");
+  assert.equal(q.discount.kind, "new_user");
   const second = pay.createOrder(u, { plan: "plus", months: 1 }).order;
   pay.approve(second.id);
-  // Still locked inside the grace of the new end...
+  // From the third on the normal price; the one of last time (250k) is locked inside the grace of the new end...
   clock.t += 31 * DAY + 2 * DAY; // end was T0+60d; now T0+62d
+  assert.equal(pay.quote(u, { plan: "plus", months: 1 }).price, 250_000);
+  const now = pay.prices;
+  pay.pricesFn = () => parsePrices({ launch: { off: true }, plans: { plus: { periods: { 1: { list: 270_000 } } } } });
   assert.equal(pay.quote(u, { plan: "plus", months: 1 }).discount?.kind, "loyalty");
+  pay.pricesFn = () => now;
   // ...gone once the plan has lapsed past grace, even if a gift code starts it again.
   clock.t += 2 * DAY;
   assert.equal(pay.quote(u, { plan: "plus", months: 1 }).price, 250_000);

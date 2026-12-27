@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -251,14 +252,14 @@ test("normPrefs: lists from strings or arrays, unknown values dropped, discovery
   assert.equal(normPrefs({ discovery: "" }).discovery, 0.4);
 });
 
-test("routes: /recommend and /recommend/similar answers keep v1's item shape (source extra); song/related keys unchanged", () => {
+test("routes: /recommend and /recommend/similar answers keep v1's item shape (source extra); song/related keys unchanged", async () => {
   const { catalog, usersDir, base, v2, cleanup } = setup();
   userWorld(catalog, usersDir);
   base.build({ force: true });
   const url = (q) => new URL(`http://x${q}`);
   const opts = { mpUser: "me", isMaster: false, ownerUid: () => null };
-  const v1Items = recommendAnswer(base, url("/recommend?limit=10"), opts).items;
-  const v2Items = recommendAnswer(v2, url("/recommend?limit=10&langs=fa,en&moods=chill&discovery=0.3"), opts).items;
+  const v1Items = (await recommendAnswer(base, url("/recommend?limit=10"), opts)).items;
+  const v2Items = (await recommendAnswer(v2, url("/recommend?limit=10&langs=fa,en&moods=chill&discovery=0.3"), opts)).items;
   assert.ok(v1Items.length && v2Items.length);
   const keys = ["id", "title", "artist", "reason", "archived"];
   for (const it of v1Items) assert.deepEqual(Object.keys(it), keys);
@@ -327,7 +328,7 @@ test("Iran catalog with RECOMMENDER=v2 answers exactly what home's v2 gives", as
     assert.deepEqual(sim, recommendSimilarAnswer(v2, new URL(`http://x/recommend/similar?id=${S}&limit=6`)));
     assert.ok(sim.items.length === 6 && sim.items.every((i) => i.source));
     const rec = await get("/recommend?limit=5");
-    assert.deepEqual(rec, JSON.parse(JSON.stringify(recommendAnswer(v2, new URL("http://x/recommend?limit=5"), { mpUser: UID, isMaster: false, ownerUid: () => null }))));
+    assert.deepEqual(rec, JSON.parse(JSON.stringify(await recommendAnswer(v2, new URL("http://x/recommend?limit=5"), { mpUser: UID, isMaster: false, ownerUid: () => null }))));
     _clearRelatedCache();
     const rel = await get(`/song/related?id=${S}`);
     assert.deepEqual(Object.keys(rel), Object.keys(emptyRelated()));

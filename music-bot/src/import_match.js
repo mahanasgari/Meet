@@ -1,10 +1,12 @@
 // Playlist import: fetch tracks from Spotify / Apple / SoundCloud / YouTube /
 // CSV, then match each row to a YouTube video_id for MiniPlayer's library.
-import { spawn } from "node:child_process";
+import { ASK, spawn, withSlot } from "./child.js";
 import { norm } from "./spotify.js";
 
 const IMPORT_LIMIT = 500;
 const YT_ID = /^[\w-]{11}$/;
+/** { total }: how many songs the list really has, said only when we took fewer because of the limit. */
+const cutFrom = (total, tracks) => (tracks.length >= IMPORT_LIMIT && total > tracks.length ? { total } : {});
 
 // --- Matching an imported song to a YouTube Music result -------------------
 
@@ -177,7 +179,7 @@ export async function fetchSpotifyEmbed({ kind, id }, { fetchImpl = fetch } = {}
     });
     if (tracks.length >= IMPORT_LIMIT) break;
   }
-  return { name: String(entity.name || entity.title || (kind === "album" ? "Spotify album" : "Spotify playlist")).slice(0, 200), tracks };
+  return { name: String(entity.name || entity.title || (kind === "album" ? "Spotify album" : "Spotify playlist")).slice(0, 200), tracks, ...cutFrom(list.length, tracks) };
 }
 
 /**
@@ -248,11 +250,13 @@ export function parseCsv(text) {
   if (iTitle < 0) throw new Error("csv_needs_title");
 
   const tracks = [];
+  let total = 0;
   for (const line of lines.slice(1)) {
-    if (tracks.length >= IMPORT_LIMIT) break;
     const cells = split(line);
     const title = cells[iTitle] || "";
     if (!title) continue;
+    total++;
+    if (tracks.length >= IMPORT_LIMIT) continue; // only counted
     let durationS = null;
     if (iDur >= 0 && cells[iDur]) {
       const d = cells[iDur];
@@ -273,7 +277,7 @@ export function parseCsv(text) {
       videoId: null,
     });
   }
-  return { name: "Imported playlist", tracks };
+  return { name: "Imported playlist", tracks, ...cutFrom(total, tracks) };
 }
 
 /**
@@ -296,10 +300,13 @@ export async function flatPlaylistViaYtdlp(pageUrl, opts = {}) {
     runs.push(ytdlpPlaylistRun(pageUrl, { ...opts, items: `${from}-${to}` }).catch(() => ({ tracks: [] })));
   }
   const tracks = (await Promise.all(runs)).flatMap((r) => r.tracks);
-  return { name: flat.name, tracks: tracks.slice(0, lim) };
+  return { name: flat.name, tracks: tracks.slice(0, lim), ...(flat.total ? { total: flat.total } : {}) };
 }
 
-function ytdlpPlaylistRun(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [], full = false, timeoutMs = 90_000, items = null, keepNumbers = false } = {}) {
+/** One read at a time per place (a long list is read in pieces). */
+const ytdlpPlaylistRun = (pageUrl, opts = {}) => withSlot(ASK, () => ytdlpPlaylistPart(pageUrl, opts), { waitMs: 3 * 60_000, solves: Boolean(opts.full) });
+
+function ytdlpPlaylistPart(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", spawnFn = spawn, extraArgs = [], full = false, timeoutMs = 90_000, items = null, keepNumbers = false } = {}) {
   const lim = Math.min(Math.max(Number(limit) || IMPORT_LIMIT, 1), IMPORT_LIMIT);
   return new Promise((resolve, reject) => {
     const child = spawnFn(
@@ -359,6 +366,7 @@ function ytdlpPlaylistRun(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", 
         resolve({
           name: typeof info.title === "string" && info.title.trim() ? info.title.trim() : "Imported playlist",
           tracks,
+          ...cutFrom(Number(info.playlist_count) || 0, tracks),
         });
       } catch (err) {
         reject(err instanceof Error ? err : new Error("bad_playlist_json"));
@@ -371,9 +379,11 @@ function ytdlpPlaylistRun(pageUrl, { limit = IMPORT_LIMIT, ytdlpBin = "yt-dlp", 
 export async function fetchSpotifyPlaylist(client, playlistId) {
   const meta = await client.get(`/playlists/${playlistId}?fields=name`);
   const tracks = [];
-  let path = `/playlists/${playlistId}/tracks?limit=100&fields=items(track(id,name,artists(name),duration_ms,external_ids)),next`;
+  let total = 0;
+  let path = `/playlists/${playlistId}/tracks?limit=100&fields=total,items(track(id,name,artists(name),duration_ms,external_ids)),next`;
   while (path && tracks.length < IMPORT_LIMIT) {
     const j = await client.get(path.startsWith("http") ? path.replace("https://api.spotify.com/v1", "") : path);
+    total = Number(j.total) || total;
     for (const item of j.items ?? []) {
       const t = item?.track;
       if (!t || !t.name) continue;
@@ -390,7 +400,7 @@ export async function fetchSpotifyPlaylist(client, playlistId) {
     if (!j.next || tracks.length >= IMPORT_LIMIT) break;
     path = j.next;
   }
-  return { name: meta.name || "Spotify playlist", tracks };
+  return { name: meta.name || "Spotify playlist", tracks, ...cutFrom(total, tracks) };
 }
 
 /** Fetch an Apple Music catalog playlist (MusicKit developer token). */
@@ -433,7 +443,7 @@ export async function fetchApplePlaylist({ storefront, id, token, fetchImpl = fe
     if (!pushItems(page.data)) break;
     next = page.next;
   }
-  return { name, tracks };
+  return { name, tracks, ...cutFrom(Number(rel?.meta?.total) || 0, tracks) };
 }
 
 /**

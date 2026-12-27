@@ -38,8 +38,9 @@ export class PlanGifts {
     Object.assign(this, { accounts, invites, docs, now, log });
     mkdirSync(dir, { recursive: true });
     this.file = join(dir, "plan_gifts.json");
-    // welcome: uid -> {at, days}; friends: friend's uid -> {by, at, days}
-    this.data = { welcome: {}, friends: {} };
+    // welcome: uid -> {at, days}; friends: friend's uid -> {by, at, days};
+    // earned: friend's uid -> {by, at}: they listen, the days are still to be given
+    this.data = { welcome: {}, friends: {}, earned: {} };
     try {
       this.data = { ...this.data, ...JSON.parse(readFileSync(this.file, "utf8")) };
     } catch (e) {
@@ -60,14 +61,14 @@ export class PlanGifts {
     return null;
   }
 
-  /** Adds gift days; false when the account can't take them now (try later). */
+  /** Adds gift days; false when the account can't take them now (try later), else the days they came to. */
   #give(uid, days, orderId) {
     try {
-      this.accounts.extendPlan(uid, { plan: "gift", days, orderId, source: "gift" }, this.now());
-      return true;
+      const { addedMs } = this.accounts.extendPlan(uid, { plan: "gift", days, orderId, source: "gift" }, this.now());
+      return addedMs / DAY || days; // added before: as planned
     } catch (e) {
       // A plan without an end needs no days: settled. In a family: later.
-      if (e.message === "no_end_plan") return true;
+      if (e.message === "no_end_plan") return days;
       if (!["in_family", "no_account"].includes(e.message)) this.log.error?.("[gifts]", e);
       return false;
     }
@@ -93,21 +94,53 @@ export class PlanGifts {
     return Object.values(this.data.friends).filter((g) => g.by === uid);
   }
 
-  /** Rewards [uid] for invited friends who listen now. How many friends. */
+  /** Rewards of [uid] in the last 365 days, given or still to be given. */
+  #year(uid) {
+    return [...this.#given(uid), ...Object.values(this.data.earned).filter((g) => g.by === uid)].filter((g) => g.at > this.now() - 365 * DAY).length;
+  }
+
+  /**
+   * [friend] just sent songs they heard: when that makes them a friend who
+   * really listens, it is written down for who invited them. The days come
+   * the next time the inviter can take them, however late that is.
+   * [on](inviter uid): is this switched on for them?
+   */
+  listened(friend, on = () => true) {
+    if (!friend || this.data.friends[friend] || this.data.earned[friend] || !this.accounts.usernameOf(friend)) return false;
+    const by = this.inviterOf(friend);
+    if (!by || by === friend || !this.accounts.usernameOf(by) || !on(by) || this.#year(by) >= GIFTS.perYear) return false;
+    if (!reallyListens(this.#plays(friend))) return false;
+    this.data.earned[friend] = { by, at: this.now() };
+    this.#save();
+    return true;
+  }
+
+  /** Rewards [uid] for invited friends who listen now, or did ([listened]). How many friends. */
   reward(uid) {
     if (!uid || !this.accounts.usernameOf(uid)) return 0;
-    let year = this.#given(uid).filter((g) => g.at > this.now() - 365 * DAY).length;
+    let year = this.#year(uid);
     let n = 0;
-    for (const e of this.invites.listByCreator(uid)) {
-      const friend = e.uid;
-      if (year >= GIFTS.perYear) break;
-      if (!(e.redeemed > 0) || friend === uid || this.data.friends[friend] || !this.accounts.usernameOf(friend)) continue;
-      if (!reallyListens(this.#plays(friend))) continue;
-      if (!this.#give(uid, GIFTS.inviterDays, `friend:${friend}`)) continue;
-      this.data.friends[friend] = { by: uid, at: this.now(), days: GIFTS.inviterDays };
+    const invited = this.invites.listByCreator(uid).filter((e) => e.redeemed > 0).map((e) => e.uid);
+    const waiting = Object.keys(this.data.earned).filter((f) => this.data.earned[f].by === uid);
+    for (const friend of new Set([...waiting, ...invited])) {
+      const earned = this.data.earned[friend]; // counted in [year] already
+      if (year >= GIFTS.perYear && !earned) continue;
+      if (friend === uid || this.data.friends[friend] || !(earned || this.accounts.usernameOf(friend))) continue;
+      if (!earned && !reallyListens(this.#plays(friend))) continue;
+      const days = this.#give(uid, GIFTS.inviterDays, `friend:${friend}`);
+      if (!days) {
+        if (!earned) {
+          this.data.earned[friend] = { by: uid, at: this.now() };
+          this.#save();
+          year++;
+        }
+        continue;
+      }
+      this.data.friends[friend] = { by: uid, at: earned?.at ?? this.now(), days };
+      delete this.data.earned[friend];
       this.#save();
       this.invites.setQuota(uid, this.invites.quotaOf(uid) + GIFTS.inviterInvites);
-      year++;
+      if (!earned) year++;
       n++;
     }
     return n;
@@ -118,13 +151,15 @@ export class PlanGifts {
     const given = on ? this.#given(uid) : [];
     return {
       on: Boolean(on),
-      daysPerFriend: GIFTS.inviterDays,
+      // What this inviter gets now: a Family day is worth more than a Plus day.
+      daysPerFriend: Math.round(this.accounts.giftDays(uid, GIFTS.inviterDays, this.now())),
+      perYear: GIFTS.perYear,
       friendDays: GIFTS.friendDays,
       invitesPerFriend: GIFTS.inviterInvites,
       needSongs: GIFTS.songs,
       needDays: GIFTS.days,
       activeFriends: given.length,
-      earnedDays: given.reduce((n, g) => n + g.days, 0),
+      earnedDays: Math.round(given.reduce((n, g) => n + g.days, 0)),
     };
   }
 

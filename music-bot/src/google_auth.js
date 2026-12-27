@@ -110,6 +110,9 @@ export class GoogleVerifier {
   }
 }
 
+/** Can this server exchange the desktop app's codes? */
+export const desktopGoogleOn = (env = process.env) => Boolean(env.GOOGLE_DESKTOP_CLIENT_ID && env.GOOGLE_DESKTOP_CLIENT_SECRET);
+
 const LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d+(\/.*)?$/;
 
 /**
@@ -119,7 +122,7 @@ const LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d+(\/.*)?$/;
 export async function exchangeDesktopCode({ code, codeVerifier, redirectUri }, { env = process.env, fetchImpl = fetch } = {}) {
   const clientId = env.GOOGLE_DESKTOP_CLIENT_ID;
   const clientSecret = env.GOOGLE_DESKTOP_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return { status: 503, error: "desktop_google_off" };
+  if (!desktopGoogleOn(env)) return { status: 503, error: "desktop_google_off" };
   if (typeof redirectUri !== "string" || !LOOPBACK_RE.test(redirectUri)) return { status: 400, error: "bad_redirect_uri" };
   if (typeof code !== "string" || !code || typeof codeVerifier !== "string" || !codeVerifier) return { status: 400, error: "bad_request" };
   try {

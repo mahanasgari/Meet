@@ -35,7 +35,7 @@ const MATCH_MS = 48 * HOUR;
  * can't use up all 999 amounts of a price for two days.
  */
 const UNCLAIMED_HOLD_MS = 6 * HOUR;
-/** "I paid" and the receipt are still taken this long after the 30 minutes ran out. */
+/** "I paid" and the receipt are still taken this long after the 30 minutes ran out (the receipt also for a cancelled order). */
 const LATE_CLAIM_MS = 2 * HOUR;
 /** A rejected order takes a new receipt (and keeps its amount) this long. */
 const RESEND_MS = 7 * DAY;
@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS orders (
   price INTEGER NOT NULL,          -- toman, after the discount
   amount INTEGER NOT NULL,         -- toman to transfer: price + extra (unique among live orders)
   extra INTEGER NOT NULL DEFAULT 0,
-  discount TEXT,                   -- JSON {kind, code?, percent?, off?, until?} or null
+  discount TEXT,                   -- JSON {kind, code?, percent?, off?, until?, payment?, payments?, then?} or null
   coupon TEXT,
   status TEXT NOT NULL,            -- open | claimed | paid | rejected | expired | cancelled | refunded
   created_at INTEGER NOT NULL,
@@ -483,13 +483,50 @@ export class Payments {
 
   // ---------------------------------------------------------------- prices
 
-  /** Has the account had a paid order (card or shop) before? */
-  #hasPaid(uid) {
-    return Boolean(this.db.prepare("SELECT 1 FROM orders WHERE uid = ? AND status IN ('paid','refunded') LIMIT 1").get(uid));
+  /**
+   * The account's payments so far, oldest first: card and shop orders of any
+   * plan, each once however many months it bought; a refunded one stays counted.
+   */
+  #paidOrders(uid, except = "") {
+    return this.db.prepare("SELECT id FROM orders WHERE uid = ? AND id != ? AND status IN ('paid','refunded') ORDER BY paid_at").all(uid, except).map((x) => x.id);
   }
 
+  /** The price of last time, kept until the plan really ends (see keepLocks). */
   #lock(uid, plan, months) {
-    return this.db.prepare("SELECT price, until FROM price_locks WHERE uid = ? AND plan = ? AND months = ?").get(uid, plan, months) || null;
+    const lock = this.db.prepare("SELECT price, until, order_id FROM price_locks WHERE uid = ? AND plan = ? AND months = ?").get(uid, plan, months);
+    if (!lock) return null;
+    // From the order: locks written before new-member prices stopped being kept hold the discounted price.
+    const o = this.#row(lock.order_id);
+    return { price: o ? this.#keptPrice(o) : lock.price, until: this.#lockEnd(uid, lock.until) };
+  }
+
+  /** What renewing [o] in time keeps: its price, without the new-member discount. */
+  #keptPrice(o) {
+    const d = o.discount ? JSON.parse(o.discount) : null;
+    if (d?.kind === "new_user") return d.then ?? o.list_price;
+    // Older orders without `then`: a renewal that had kept such a price.
+    const old = d?.kind === "loyalty" && this.db.prepare("SELECT 1 FROM orders WHERE uid = ? AND plan = ? AND months = ? AND price = ? AND created_at < ? AND json_extract(discount, '$.kind') = 'new_user' AND json_extract(discount, '$.then') IS NULL").get(o.uid, o.plan, o.months, o.price, o.created_at);
+    return old ? o.list_price : o.price;
+  }
+
+  /** [until], or the end of the account's own time when that went on without a break. */
+  #lockEnd(uid, until) {
+    const { end, since } = this.accounts.ownTime(uid, this.now());
+    if (!end || end <= until) return until;
+    return until + GRACE_MS >= this.now() || (since && since <= until + GRACE_MS) ? end : until;
+  }
+
+  /**
+   * Kept prices follow the plan's end: days for a friend, a gift or time in a
+   * family move it as much as a renewal does. Every minute (tick).
+   */
+  keepLocks() {
+    const now = this.now();
+    for (const l of this.db.prepare("SELECT uid, plan, months, until FROM price_locks WHERE until + ? >= ?").all(GRACE_MS, now)) {
+      const until = this.#lockEnd(l.uid, l.until);
+      // (Frozen time moves on by itself: an hour is near enough.)
+      if (until - l.until >= HOUR) this.db.prepare("UPDATE price_locks SET until = ? WHERE uid = ? AND plan = ? AND months = ?").run(until, l.uid, l.plan, l.months);
+    }
   }
 
   /** A coupon [code] for [uid] on plan/months, or throws why not. */
@@ -517,7 +554,7 @@ export class Payments {
     return priceQuote(this.prices, plan, months, {
       now: this.now(),
       wentLive: this.wentLive,
-      firstOrder: uid ? !this.#hasPaid(uid) : false,
+      paidOrders: uid ? this.#paidOrders(uid).length : null,
       coupon: c,
       lock: uid ? this.#lock(uid, plan, months) : null,
       graceMs: GRACE_MS,
@@ -583,6 +620,8 @@ export class Payments {
       paidAt: iso(o.paid_at),
       claim: o.claim ? JSON.parse(o.claim) : null,
       untilAfter: o.until_after || null,
+      // Paid, but its days begin when they leave the family they are in.
+      ...(o.status === "paid" && !o.applied_at && this.accounts.inActiveFamily(o.uid, this.now()) ? { waitsFor: "family" } : {}),
       reason: o.reason || null,
       receipt: receipt ? { uploadedAt: iso(receipt.uploaded_at), status: receipt.status } : null,
       canUpload: this.#canUpload(o),
@@ -613,6 +652,7 @@ export class Payments {
       v.warnings = this.#warnings(o, r);
       v.earlier = this.#earlier(o);
     }
+    v.canApprove = this.#canApprove(o);
     return { ...v, uid: o.uid, username: this.accounts.usernameOf(o.uid), paidBy: o.paid_by, depositId: o.deposit_id, appliedAt: iso(o.applied_at), coupon: o.coupon, ip: o.ip };
   }
 
@@ -742,7 +782,7 @@ export class Payments {
     if (o.kind !== "card") return false;
     const now = this.now();
     if (LIVE.includes(o.status)) return true;
-    if (o.status === "expired") return o.claimed_at == null && o.expires_at > now - LATE_CLAIM_MS;
+    if (o.status === "expired" || o.status === "cancelled") return o.claimed_at == null && o.expires_at > now - LATE_CLAIM_MS;
     return o.status === "rejected" && o.updated_at > now - RESEND_MS;
   }
 
@@ -831,7 +871,32 @@ export class Payments {
     return data ? { type: r.type, data } : null;
   }
 
-  /** What the admin should look at twice: the same picture or tracking number seen before. */
+  /**
+   * Orders that used up [o]'s discount since it was made (it had
+   * expired or was cancelled, and came back with a receipt): its price stays
+   * what the payer was shown, the admin decides.
+   */
+  #discountUsed(o) {
+    const d = o.discount && !["paid", "refunded"].includes(o.status) ? JSON.parse(o.discount) : null;
+    if (d?.kind === "new_user") {
+      const paid = this.#paidOrders(o.uid, o.id);
+      return paid.length >= this.prices.newUser.payments ? paid : [];
+    }
+    if (d?.kind !== "code" || !o.coupon) return [];
+    const mine = this.db.prepare("SELECT order_id FROM coupon_uses WHERE code = ? AND uid = ? AND order_id != ?").all(o.coupon, o.uid, o.id);
+    if (mine.length) return mine.map((x) => x.order_id);
+    const max = this.db.prepare("SELECT max_uses FROM coupons WHERE code = ?").get(o.coupon)?.max_uses;
+    const used = max ? this.db.prepare("SELECT order_id FROM coupon_uses WHERE code = ? AND order_id != ? ORDER BY at DESC").all(o.coupon, o.id) : [];
+    return max && used.length >= max ? used.map((x) => x.order_id) : [];
+  }
+
+  /** Other orders of the payer that were paid after [o] was made: this may be the same money. */
+  #paidSince(o) {
+    if (["paid", "refunded"].includes(o.status)) return [];
+    return this.db.prepare("SELECT id FROM orders WHERE uid = ? AND id != ? AND status = 'paid' AND paid_at > ? ORDER BY paid_at DESC LIMIT 5").all(o.uid, o.id, o.created_at).map((x) => x.id);
+  }
+
+  /** What the admin should look at twice: the same picture or tracking number seen before, a discount used up since, another order paid since. */
   #warnings(o, r) {
     const out = [];
     const orders = (ids) =>
@@ -852,6 +917,10 @@ export class Payments {
       for (const x of this.db.prepare("SELECT order_id, ref FROM deposits WHERE ref LIKE ? AND order_id IS NOT NULL AND order_id != ?").all(like, o.id)) if (refKey(x.ref) === key) ids.push(x.order_id);
       if (ids.length) out.push({ kind: "ref", orders: orders(ids) });
     }
+    const other = this.#discountUsed(o);
+    if (other.length) out.push({ kind: "discount", orders: orders(other) });
+    const since = this.#paidSince(o);
+    if (since.length) out.push({ kind: "paid", orders: orders(since) });
     return out;
   }
 
@@ -877,7 +946,7 @@ export class Payments {
     return old.length;
   }
 
-  /** The payer drops an open order. */
+  /** The payer drops an open order. (A receipt is still taken for a while: they may have paid.) */
   cancel(uid, id) {
     const o = this.#row(id);
     if (!o || o.uid !== uid) throw new PayError("not_found", 404);
@@ -969,7 +1038,7 @@ export class Payments {
     if (end && o.kind === "card") {
       this.db
         .prepare("INSERT INTO price_locks (uid, plan, months, price, until, order_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(uid, plan, months) DO UPDATE SET price = excluded.price, until = excluded.until, order_id = excluded.order_id")
-        .run(o.uid, o.plan, o.months, o.price, end, o.id);
+        .run(o.uid, o.plan, o.months, this.#keptPrice(o), end, o.id);
     }
     if (o.coupon) this.db.prepare("INSERT OR IGNORE INTO coupon_uses (code, uid, order_id, at) VALUES (?, ?, ?, ?)").run(o.coupon, o.uid, o.id, this.now());
   }
@@ -978,6 +1047,12 @@ export class Payments {
   #moveLocks(uid, end) {
     if (!end) return;
     this.db.prepare("UPDATE price_locks SET until = ? WHERE uid = ? AND until + ? >= ? AND until < ?").run(end, uid, GRACE_MS, this.now(), end);
+  }
+
+  /** May the admin approve [o] by hand now? A cancelled one as long as its amount can still arrive. */
+  #canApprove(o) {
+    if (o.status === "cancelled") return o.kind === "card" && o.created_at > this.now() - MATCH_MS;
+    return ["open", "claimed", "expired", "rejected"].includes(o.status);
   }
 
   /** Why a decision can't be made on [o] any more. */
@@ -1003,11 +1078,11 @@ export class Payments {
       this.#apply(id); // a failed apply can be retried this way
       return this.adminView(this.#row(id));
     }
-    if (["paid", "cancelled", "refunded"].includes(o.status)) throw this.#decided(o);
+    if (!this.#canApprove(o)) throw this.#decided(o);
     this.#sameReceipt(o, receipt);
     // Nobody to give the plan to: the money goes back by hand.
     if (!this.accounts.usernameOf(o.uid)) throw new PayError("no_account", 409);
-    if (!this.#markPaid(id, actor, { from: ["open", "claimed", "expired", "rejected"] })) throw this.#decided(this.#row(id));
+    if (!this.#markPaid(id, actor, { from: ["open", "claimed", "expired", "rejected", "cancelled"] })) throw this.#decided(this.#row(id));
     return this.adminView(this.#row(id));
   }
 
@@ -1045,10 +1120,24 @@ export class Payments {
         this.#event(actor, "refund_remove_failed", { orderId: id, uid: o.uid, detail: { error: e.message } });
       }
     }
-    this.db.prepare("DELETE FROM price_locks WHERE order_id = ?").run(id);
+    this.#unlock(o, now);
     this.db.prepare("DELETE FROM coupon_uses WHERE order_id = ?").run(id);
     this.#event(actor, "refunded", { orderId: id, uid: o.uid, detail: { note: note || null, hours: Math.round((now - (o.paid_at || now)) / HOUR), plan: access?.plan || null } });
     return this.adminView(this.#row(id));
+  }
+
+  /** A refunded order's kept price: back to the one of the order before it, if the plan went on from that. */
+  #unlock(o, now) {
+    const end = Math.max(now, this.accounts.ownTime(o.uid, now).end ?? now);
+    this.db.prepare("UPDATE price_locks SET until = ? WHERE uid = ? AND until > ?").run(end, o.uid, end);
+    if (this.db.prepare("DELETE FROM price_locks WHERE order_id = ?").run(o.id).changes !== 1) return;
+    const before = this.db
+      .prepare("SELECT * FROM orders WHERE uid = ? AND plan = ? AND months = ? AND kind = 'card' AND status = 'paid' AND applied_at IS NOT NULL ORDER BY applied_at DESC LIMIT 1")
+      .get(o.uid, o.plan, o.months);
+    const { since } = this.accounts.ownTime(o.uid, now);
+    const until = before?.until_after ? Date.parse(before.until_after) : null;
+    if (!until || !((o.applied_at && until + GRACE_MS >= o.applied_at) || (since && since <= until + GRACE_MS))) return;
+    this.db.prepare("INSERT INTO price_locks (uid, plan, months, price, until, order_id) VALUES (?, ?, ?, ?, ?, ?)").run(o.uid, o.plan, o.months, this.#keptPrice(before), end, before.id);
   }
 
   /**
@@ -1158,11 +1247,26 @@ export class Payments {
   /** Background: expire, and retry paid orders whose days were not added yet. */
   tick() {
     this.expire();
+    this.settleFamilies();
+    this.keepLocks();
     if (this.now() - (this.lastPrune || 0) >= HOUR) {
       this.lastPrune = this.now();
       this.pruneReceipts();
     }
     for (const o of this.db.prepare("SELECT id FROM orders WHERE status = 'paid' AND applied_at IS NULL LIMIT 20").all()) this.#apply(o.id);
+  }
+
+  /**
+   * Members whose family is over get their own time back (accounts.js), and
+   * invites of accounts that are gone give their seat back.
+   */
+  settleFamilies() {
+    for (const m of this.accounts.settleFamilies(this.now())) {
+      this.#event("job", "family_ended", { uid: m.uid, detail: { owner: m.owner, plan: m.plan } });
+    }
+    for (const i of this.db.prepare("SELECT id, owner, member FROM family_invites WHERE status = 'pending'").all()) {
+      if (!this.accounts.usernameOf(i.owner) || !this.accounts.usernameOf(i.member)) this.db.prepare("UPDATE family_invites SET status = 'cancelled', decided_at = ? WHERE id = ? AND status = 'pending'").run(this.now(), i.id);
+    }
   }
 
   // ------------------------------------------------------------- codes
@@ -1408,7 +1512,8 @@ export class Payments {
       .prepare("SELECT id, owner, created_at FROM family_invites WHERE member = ? AND status = 'pending' ORDER BY created_at DESC")
       .all(uid)
       .map((i) => ({ id: i.id, owner: this.accounts.usernameOf(i.owner), createdAt: iso(i.created_at) }));
-    if (!fam) return { family: null, invites: incoming };
+    // [ended]: their family is over (owner gone, or on another plan).
+    if (!fam) return { family: null, invites: incoming, ...(this.accounts.familyEnded(uid, this.now()) ? { ended: true } : {}) };
     const out = {
       role: fam.role,
       owner: { username: fam.owner.username, name: fam.owner.name },
@@ -1438,8 +1543,14 @@ export class Payments {
     const now = this.now();
     const recent = this.db.prepare("SELECT * FROM orders WHERE uid = ? AND kind = 'card' AND updated_at > ? ORDER BY updated_at DESC LIMIT 10").all(uid, now - RESEND_MS);
     const shown = recent.filter((o) => o.updated_at > now - HOUR || this.#canUpload(o) || (["paid", "rejected"].includes(o.status) && this.#receipt(o.id)));
-    // A dropped order doesn't hide the outcome of the one before it.
-    return shown.find((o) => o.status !== "cancelled") || shown[0] || null;
+    // A dropped order doesn't hide the outcome of the one before it, unless
+    // only the dropped one can still take a receipt (they may have paid it).
+    const kept = shown.find((o) => o.status !== "cancelled");
+    if (kept && this.#canUpload(kept)) return kept;
+    const dropped = shown.find((o) => o.status === "cancelled" && this.#canUpload(o));
+    // One made after it took its place.
+    if (dropped && !(kept && kept.created_at >= dropped.created_at)) return dropped;
+    return kept || shown[0] || null;
   }
 
   /** Everything the plan page needs in one call (GET /pay/me). */

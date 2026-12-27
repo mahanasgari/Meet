@@ -323,6 +323,20 @@ export class RecommenderV2 {
     return out;
   }
 
+  /** Looks up the songs around this listener's own, with other requests in between; forUser is quick after it. */
+  async prepare(uid) {
+    if (!this.#base.background) return;
+    await this.#base.ready();
+    const m = this.#base.model();
+    const mine = uid ? m.perUser.get(uid) : null;
+    if (!mine?.size) return;
+    const ctx = { liveLeft: this.#liveBudget };
+    for (const s of this.#blendSeeds(mine, m.feedback.get(uid) ?? null, this.#now())) {
+      await new Promise((r) => setImmediate(r));
+      this.#neighbours(s.videoId, ctx);
+    }
+  }
+
   /**
    * Picks for one listener: { uid, seeds, items: [{ videoId, title, artist,
    * score, reasons (1-2), archived, source }] }. Options besides v1's limit and

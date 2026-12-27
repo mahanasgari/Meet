@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { hostSeen, locate, mayControl, publicTrack, stamp, vote } from "../src/jam_room.js";
+import { hostSeen, locate, mayControl, publicTrack, seen, stamp, vote } from "../src/jam_room.js";
 import { startServer } from "./real_server.mjs";
 
 const room = (...ids) => {
@@ -69,4 +69,28 @@ test("through the real server: added by, a vote, the switch, languages", async (
   const lang = await s.post("/songs/language", { songs: [{ id: song("a").id, a: "Nobody" }, { id: "up_1" }] }, guest);
   assert.deepEqual([lang.status, lang.body.languages], [200, { [song("a").id]: null }]);
   assert.equal((await s.post("/songs/language", { songs: 1 }, guest)).status, 400);
+});
+
+test("the last song removed while it plays ends the music; a late skip for a moved song does nothing", async () => {
+  const host = { token: (await s.register({ username: "host_two", inviteCode: (await s.invite("H")).code }, { ip: "5.3.3.7" })).body.token };
+  const id = (await s.post("/jam", {}, host)).body.roomId;
+  const song = (c) => ({ id: `yt_${c.repeat(11)}`, url: `https://www.youtube.com/watch?v=${c.repeat(11)}`, title: c, artist: "Ebi", d: 200 });
+  const go = async (what, body = {}) => (await s.post(`/jam/${id}/${what}`, body, host)).body;
+  for (const c of "abc") await go("enqueue", song(c));
+  await go("skip", { from: 0 });
+  // b ends: two apps say so, and in between a (before it) is removed.
+  await go("skip", { from: 1, id: song("b").id });
+  await go("remove", { index: 0 });
+  const late = await go("skip", { from: 1, id: song("b").id });
+  assert.deepEqual([late.current.title, late.index], ["c", 1]);
+  const over = await go("remove", { index: 1 });
+  assert.deepEqual([over.status, over.index, over.current, over.positionMs], ["idle", -1, null, 0]);
+  assert.equal((await go("enqueue", song("d"))).current.title, "d"); // and goes on from here
+});
+
+test("one person under many names doesn't fill the room", () => {
+  const r = { queue: [] };
+  for (let i = 0; i < 1000; i++) seen(r, "u", `n${i}`, 1000 + i);
+  assert.ok(r.seen.size <= 201);
+  assert.ok(r.seen.has("u\nn999"));
 });

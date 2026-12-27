@@ -97,7 +97,7 @@ export function renderDownloadPage(manifest) {
     <li>Open MiniPlayer and enter your invite code.</li>
   </ol>
 
-  <p class="muted" style="margin-top:28px">After this, MiniPlayer updates itself. No code? Ask the person who sent you this page.</p>
+  <p class="muted" style="margin-top:28px">After this, MiniPlayer tells you when there is a new version. No code? Ask the person who sent you this page.</p>
 </main>
 <script>
   // Highlight the download that fits this device.

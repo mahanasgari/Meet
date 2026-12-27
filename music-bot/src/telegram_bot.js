@@ -48,7 +48,8 @@ const TEHRAN_MS = 3.5 * 3600_000;
 export function signupText(r) {
   const at = new Date(Date.parse(r.createdAt) + TEHRAN_MS).toISOString().slice(5, 16).replace("T", " ");
   const who = r.byPassword ? `👤 @${escHtml(r.username)}` : r.phone ? `📱 ${escHtml(r.phone)}` : r.byEmail ? `✉️ ${escHtml(r.email)}` : `${escHtml(r.name || "(no name)")}\n${escHtml(r.email || "(no email)")}`;
-  return `🙋 <b>Sign-up request</b>\n${who}\n${at} (Tehran)`;
+  const same = r.sameEmail?.length ? `\nThis address already has the account ${r.sameEmail.map((n) => `@${escHtml(n)}`).join(", ")}` : "";
+  return `🙋 <b>Sign-up request</b>\n${who}${same}\n${at} (Tehran)`;
 }
 
 const signupButtons = (id) => ({
@@ -89,7 +90,7 @@ export function paymentText(o, what = "claim") {
   for (const w of what === "paid" ? [] : o.warnings || []) {
     const first = w.orders[0];
     const where = first ? `: ${first.same ? "this order, rejected before" : `@${escHtml(first.username || "deleted account")}, ${escHtml(first.status)}`}${w.orders.length > 1 ? ` and ${w.orders.length - 1} more` : ""}` : "";
-    lines.push(`⚠️ <b>${w.kind === "picture" ? "Same picture used before" : "Same tracking number used before"}</b>${where}`);
+    lines.push(`⚠️ <b>${w.kind === "picture" ? "Same picture used before" : w.kind === "discount" ? "Its discount was already used up" : w.kind === "paid" ? "This person paid another order since. Same money?" : "Same tracking number used before"}</b>${where}`);
   }
   if (what === "paid" && o.paidBy) lines.push(`By ${escHtml(o.paidBy.startsWith("auto:") ? "auto-approve" : o.paidBy)}`);
   lines.push(`<code>${escHtml(o.id)}</code>`);

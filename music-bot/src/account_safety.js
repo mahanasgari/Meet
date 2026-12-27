@@ -1,13 +1,15 @@
 // Signing out, deleting an account, the password-guess limit and who owns a
 // listening-sync file. Kept apart from index.js so it can be tested.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OLDER_ID } from "./device_sessions.js";
 import { issueUserToken, reissuedToken, verifyAnyUserToken } from "./sessions.js";
 
 /** How long after a Google sign-in a Google-only account may be deleted. */
 export const REAUTH_MS = 10 * 60_000;
+
+const UNFINISHED = "unfinished_deletions.json";
 
 /** At most [limit] wrong passwords / recovery codes per username in [windowMs]. */
 export class FailureLimiter {
@@ -170,9 +172,9 @@ export class AccountSafety {
       const refusal = this.confirm(session, body);
       if (refusal) return refusal;
       if (session.sid) this.revocations.revoke(session.sid);
-      return (await this.deleteUser(session.uid))
-        ? reply(200, { deleted: true })
-        : reply(500, { error: "delete_incomplete" });
+      // A step that failed is tried again by the server itself (finishDeletions):
+      // for the listener the account is gone either way.
+      return reply(200, (await this.deleteUser(session.uid)) ? { deleted: true } : { deleted: true, finishing: true });
     }
     return reply(404, { error: "not_found" });
   }
@@ -258,6 +260,8 @@ export class AccountSafety {
       }
     };
     const googleSub = this.accounts.record(uid)?.googleSub || null;
+    // Written down first: a restart in the middle doesn't leave it half done.
+    this.#noteUnfinished(uid, true);
     // Shut the door first, then clear out; the account record goes last so a
     // failed step can still be traced to a name.
     await run("block", () => this.invites.purge(uid));
@@ -267,7 +271,45 @@ export class AccountSafety {
     await run("feedback", () => deleteFeedback(join(this.dataDir, "feedback"), uid));
     for (const [name, fn] of this.steps) await run(name, fn);
     if (ok) await run("account", () => this.accounts.remove(uid));
+    this.#noteUnfinished(uid, !ok);
     if (ok) this.log.log?.(`[accounts] deleted ${uid.slice(0, 6)}`);
     return ok;
+  }
+
+  // --- Deletions that a failed step left half done: { uid: since }.
+
+  #unfinished() {
+    try {
+      return JSON.parse(readFileSync(join(this.dataDir, UNFINISHED), "utf8"));
+    } catch {
+      return {};
+    }
+  }
+
+  #noteUnfinished(uid, open) {
+    const all = this.#unfinished();
+    if (open === Boolean(all[uid])) return;
+    if (open) all[uid] = new Date(this.now()).toISOString();
+    else delete all[uid];
+    try {
+      const file = join(this.dataDir, UNFINISHED);
+      writeFileSync(`${file}.tmp`, JSON.stringify(all));
+      renameSync(`${file}.tmp`, file);
+    } catch (e) {
+      this.log.error?.(`[accounts] unfinished deletions: ${e.message}`);
+    }
+  }
+
+  /** Is [uid]'s account being deleted, with a step still to do? */
+  isDeleting(uid) {
+    return Boolean(this.#unfinished()[uid]);
+  }
+
+  /** Home, now and then: goes on with the deletions a failed step left. How many are done now. */
+  async finishDeletions() {
+    let done = 0;
+    if (this.isMirror) return done;
+    for (const uid of Object.keys(this.#unfinished())) if (await this.deleteUser(uid)) done++;
+    return done;
   }
 }

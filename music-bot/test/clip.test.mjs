@@ -29,7 +29,8 @@ test("full=1 asks for the whole song, ignoring start/dur", () => {
 
 test("voice=1: a mono Ogg/Opus voice message with no tags or cover", async () => {
   const { execFileSync } = await import("node:child_process");
-  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { rmSync } = await import("node:fs");
+  const { mkdtempSync } = await import("./temp_dirs.mjs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const { makeClip } = await import("../src/clip.js");

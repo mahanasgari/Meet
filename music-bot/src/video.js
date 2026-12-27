@@ -1,7 +1,8 @@
 // Music-video archive helpers: download (yt-dlp + ffmpeg), caption, and
 // Range-aware serving. Telegram is the only storage: files here are temporary.
 import { drainOrClose } from "./archive.js";
-import { spawn } from "node:child_process";
+import { ASK, downloaders, killTree, spawn } from "./child.js";
+import { systemKills } from "./memory.js";
 import { readFileSync, rmSync, statSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -38,7 +39,7 @@ const fail = (stderr, fallback) => {
   return Object.assign(new Error(msg.slice(0, 300)), { kind: classifyYtdlpError(stderr) });
 };
 
-function run(bin, args, { timeoutMs = 15 * 60_000, onLine } = {}) {
+function run(bin, args, { timeoutMs = 15 * 60_000, onLine, onStart } = {}) {
   return new Promise((resolve) => {
     let out = "";
     let err = "";
@@ -48,10 +49,11 @@ function run(bin, args, { timeoutMs = 15 * 60_000, onLine } = {}) {
     } catch (e) {
       return resolve({ code: -1, out, err: String(e?.message || e) });
     }
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    onStart?.(child);
+    const timer = setTimeout(() => killTree(child), timeoutMs);
     let partial = "";
     child.stdout.on("data", (d) => {
-      out += d;
+      out = onLine ? (out + d).slice(-64_000) : out + d; // progress lines pile up
       if (!onLine) return;
       const lines = (partial + d).split(/\r|\n/);
       partial = lines.pop();
@@ -92,7 +94,7 @@ export function progressTracker(report) {
   };
 }
 
-export async function downloadVideo(id, { ytdlpBin, ffmpegBin, ffprobeBin = "ffprobe", ytdlpArgs = [], tmpDir, onProgress }) {
+export async function downloadVideo(id, { ytdlpBin, ffmpegBin, ffprobeBin = "ffprobe", ytdlpArgs = [], tmpDir, onProgress, slots = downloaders, kills = systemKills }) {
   const base = join(tmpDir, `.v-${id}-${process.pid}-${randomBytes(3).toString("hex")}`);
   const raw = `${base}.raw.mp4`;
   const out = `${base}.mp4`;
@@ -103,12 +105,31 @@ export async function downloadVideo(id, { ytdlpBin, ffmpegBin, ffprobeBin = "ffp
   };
   cleanup();
   try {
+    const slot = slots.slot(ASK);
+    try {
+      await slot.ready({ waitMs: 60_000 });
+    } catch {
+      throw Object.assign(new Error("server_busy"), { kind: "busy" });
+    }
+    const progress = progressTracker(onProgress);
+    const killsBefore = kills();
     const y = await run(ytdlpBin, ["-f", VIDEO_FORMAT, "--merge-output-format", "mp4", "--no-playlist", "--no-warnings",
       "--newline", "--progress-template", "download:MPPROG %(progress._percent_str)s",
       "--print-to-file", "%()j", meta, ...ytdlpArgs, "-o", raw, `https://www.youtube.com/watch?v=${id}`],
-      { onLine: progressTracker(onProgress) });
+      {
+        onStart: (child) => slot.uses(child),
+        onLine: (line) => {
+          if (line.includes("MPPROG")) slot.settled();
+          progress(line);
+        },
+      }).finally(() => slot.release());
     onProgress?.(0.92);
-    if (y.code !== 0 || !existsSync(raw)) throw fail(y.err, `yt-dlp exited ${y.code}`);
+    if (y.code !== 0 || !existsSync(raw)) {
+      const e = fail(y.err, `yt-dlp exited ${y.code}`);
+      // A program it needs was ended for memory: that says nothing about the video.
+      if (e.kind === "none" && kills() > killsBefore) e.kind = "failed";
+      throw e;
+    }
 
     let info = {};
     try {

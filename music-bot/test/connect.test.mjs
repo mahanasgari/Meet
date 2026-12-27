@@ -76,3 +76,17 @@ test("two devices polling while music plays don't wake each other (no tight loop
   c.hello("u", { id: "A", state: st(91_000, false) });
   assert.notEqual((await c.poll("u", "B", { waitMs: 0 })).key, k2);
 });
+
+test("what waits for a device and how many devices there are have a limit", () => {
+  let now = 1000;
+  const c = new Connect({ now: () => now++ });
+  c.hello("u", { id: "tv", name: "TV" });
+  for (let i = 0; i < 20; i++) c.send("u", "phone", "tv", "transfer", { i, text: "x".repeat(400_000) });
+  const left = c.take("u", "tv");
+  assert.deepEqual(left.map((x) => x.args.i), [18, 19]);
+  c.send("u", "phone", "tv", "transfer", { text: "x".repeat(1_100_000) });
+  assert.equal(c.take("u", "tv").at(-1).args.text.length, 1_100_000, "one long queue still goes");
+  for (let i = 0; i < 100; i++) c.hello("u", { id: `d${i}`, name: "D" });
+  assert.equal(c.devices("u").length, 30);
+  assert.ok(c.devices("u").some((d) => d.id === "d99"));
+});

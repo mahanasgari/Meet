@@ -215,3 +215,10 @@ test("SoundCloud full read of a long set: in parts at once, in order", async () 
   assert.equal(out.tracks[0].title, "Song 1");
   assert.equal(out.tracks[449].title, "Song 450");
 });
+
+test("a list longer than we take: the first songs, and how many there are", () => {
+  const csv = (n) => `Title,Artist\n${Array.from({ length: n }, (_, i) => `Song ${i},Ebi`).join("\n")}`;
+  const long = parseCsv(csv(1200));
+  assert.deepEqual([long.tracks.length, long.total], [500, 1200]);
+  assert.deepEqual([parseCsv(csv(500)).total, parseCsv(csv(3)).total], [undefined, undefined]);
+});

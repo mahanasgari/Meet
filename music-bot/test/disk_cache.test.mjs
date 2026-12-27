@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./temp_dirs.mjs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -195,7 +196,6 @@ test("serveFile: full, partial, suffix, 416 and HEAD over HTTP", async () => {
 
 test("mimeOf: WebM (EBML header) vs MP4 for songs kept from a live stream", async () => {
   const { DiskCache } = await import("../src/disk_cache.js");
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const d = mkdtempSync(join(tmpdir(), "mime-"));

@@ -1,0 +1,177 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { mkdtempSync } from "./temp_dirs.mjs";
+import { ReleasePlan, byVersion, readDay, showDay } from "../src/release_plan.js";
+import { TelegramBot } from "../src/telegram_bot.js";
+
+const NOW = Date.parse("2026-12-28T12:00:00Z"); // a Monday
+const ITEMS = [
+  { id: "one", name: "First <part>", text: "What it does & why", state: "ready", picture: "one.png" },
+  { id: "two", name: "Second part", text: "Another", state: "work" },
+  { id: "old", name: "Old part", text: "Out", state: "live" },
+];
+
+function make({ items = ITEMS, dir = mkdtempSync(join(tmpdir(), "plan-")), now = NOW } = {}) {
+  const at = join(dir, "plan");
+  mkdirSync(join(at, "pictures"), { recursive: true });
+  writeFileSync(join(at, "pictures", "one.png"), "png");
+  if (items) writeFileSync(join(at, "items.json"), JSON.stringify({ items }));
+  const bot = new TelegramBot({ token: "t", dir, dashboardUrl: "https://example.test/", commands: {}, chatIds: ["7"] });
+  const clock = { now };
+  bot.plan = new ReleasePlan({ dir: at, now: () => clock.now });
+  const sent = [];
+  let id = 100;
+  bot.call = async (method, body) => (sent.push({ method, ...body }), { message_id: ++id });
+  bot.sendPicture = async (chat, pic, text, extra) => (sent.push({ method: "picture", chat_id: chat, pic, text, ...extra }), { message_id: ++id });
+  const from = { id: 7, first_name: "Admin" };
+  return {
+    bot, sent, dir, at, clock, plan: bot.plan,
+    say: (text, reply) => bot.handle({ text, chat: { id: 7, type: "private" }, from, ...(reply ? { reply_to_message: { message_id: 1, from: { is_bot: true }, text: reply } } : {}) }),
+    press: (data, message = {}, who = 7) => bot.handleCallback({ id: "c", data, from: { ...from, id: who }, message: { message_id: 50, chat: { id: who, type: "private" }, ...message } }),
+  };
+}
+const buttons = (m) => m.reply_markup.inline_keyboard.flat();
+const plain = (html) => html.replace(/<[^>]+>/g, "");
+
+test("/plan lists everything as buttons, none longer than Telegram takes", async () => {
+  const t = make();
+  await t.say("/plan");
+  const b = buttons(t.sent[0]);
+  assert.deepEqual(b.map((x) => x.text), ["✅ First <part>", "🔨 Second part", "🎉 Old part", "🚀 Versions and dates"]);
+  assert.match(t.sent[0].text, /2 without a version/);
+  assert.ok(b.every((x) => Buffer.byteLength(x.callback_data) <= 64));
+});
+
+test("a part opens with its picture; a version is chosen with two taps and the list shows it", async () => {
+  const t = make();
+  await t.say("/plan");
+  const listId = 101;
+  await t.press("pl:i:one");
+  const card = t.sent.at(-1);
+  assert.equal(card.method, "picture");
+  assert.match(card.text, /First &lt;part&gt;.*What it does &amp; why/s);
+  await t.press("pl:c:one", { photo: [{}] });
+  assert.equal(t.sent.at(-1).method, "editMessageCaption");
+  assert.ok(buttons(t.sent.at(-1)).some((x) => x.callback_data === "pl:v:one:2.1"));
+  await t.press("pl:v:one:2.1", { photo: [{}] });
+  assert.equal(t.plan.answers.items.one.version, "2.1");
+  const list = t.sent.at(-1);
+  assert.equal(list.message_id, listId);
+  assert.ok(buttons(list).some((x) => x.text === "✅ First <part> · 2.1"));
+  // Kept on the disk for the next start.
+  assert.equal(new ReleasePlan({ dir: t.at }).answers.items.one.version, "2.1");
+});
+
+test("a version gets a day, by button or by typing it; a past or wrong day changes nothing", async () => {
+  const t = make();
+  await t.press("pl:v:two:3.0");
+  await t.press("pl:d:3.0");
+  const days = buttons(t.sent.at(-1)).filter((x) => x.callback_data.startsWith("pl:t:3.0:2"));
+  assert.deepEqual(days[0], { text: "Thu 31 Dec", callback_data: "pl:t:3.0:2026-12-31" });
+  assert.equal(days.length, 6);
+  await t.press(days[1].callback_data);
+  assert.equal(t.plan.answers.versions["3.0"].date, "2027-01-07");
+  assert.match(t.sent.at(-1).text, /Thu 7 Jan \(17 Dey\)/);
+  assert.match(t.sent.at(-1).text, /Not everything in it is finished/);
+  await t.press("pl:od:3.0");
+  const question = plain(t.sent.at(-1).text);
+  for (const wrong of ["2026-12-01", "2027-02-30", "soon"]) {
+    await t.say(wrong, question);
+    assert.equal(t.plan.answers.versions["3.0"].date, "2027-01-07", wrong);
+  }
+  await t.say("2027-1-20", question);
+  assert.equal(t.plan.answers.versions["3.0"].date, "2027-01-20");
+});
+
+test("a change in the admin's words is kept with the part", async () => {
+  const t = make();
+  await t.press("pl:n:one");
+  await t.say("Bigger <b>cover</b>, please", plain(t.sent.at(-1).text));
+  assert.equal(t.plan.answers.items.one.notes[0].text, "Bigger <b>cover</b>, please");
+  assert.match(t.plan.cardMessage(ITEMS[0]).text, /Bigger &lt;b&gt;cover/);
+});
+
+test("another number: for a part and for a new version; words are refused", async () => {
+  const t = make();
+  await t.press("pl:o:one");
+  const q = plain(t.sent.at(-1).text);
+  await t.say("next", q);
+  assert.deepEqual(t.plan.versions(), []);
+  await t.say("3.10", q);
+  assert.equal(t.plan.answers.items.one.version, "3.10");
+  await t.press("pl:nv");
+  await t.say("3.2", plain(t.sent.at(-1).text));
+  assert.deepEqual(t.plan.versions(), ["3.2", "3.10"]);
+});
+
+test("left out and back; removing a version frees its parts", async () => {
+  const t = make();
+  await t.press("pl:v:one:2.1");
+  await t.press("pl:s:one");
+  assert.deepEqual(t.plan.answers.items.one, { skip: true });
+  await t.press("pl:s:one");
+  await t.press("pl:v:one:2.1");
+  await t.press("pl:r:2.1");
+  assert.deepEqual(t.plan.versions(), []);
+  assert.equal(t.plan.answers.items.one.version, undefined);
+  await t.press("pl:d:2.1");
+  assert.equal(t.sent.at(-1).text, "This version is gone");
+});
+
+test("only the linked admin's taps and replies count", async () => {
+  const t = make();
+  await t.press("pl:v:one:2.1", {}, 8);
+  await t.bot.handle({ text: "x", chat: { id: 8, type: "private" }, from: { id: 8 }, reply_to_message: { from: { is_bot: true }, text: "plan:note:one" } });
+  assert.deepEqual(t.plan.answers.items, {});
+  // A person's own message that looks like the question isn't one.
+  await t.bot.handle({ text: "x", chat: { id: 7, type: "private" }, from: { id: 7 }, reply_to_message: { from: { is_bot: false }, text: "plan:note:one" } });
+  assert.deepEqual(t.plan.answers.items, {});
+});
+
+test("one reminder the day before and one on the day, from ten in the morning", async () => {
+  const t = make();
+  await t.press("pl:v:one:2.1");
+  await t.press("pl:t:2.1:2026-12-31");
+  t.sent.length = 0;
+  const at = async (iso) => {
+    t.clock.now = Date.parse(iso);
+    await t.plan.remind(t.bot);
+    return t.sent.splice(0).map((x) => x.text.split("\n")[0]);
+  };
+  assert.deepEqual(await at("2026-12-29T12:00:00Z"), []);
+  assert.deepEqual(await at("2026-12-30T05:00:00Z"), []); // 08:30 in Tehran
+  assert.deepEqual(await at("2026-12-30T07:00:00Z"), ["⏰ Version 2.1 is planned for tomorrow."]);
+  assert.deepEqual(await at("2026-12-30T09:00:00Z"), []);
+  assert.deepEqual(await at("2026-12-31T07:00:00Z"), ["⏰ Version 2.1 is planned for today."]);
+  assert.deepEqual(await at("2027-01-01T07:00:00Z"), []);
+});
+
+test("no list yet, a broken list and broken answers: the bot goes on, the answers are kept aside", async () => {
+  const t = make({ items: null });
+  await t.say("/plan");
+  assert.match(t.sent.at(-1).text, /empty/);
+  writeFileSync(join(t.at, "items.json"), "{");
+  assert.deepEqual(t.plan.items(), []);
+  writeFileSync(join(t.at, "answers.json"), "{broken");
+  assert.deepEqual(new ReleasePlan({ dir: t.at }).versions(), []);
+  const kept = readdirSync(t.at).find((f) => f.startsWith("answers.broken-"));
+  assert.equal(readFileSync(join(t.at, kept), "utf8"), "{broken");
+  assert.ok(!existsSync(join(t.at, "answers.json")));
+});
+
+test("long texts stay inside what a picture's caption takes", () => {
+  const t = make();
+  const x = { id: "one", name: "N".repeat(200), text: "&".repeat(3000), state: "work" };
+  t.plan.answers.items.one = { version: "2.1", notes: [{ text: "<".repeat(900) }] };
+  assert.ok(t.plan.cardMessage(x).text.length <= 1024);
+});
+
+test("versions in order, days read and shown", () => {
+  assert.deepEqual(["3.0", "2.10", "2.1", "2.1.1"].sort(byVersion), ["2.1", "2.1.1", "2.10", "3.0"]);
+  assert.equal(readDay("2026-12-28", NOW), "2026-12-28");
+  assert.equal(readDay("2026-12-27", NOW), null);
+  assert.equal(showDay("2027-03-21", true), "Sun 21 Mar (1 Farvardin)");
+});

@@ -28,6 +28,7 @@ import { Metrics, routeKey } from "./metrics.js";
 import { appStats, listeningStats, playedIds, trafficStats, userStats } from "./analytics.js";
 import { mergeActivity } from "./user_activity.js";
 import { Monitor, isEdge, parseServices, slug } from "./monitor.js";
+import { ReleasePlan } from "./release_plan.js";
 import { TelegramBot, escHtml } from "./telegram_bot.js";
 import { updateYtdlp } from "./ytdlp_update.js";
 import { dailyReport, weeklyReport } from "./reports.js";
@@ -566,6 +567,8 @@ if (monitor && process.env.TELEGRAM_BOT_TOKEN) {
     commands: botCommands,
     chatIds: String(process.env.TELEGRAM_CHAT_ID || "").split(",").map((x) => x.trim()).filter(Boolean),
   });
+  tgBot.plan = new ReleasePlan({ dir: joinPath(SHARES, "monitor", "plan") });
+  tgBot.plan.start(tgBot);
   tgBot.start();
 }
 

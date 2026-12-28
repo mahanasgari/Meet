@@ -183,6 +183,7 @@ export class TelegramBot {
     this.signups = signups; // a SignupStore (home server)
     this.payments = payments; // payments.js (home server)
     this.support = null; // support.js (home server)
+    this.plan = null; // release_plan.js (home server)
     this.api = `https://api.telegram.org/bot${token}`;
     this.dir = dir;
     this.file = join(dir, "telegram.json");
@@ -455,6 +456,10 @@ export class TelegramBot {
     const chat = cq?.message?.chat;
     // Only the linked admin, pressing in their own private chat.
     if (chat?.type !== "private" || !this.state.chats.includes(String(chat.id)) || String(cq.from?.id) !== String(chat.id)) return;
+    if (this.plan && /^pl:[a-z]{1,2}(:[a-z0-9_.]{1,24}(:[0-9.-]{1,10})?)?$/.test(String(cq.data || ""))) {
+      await this.plan.press(this, cq);
+      return;
+    }
     const sp = /^sp:([rbu]):(\d{1,12})$/.exec(String(cq.data || ""));
     if (sp) {
       if (this.support) await this.#supportCallback(cq, chat, sp);
@@ -552,6 +557,7 @@ export class TelegramBot {
       return;
     }
     if (this.state.chats.includes(chat) && !parseCommand(msg.text) && (await this.#rejectReply(chat, msg))) return;
+    if (this.plan && this.state.chats.includes(chat) && !parseCommand(msg.text) && (await this.plan.reply(this, chat, msg))) return;
     if (!msg.text) return;
     const c = parseCommand(msg.text);
     if (c?.cmd === "start" && c.arg) {
@@ -587,6 +593,7 @@ export class TelegramBot {
           "/mute 2h · /mute off — pause alerts",
           "/features — feature switches",
           "/feature key team|beta|everyone|off|kill|unkill|25% — change one",
+          ...(this.plan ? ["/plan — what is made, and which version gets it"] : []),
           "/block songId reason · /unblock songId — take a song down",
           "/dashboard — open the dashboard",
           "/unlink — stop alerts in this chat",
@@ -611,6 +618,10 @@ export class TelegramBot {
         else await this.send(chat, paymentText(o), extra);
       }
       if (list.length > 5) await this.send(chat, `${list.length - 5} more on the dashboard.`, this.dashButton());
+      return;
+    }
+    if (c.cmd === "plan" && this.plan) {
+      await this.plan.open(this, chat);
       return;
     }
     if (c.cmd === "dashboard") {

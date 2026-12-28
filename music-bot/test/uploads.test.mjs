@@ -102,6 +102,89 @@ test("refused: not audio, too short, too big, over the limits", async () => {
   u.close();
 });
 
+/** A store whose uploads take until [go] is called. */
+function slowStore() {
+  const s = fakeStore();
+  const quick = s.uploadAudio;
+  let go;
+  const line = new Promise((r) => (go = r));
+  let began;
+  s.began = new Promise((r) => (began = r));
+  s.go = go;
+  s.uploadAudio = async (...a) => {
+    began();
+    await line;
+    if (s.fails-- > 0) throw new Error("no line");
+    return quick(...a);
+  };
+  s.fails = 0;
+  return s;
+}
+
+test("the same file again while it is being stored: one song", async () => {
+  const store = slowStore();
+  const u = open(store, { maxFileBytes: 1e6, maxSongs: 1, maxBytes: 1e9, minSeconds: 10, maxSeconds: 7200 });
+  const first = u.add("u", createReadStream(MP3), { filename: "song.mp3" });
+  await store.began;
+  const second = u.add("u", createReadStream(MP3), { filename: "song.mp3" });
+  const third = u.add("u", createReadStream(MP3), { filename: "song.mp3" });
+  await new Promise((r) => setTimeout(r, 200));
+  store.go();
+  const all = await Promise.all([first, second, third]);
+  assert.deepEqual(all.map((r) => r.existed), [false, true, true]);
+  assert.equal(new Set(all.map((r) => r.song.id)).size, 1);
+  assert.equal(u.list("u").songs.length, 1);
+  assert.equal(store.uploads.length, 1);
+  // The last place is taken by this very file: sent again it is done, another is refused.
+  assert.equal((await u.add("u", createReadStream(MP3))).existed, true);
+  await assert.rejects(u.add("u", createReadStream(FLAC)), { code: "quota_songs" });
+  u.close();
+});
+
+test("the first try fails: the second one is stored instead", async () => {
+  const store = slowStore();
+  store.fails = 1;
+  const u = open(store);
+  const first = u.add("u", createReadStream(MP3));
+  await store.began;
+  const second = u.add("u", createReadStream(MP3));
+  await new Promise((r) => setTimeout(r, 200));
+  store.go();
+  await assert.rejects(first, { code: "store_failed" });
+  assert.equal((await second).existed, false);
+  assert.equal(u.list("u").songs.length, 1);
+  assert.equal(u.adding.size, 0);
+  u.close();
+});
+
+test("a full list says so without reading the file, when nothing came lately", async () => {
+  let now = Date.now();
+  const u = new Uploads({ dir: mkdtempSync(join(tmpdir(), "upd-")), store: fakeStore(), log: { error() {} }, now: () => now });
+  await u.add("u", createReadStream(MP3), { maxSongs: 1 });
+  now += 3600_000;
+  const file = Readable.from([Buffer.alloc(10)]);
+  await assert.rejects(u.add("u", file, { maxSongs: 1 }), { code: "quota_songs" });
+  assert.equal(file.readableDidRead, false);
+  u.close();
+});
+
+test("a file someone else deletes while it is being added keeps its channel copy", async () => {
+  // With a cover, so that adding it takes a moment.
+  const cover = join(work, "c.jpg");
+  const file = join(work, "covered.mp3");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=2000x2000", "-frames:v", "1", cover]);
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-i", MP3, "-i", cover, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v", "attached_pic", file]);
+  const store = fakeStore();
+  const u = open(store);
+  const { song } = await u.add("ada", createReadStream(file));
+  const bob = u.add("bob", createReadStream(file));
+  while (!u.saving.get("bob")) await new Promise((r) => setTimeout(r, 1));
+  await u.remove("ada", song.id);
+  const mine = u.get((await bob).song.id);
+  assert.ok(!store.deleted.includes(mine.tg_msg_id));
+  u.close();
+});
+
 test("/uploads: needs a signed-in listener; explains refusals", async () => {
   const u = open(fakeStore());
   const answers = [];

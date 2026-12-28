@@ -79,6 +79,7 @@ export class Uploads {
     this.now = now;
     this.log = log;
     this.saving = new Map(); // owner -> songs being saved right now
+    this.adding = new Map(); // "owner:sha256" -> the add() that is making this song
     mkdirSync(join(dir, "art"), { recursive: true });
     mkdirSync(join(dir, "tmp"), { recursive: true });
     this.db = new DatabaseSync(join(dir, "uploads.db"));
@@ -241,22 +242,49 @@ export class Uploads {
     if (!owner) throw fail("no_user", 401);
     if (length != null && length > this.limits.maxFileBytes) throw fail("too_large", 413);
     const used = this.usage(owner);
-    if (used.songs >= maxSongs) throw fail("quota_songs", 403);
-    if (length != null && used.bytes + length > this.limits.maxBytes) throw fail("quota_bytes", 403);
+    const full = used.songs >= maxSongs ? "quota_songs" : length != null && used.bytes + length > this.limits.maxBytes ? "quota_bytes" : null;
+    // The song that took the last place may be this very file: an app whose
+    // connection broke before the answer sends it again.
+    if (full && !this.#addedLately(owner)) throw fail(full, 403);
 
     const tmp = join(this.dir, "tmp", randomBytes(8).toString("hex"));
     mkdirSync(tmp, { recursive: true });
-    let held = false;
     try {
       const src = join(tmp, "in");
       const sha = await this.#receive(stream, src, fail);
       const size0 = statSync(src).size;
       if (!size0) throw fail("empty");
 
+      // This listener's same file is being stored right now: its song is the
+      // answer. If that one fails, this one is stored instead.
+      const key = `${owner}:${sha}`;
+      while (this.adding.has(key)) {
+        const id = await this.adding.get(key).then((r) => r.song.id, () => null);
+        const row = id && this.get(id);
+        if (row) return { song: this.#row(row), existed: true };
+      }
       // The same file this listener already has: that song.
       const mine = this.db.prepare("SELECT * FROM uploads WHERE owner=? AND sha256=?").get(owner, sha);
       if (mine) return { song: this.#row(mine), existed: true };
+      if (full) throw fail(full, 403);
 
+      const making = this.#make({ owner, sha, src, tmp, used, fail, filename, title, artist, album, maxSongs }).finally(() => this.adding.delete(key));
+      this.adding.set(key, making);
+      return await making;
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  /** A song of [owner] came in the last half hour. */
+  #addedLately(owner) {
+    return Boolean(this.db.prepare("SELECT 1 FROM uploads WHERE owner=? AND created_at>? LIMIT 1").get(owner, this.now() - 30 * 60_000));
+  }
+
+  /** Checks the received file [src], stores it and lists it as [owner]'s song. */
+  async #make({ owner, sha, src, tmp, used, fail, filename, title, artist, album, maxSongs }) {
+    let held = false;
+    try {
       const probe = await this.#probe(src).catch(() => null);
       const audio = probe?.streams?.find((s) => s.codec_type === "audio");
       if (!audio) throw fail("not_audio", 415);
@@ -271,8 +299,6 @@ export class Uploads {
         album: clean(album) || clean(tags.album),
       };
 
-      // Someone else uploaded this exact file: same channel copy, own row.
-      const other = this.db.prepare("SELECT * FROM uploads WHERE sha256=? LIMIT 1").get(sha);
       const id = `up_${randomBytes(6).toString("hex")}`;
       // Uploads side by side all passed the check above: count again, with the
       // ones being saved now, and hold a place until this one is in the list.
@@ -288,6 +314,10 @@ export class Uploads {
         hasArt = await run(this.ffmpeg, ["-v", "error", "-y", ...AUDIO_FORMATS, "-i", src, "-an", "-frames:v", "1",
           "-vf", "scale=600:600:force_original_aspect_ratio=decrease", "-q:v", "3", art]).then(() => existsSync(art), () => false);
       }
+      // Someone else uploaded this exact file: same channel copy, own row.
+      // Nothing is waited for between this and the new row, so remove() sees
+      // that the copy is still used.
+      const other = this.db.prepare("SELECT * FROM uploads WHERE sha256=? LIMIT 1").get(sha);
       if (other) {
         stored = { msgId: other.tg_msg_id, size: other.size, mime: other.mime };
         codec = other.codec;
@@ -320,7 +350,6 @@ export class Uploads {
         if (n > 0) this.saving.set(owner, n);
         else this.saving.delete(owner);
       }
-      rmSync(tmp, { recursive: true, force: true });
     }
   }
 

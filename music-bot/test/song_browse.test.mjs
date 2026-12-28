@@ -130,3 +130,16 @@ test("tileSongs pages a tile's songs and returns null for an unknown tile", () =
   assert.equal(page.total, 35);
   assert.equal(tileSongs(built, "nope:nope"), null);
 });
+
+test("tiles with the same top songs show different pictures; a tile with nothing of its own keeps its first", () => {
+  const tile = (top) => ({ count: top.length, top, new: [], subs: {} });
+  const built = { builtAt: 0, tiles: { "persian:fa-rap": tile(["a", "b", "c", "d"]), "persian:fa-rock": tile(["a", "b", "c", "d"]), "persian:fa-sad": tile(["a", "b", "c", "d"]), "persian:fa-dance": tile(["a"]) } };
+  const before = JSON.stringify(built);
+  const tiles = browseGroups(built, { persian: true }).flatMap((g) => g.tiles);
+  assert.equal(tiles.length, 4);
+  const first = tiles.filter((t) => t.id !== "persian:fa-dance").map((t) => t.art[0]);
+  assert.equal(new Set(first).size, 3);
+  assert.deepEqual(tiles.find((t) => t.id === "persian:fa-dance").art, ["a"]);
+  for (const t of tiles) assert.equal(new Set(t.art).size, t.art.length);
+  assert.equal(JSON.stringify(built), before);
+});

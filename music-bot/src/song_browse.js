@@ -482,16 +482,24 @@ export const PERSIAN_LETTERS = /[پچژگ]/;
 /**
  * The groups for the app, Persian first for Persian listeners. Only tiles
  * with songs; each { id, name, fa, color, count, art: [videoId…] }.
+ * The first art is the tile's picture: no two tiles share one while a tile
+ * still has a top song of its own to show.
  */
 export function browseGroups(built, { persian = false } = {}) {
   const order = persian
     ? ["persian", "mood", "activity", "genre", "lang", "era", "style"]
     : ["mood", "activity", "genre", "persian", "lang", "era", "style"];
   const out = [];
+  const shown = new Set();
+  const artOf = (top) => {
+    const own = top.find((id) => !shown.has(id)) ?? top[0];
+    shown.add(own);
+    return [own, ...top.filter((id) => id !== own)].slice(0, 3);
+  };
   for (const gid of order) {
     const gr = GROUPS.find((x) => x.id === gid);
     const tiles = TILES.filter((t) => t.group === gid && built?.tiles?.[t.id]).map((t) => ({
-      id: t.id, name: t.name, fa: t.fa, color: t.color, count: built.tiles[t.id].count, art: built.tiles[t.id].top.slice(0, 3),
+      id: t.id, name: t.name, fa: t.fa, color: t.color, count: built.tiles[t.id].count, art: artOf(built.tiles[t.id].top),
     }));
     if (tiles.length) out.push({ id: gid, label: gr.label, fa: gr.fa, tiles });
   }

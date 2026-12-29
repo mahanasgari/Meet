@@ -94,6 +94,7 @@ import { isHomeOnlyPath, isReceiptUpload, proxyToHome } from "./home_routes.js";
 import { DiscogsClient, DiscogsEnricher } from "./discogs.js";
 import { SongLinks as ExtSongLinks, OdesliBusy } from "./odesli.js";
 import { smartSearch, toSearchResults, searchWithFallback } from "./smart_search.js";
+import { SuggestNames } from "./suggest_names.js";
 import { songRelated } from "./song_related.js";
 import { browseGroups, tileSongs } from "./song_browse.js";
 import { FELT_MOODS, labelName } from "./mood_model.js";
@@ -1371,6 +1372,33 @@ if (syncDb && !SONG_BROWSE_LOCAL && HOME_URL) {
   };
   setTimeout(fetchHome, 120_000).unref();
   setInterval(fetchHome, 6 * 3600_000).unref();
+}
+// Names for the search box while typing (suggest_names.js): home only, built
+// beside the server some minutes after start and twice a day.
+const suggestNames = new SuggestNames();
+if (catalog && process.env.SUGGEST_NAMES !== "0") {
+  let running = false;
+  const build = () => {
+    if (running) return;
+    running = true;
+    heavyJobs.run("search names", new URL("./suggest_names_worker.js", import.meta.url), {
+      workerData: { file: joinPath(SHARES, "catalog", "catalog.db") },
+      heapMb: Number(process.env.SUGGEST_NAMES_HEAP_MB) || 128,
+      // Millions of short-lived rows: a small nursery keeps the process at
+      // about 130 MB instead of 300 (800k songs).
+      resourceLimits: { maxYoungGenerationSizeMb: 6 },
+      needMb: 150,
+    }).then((m) => {
+      if (!m.ok) throw new Error(m.error);
+      suggestNames.use(m.index);
+      console.log(`[names] ${m.index.n} names, ${Math.round(m.index.bytes / 1024)} KB, ${Math.round(m.ms / 1000)} s`);
+    }).catch((e) => {
+      console.error("[names]", e.message); // the list from before stays
+      if (!suggestNames.size) setTimeout(build, 3600_000).unref();
+    }).finally(() => (running = false));
+  };
+  setTimeout(build, (Number(process.env.SUGGEST_NAMES_FIRST_DELAY_S) || 300) * 1000).unref();
+  setInterval(build, 12 * 3600_000).unref();
 }
 if (syncDb && SONG_BROWSE_LOCAL) {
   let running = false;
@@ -5012,7 +5040,7 @@ const server = http.createServer(async (req, res) => {
         ip: clientIp(req),
         proof: SERVER_TOKEN,
         fallback: local,
-        timeoutMs: local ? 12_000 : url.pathname === "/uploads" || isReceiptUpload(url.pathname) ? 300_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
+        timeoutMs: local ? 12_000 : url.pathname === "/uploads" || isReceiptUpload(url.pathname) ? 300_000 : url.pathname === "/search/names" ? 4_000 : url.pathname === "/import/fetch" ? 115_000 : 30_000,
         // A song upload (60 MB at most) is passed on whole.
         ...(url.pathname === "/uploads" && req.method === "POST" ? { bodyLimit: 64 * 1024 * 1024 } : {}),
         // Over its 3 MB limit home says so itself (else: "home unreachable").
@@ -7555,6 +7583,19 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, blocks.hide(smartSearch(catalog, url.searchParams.get("q") || "", Number(url.searchParams.get("limit")) || 30)));
+      return;
+    }
+
+    // --- Names that start with the letters typed (the search box's suggestions).
+    if (req.method === "GET" && url.pathname === "/search/names") {
+      if (!requireApiToken(req, res)) return;
+      if (!catalog) {
+        sendJson(res, 404, { error: "not_here" });
+        return;
+      }
+      // Nothing is kept while the first list is still being made.
+      res.setHeader("Cache-Control", suggestNames.size ? "private, max-age=600" : "no-store");
+      sendJson(res, 200, suggestNames.answer(url.searchParams.get("q"), url.searchParams.get("limit"), blocks));
       return;
     }
 

@@ -10,7 +10,7 @@ process.once("message", ({ file, options, heapMb }) => {
     if (!answered) send(m);
     answered = true;
   };
-  const w = new Worker(options.eval ? file : new URL(file), { ...options, resourceLimits: { maxOldGenerationSizeMb: heapMb } });
+  const w = new Worker(options.eval ? file : new URL(file), { ...options, resourceLimits: { ...options.resourceLimits, maxOldGenerationSizeMb: heapMb } });
   let message;
   let has = false;
   w.once("message", (m) => ((message = m), (has = true)));

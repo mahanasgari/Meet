@@ -1549,6 +1549,8 @@ const accounts = sharedDocs
       // How often a username may change, and how long the old one still leads to the account.
       renameCooldownDays: Number(process.env.USERNAME_COOLDOWN_DAYS ?? 30),
       aliasDays: Number(process.env.USERNAME_ALIAS_DAYS ?? 30),
+      // Short usernames are locked: only the dashboard gives them out.
+      lockedTo: Number(process.env.USERNAME_LOCKED_TO ?? 6),
       backend: docsBackend(sharedDocs, "accounts", {
         legacyLoad: HOME_URL ? null : () => {
           try {
@@ -6336,6 +6338,7 @@ const server = http.createServer(async (req, res) => {
         if (["friends/talk", "friends/react", "friends/writing"].includes(sub)) {
           await handleTalkRoutes({
             req, res, url, sub, uid, friends, presence, readBody, sendJson, open: photosOn,
+            extras: switchOn("chat_extras", uid),
             flag: (tracks) => blocks.flag(tracks),
             changed: (who) => connect.look(who),
             reportSong: (u, id) => reportWords(u, id, clientIp(req)),
@@ -7146,6 +7149,29 @@ const server = http.createServer(async (req, res) => {
         const out = accounts.setAccess(String(body.uid || ""), body);
         console.log(`[accounts] admin set ${String(body.uid).slice(0, 12)}: ${out.group}, ${out.plan.id}`);
         sendJson(res, 200, { ...out, frozenTime: accounts.frozenTime(String(body.uid || "")) });
+      } catch (e) {
+        sendJson(res, 400, { error: String(e.message) });
+      }
+      return;
+    }
+    // Dashboard → Users → a name: give them a username, also a locked short one.
+    if (req.method === "POST" && url.pathname === "/admin/api/username") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      const body = await readBody(req, 2_000).catch(() => null);
+      try {
+        if (!accounts || typeof body?.username !== "string") throw new Error("bad_body");
+        const uid = String(body.uid || "");
+        const r = accounts.rename(uid, body.username.slice(0, 40), { given: true });
+        try {
+          publicPlaylists?.renameOwner(uid, r.username);
+        } catch (e) {
+          console.error("[accounts] rename playlists", e.message);
+        }
+        console.log(`[accounts] admin gave ${uid.slice(0, 12)} a username`);
+        sendJson(res, 200, { username: r.username });
       } catch (e) {
         sendJson(res, 400, { error: String(e.message) });
       }

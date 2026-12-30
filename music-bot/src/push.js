@@ -396,7 +396,7 @@ export class Push {
   /** The app on screen told it itself: no sound anywhere (a room still asks on the others). */
   #toldOnScreen(row, n, told) {
     const st = this.rings.get(`${row.uid}\n${n.tag}`);
-    if (st && told >= n.v && !isRoom(n.tag)) Object.assign(st, { key: "front", done: true });
+    if (st && told >= n.v && !isRoom(n.tag)) Object.assign(st, { key: "front", done: true, v: n.v });
     return false;
   }
 
@@ -444,7 +444,13 @@ export class Push {
       if (talk && n.data.people.find((p) => p.uid === from)?.n === 1) this.people.delete(`${id}\n${from}`);
       const before = this.rings.get(id);
       const again = Boolean(from && SAME_PERSON_MS[tag] && !this.#firstFrom(`${id}\n${from}`, SAME_PERSON_MS[tag]));
-      if (again && talk) return; // they write on: it was told, without a number
+      if (again && talk) {
+        // They write on: nothing now, but what is still unread and was told
+        // nowhere when the time is over is told then.
+        const then = this.people.get(`${id}\n${from}`) + SAME_PERSON_MS[tag];
+        if (!this.jobs.has(`more\n${id}\n${from}`)) this.jobs.at(then, `more\n${id}\n${from}`, () => this.#more(uid, from));
+        return;
+      }
       // A sound somebody still has to make isn't lost to the next, quiet one.
       const owed = Boolean(before && !before.quiet && !before.done);
       const keep = again && owed && tag !== "songs";
@@ -456,6 +462,16 @@ export class Push {
       if (!front.size) this.#decide(uid, tag);
       else if (!this.jobs.has(`later\n${id}`)) this.jobs.at(now + (isRoom(tag) ? ROOM_WAIT_MS : NEWS_WAIT_MS), `later\n${id}`, () => this.#decide(uid, tag));
     });
+  }
+
+  /** The time of [from]'s first message is over: did somebody hear of those after it? */
+  #more(uid, from) {
+    const tag = "messages", cur = this.#waiting(uid).find((x) => x.tag === tag);
+    if (!cur || !cur.data.people.some((p) => p.uid === from)) return;
+    const st = this.rings.get(`${uid}\n${tag}`);
+    if (st?.key === "front" && st.v >= cur.v) return;
+    if (this.#rows(uid).some((r) => r.allowed && r.shown[tag] >= cur.v)) return;
+    this.happened(uid, tag, { from });
   }
 
   /** News that lives nowhere else: kept as a note, then as [happened]. [once]: never told again. */
@@ -571,7 +587,7 @@ export class Push {
     if (st.tried.length || next.shown[tag] >= n.v) {
       if (this.#reach(next)) this.#wake(next, { tag, force: true });
       else this.#tell(uid);
-    }
+    } else if (!this.#reach(next)) this.#tell(uid); // one without a wake-up asks when it is told
     st.tried.push(next.key);
     this.jobs.at(this.now() + HAND_OVER_MS, `hand\n${uid}\n${tag}`, () => {
       const cur = this.#current(uid, tag);

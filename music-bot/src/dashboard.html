@@ -964,6 +964,7 @@ function upAccess(d) {
     sel("acGroup", "Updates group", GROUP_NAMES, d.access.group) + sel("acPlan", "Plan", PLAN_NAMES, p.id) +
     '<label style="display:inline-flex;gap:6px;align-items:center"><span class="muted">until (empty = no end)</span><input type="date" id="acUntil" value="' + esc(String(p.until || "").slice(0, 10)) + '"></label>' +
     '<button class="chip" data-act="accesssave">Save</button></div>' +
+    '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px"><label style="display:inline-flex;gap:6px;align-items:center"><span class="muted">New username (short ones too)</span><input type="text" id="acName" maxlength="24" autocomplete="off"></label><button class="chip" data-act="namesave">Give</button></div>' +
     (fz ? '<div class="muted" style="margin-top:6px">Also has ' + (fz.days == null ? "a plan with no end" : fmt(fz.days) + " days") + " of their own waiting. It starts when this plan ends.</div>" : "");
 }
 function upHeader(d) {
@@ -1151,6 +1152,16 @@ function upAct(act, a) {
       if (state.userData[who]) { state.userData[who].access = r; state.userData[who].frozenTime = r.frozenTime; }
       toast("Saved");
       if (state.page === "users" && state.userUid === who) render(true);
+    }).catch(function (e) { a.disabled = false; if (state.token) toast("Failed: " + e.message); });
+  }
+  else if (act === "namesave") {
+    var whom = state.userUid, give = $("acName").value.trim();
+    if (!give) return;
+    a.disabled = true;
+    api("api/username", { body: { uid: whom, username: give } }).then(function (r) {
+      toast("Now @" + r.username);
+      delete state.userData[whom];
+      upLoad(whom);
     }).catch(function (e) { a.disabled = false; if (state.token) toast("Failed: " + e.message); });
   }
   else if (act === "uprange") { state.up.range = +a.getAttribute("data-n"); render(true); }

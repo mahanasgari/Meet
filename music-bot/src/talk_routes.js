@@ -5,6 +5,7 @@
 const STATUS = {
   not_found: 404, not_yours: 403, not_for_them: 409, too_many: 429, too_long: 400,
   bad_text: 400, bad_cid: 400, bad_cursor: 400, bad_reaction: 400, bad_action: 400, texts_only: 400,
+  too_late: 409,
 };
 
 /** A report as the operator reads it: who said what, the reported one first; one line each. */
@@ -28,7 +29,7 @@ export function reportText({ from, by, said, item = null }) {
  * [wrote](to): a new message for them, [looked](uid): something they had waiting
  * may be gone: read, muted or removed (notifications). [send]: a packed 200 answer.
  */
-export async function handleTalkRoutes({ req, res, url, sub, uid, friends, presence, open, flag, changed, report, reportSong, wrote = () => {}, looked = () => {}, readBody, sendJson, send }) {
+export async function handleTalkRoutes({ req, res, url, sub, uid, extras = false, friends, presence, open, flag, changed, report, reportSong, wrote = () => {}, looked = () => {}, readBody, sendJson, send }) {
   const { talks } = friends;
   const react = sub === "friends/react";
   const flagged = (items) => {
@@ -103,6 +104,8 @@ export async function handleTalkRoutes({ req, res, url, sub, uid, friends, prese
         changed(other);
         looked(other);
       }
+    } else if (body.action === "edit" && extras) {
+      if (talks.edit(uid, other, body.id, body.text)) changed(other);
     } else if (body.action === "mute" || body.action === "unmute") talks.mute(uid, other, body.action === "mute");
     else if (body.action === "report") {
       if (!report) return sendJson(res, 503, { error: "failed" });

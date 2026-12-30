@@ -36,6 +36,7 @@ export const KNOWN_FLAGS = {
   friends: "Friends, sending songs to them and the photo album, for accounts outside Beta and Team (those always have them)",
   friends_new_look: "New look of the Friends page and a friend's page (the app only)",
   direct_messages: "Written messages between two friends, in one thread with their songs",
+  chat_extras: "More in the messages: change a sent message, search a talk",
   song_reactions: "Reactions on songs and messages between two friends (six fixed ones)",
   online_status: "Friends see who has the app open now, and 'Seen'; only between two who both said yes",
   hold_seek: "Holding Next or Back in the big player moves inside the song",

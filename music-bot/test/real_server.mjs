@@ -65,7 +65,7 @@ export async function startServer({ dir = mkdtempSync(join(tmpdir(), "srv-")), e
       ARTIST_CRAWL: "0", GRAPH: "0", SONG_INFO: "0", SONG_BROWSE: "0", MUSICBRAINZ: "0", PERSIAN_FIRST: "0", PERSIAN_DEEP: "0", REC_BUILD: "0",
       GOOGLE_CLIENT_ID: "client-1", GOOGLE_DESKTOP_CLIENT_ID: "client-1", GOOGLE_DESKTOP_CLIENT_SECRET: "x", TEST_GOOGLE_JWK: JSON.stringify(jwk),
       NOTIFY_URL: `http://127.0.0.1:${relayPort}`, NOTIFY_KEY: "x", EMAIL_ENABLED: "1", SMS_ENABLED: "1",
-      SIGNUP_POW_BITS: "4", SIGNUP_POW_HARD_BITS: "8",
+      USERNAME_LOCKED_TO: "0", SIGNUP_POW_BITS: "4", SIGNUP_POW_HARD_BITS: "8",
       ...env,
     },
   });

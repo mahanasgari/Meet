@@ -24,6 +24,8 @@ export const MAX_UNITS = 4000;
 export const TEXT_DAYS = 90;
 export const MAX_TEXTS = 500;
 export const PAGE = 50;
+/** So long after sending, its writer may change a message (switch chat_extras). */
+export const EDIT_MS = 15 * 60_000;
 export const MAX_PAGE = 100;
 const CHANGES = 100;
 /** So many changes of a side are kept; an app further behind starts anew. */
@@ -95,7 +97,7 @@ export class Talks {
         id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, target TEXT NOT NULL, n INTEGER NOT NULL,
         at INTEGER NOT NULL, reply TEXT, cid TEXT NOT NULL,
         seen INTEGER NOT NULL DEFAULT 0, hidden_sender INTEGER NOT NULL DEFAULT 0, hidden_target INTEGER NOT NULL DEFAULT 0,
-        gone INTEGER NOT NULL DEFAULT 0, reported INTEGER NOT NULL DEFAULT 0);
+        gone INTEGER NOT NULL DEFAULT 0, reported INTEGER NOT NULL DEFAULT 0, edited INTEGER NOT NULL DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS texts_pair ON texts(sender, target, n);
       CREATE INDEX IF NOT EXISTS texts_new ON texts(target, sender, at) WHERE seen = 0;
       CREATE INDEX IF NOT EXISTS texts_age ON texts(at);
@@ -171,6 +173,8 @@ export class Talks {
         ${songChanged("OLD.sender", "OLD.target", "OLD.id", "OLD.hidden_sender = 0")}
         ${songChanged("OLD.target", "OLD.sender", "OLD.id", "OLD.hidden_target = 0")}
       END;`);
+    // Its writer changed the words (edit).
+    if (!this.db.prepare("PRAGMA table_info(texts)").all().some((c) => c.name === "edited")) this.db.exec("ALTER TABLE texts ADD COLUMN edited INTEGER NOT NULL DEFAULT 0");
     if (this.db.prepare("PRAGMA user_version").get().user_version === FROM_BACKUP) this.#putBack();
   }
 
@@ -297,6 +301,7 @@ export class Talks {
     return {
       ...base, text: this.#words(r.id),
       ...(r.reply ? { reply_to: r.reply } : {}),
+      ...(r.edited ? { edited: true } : {}),
       ...(mine || r.seen ? {} : { new: true }),
       ...(marks?.(other, "t", r.n) ?? {}),
     };
@@ -512,9 +517,7 @@ export class Talks {
       }
       if (!this.reads(to)) throw new Error("not_for_them");
       const now = this.now();
-      if (this.day.full(uid, now)) throw Object.assign(new Error("too_many"), { wait: 3600 });
-      if (!this.minute.hit(uid, now)) throw Object.assign(new Error("too_many"), { wait: 60 });
-      this.day.hit(uid, now);
+      this.#limits(uid, now);
       this.#changed(uid, to);
       this.#changed(to, uid);
       const { last } = this.#get("UPDATE talks SET last = last + 1 WHERE uid = ? AND other = ? RETURNING last", uid, to);
@@ -530,6 +533,13 @@ export class Talks {
       this.#trim(uid, to);
       return { item: this.#item(uid, to, "t", this.#text(uid, to, last), null), again: false };
     });
+  }
+
+  /** Counts one more thing [uid] writes. */
+  #limits(uid, now) {
+    if (this.day.full(uid, now)) throw Object.assign(new Error("too_many"), { wait: 3600 });
+    if (!this.minute.hit(uid, now)) throw Object.assign(new Error("too_many"), { wait: 60 });
+    this.day.hit(uid, now);
   }
 
   /** Writes [kind] [n] in the log under the change counted last. */
@@ -624,6 +634,35 @@ export class Talks {
       this.#changed(uid, other, "h", n);
     });
     if (both || !this.#get("SELECT 1 FROM texts WHERE id = ?", r.id)) this.friends.erase();
+  }
+
+  /**
+   * [uid] changes the words of a message they wrote, for both, within
+   * [EDIT_MS]. The old words are gone like those of a removed one; what a
+   * report kept stays in the report, and the new words can be reported again.
+   * False when they are the same. Throws not_found, not_yours, texts_only,
+   * too_late, bad_text, too_long, too_many.
+   */
+  edit(uid, other, id, text) {
+    const [kind, n] = this.#id(id);
+    const words = cleanText(text);
+    const done = this.friends.together(() => {
+      const r = this.#row(uid, other, kind, n);
+      if (!r || r.gone) throw new Error("not_found");
+      if (kind === "s") throw new Error("texts_only");
+      if (r.sender !== uid) throw new Error("not_yours");
+      if (words === this.#words(r.id)) return false;
+      const now = this.now();
+      if (now - r.at > EDIT_MS) throw new Error("too_late");
+      this.#limits(uid, now);
+      this.#run("UPDATE text_words SET words = ? WHERE id = ?", words, r.id);
+      this.#run("UPDATE texts SET edited = 1, reported = 0 WHERE id = ?", r.id);
+      this.#changed(uid, other, "t", n);
+      if (!r.hidden_target) this.#changed(other, uid, "t", n);
+      return true;
+    });
+    if (done) this.friends.erase();
+    return done;
   }
 
   /** New things of [other] come quietly, or not; only [uid] knows. */

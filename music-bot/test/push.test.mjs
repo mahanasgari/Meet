@@ -924,3 +924,62 @@ test("a talk that is open on a screen: nobody is woken, and nothing asks at ever
   w.pass(MIN);
   assert.ok([d, tablet].some((x) => x.wakes().at(-1).s === 1));
 });
+
+test("the second message within a minute is told when the minute is over, once", () => {
+  const w = world();
+  w.befriend("ali", "sara");
+  w.pass(MIN);
+  const d = w.device("sara", { build: 120 });
+  w.pass(MIN);
+  // The first is told in the open app, then the app is closed.
+  d.screen(true);
+  w.say("ali", "sara", "one");
+  d.have = Object.fromEntries(d.raw({ front: true }).notices.map((n) => [n.tag, n.v]));
+  d.raw({ front: true });
+  d.screen(false);
+  const n = d.wakes().length;
+  w.pass(20 * S);
+  const second = w.say("ali", "sara", "two");
+  w.pass(10 * S);
+  assert.equal(d.wakes().length, n, "not within the minute");
+  w.pass(MIN);
+  assert.equal(d.wakes().length, n + 1);
+  assert.equal(d.ask().messages.ring, true);
+  w.pass(5 * MIN);
+  assert.equal(d.wakes().length, n + 1, "once");
+  // Read before the minute is over: nothing.
+  w.read("sara", "ali", second);
+  w.pass(2 * MIN);
+  w.say("ali", "sara", "three");
+  d.ask();
+  const four = w.say("ali", "sara", "four");
+  w.read("sara", "ali", four);
+  const sounds = () => d.wakes().filter((m) => m.s === 1).length;
+  const before = sounds();
+  w.pass(3 * MIN);
+  assert.equal(sounds(), before);
+  assert.deepEqual(w.errors, []);
+});
+
+test("only a computer: it is told of a message left unread when its window went away", () => {
+  const w = world();
+  w.befriend("ali", "sara");
+  w.pass(MIN);
+  const pc = w.device("sara", { build: 120, platform: "windows", fid: null, type: "none" });
+  const hello = (front) => w.connect.hello(w.uid.sara, { id: pc.device, name: "pc", platform: "windows", front });
+  hello(true);
+  w.connect.take(w.uid.sara, pc.device, 0);
+  w.say("ali", "sara", "one");
+  hello(false);
+  let told = 0, since = 0;
+  for (let i = 0; i < 12; i++) {
+    w.pass(5 * S);
+    hello(false);
+    for (const c of w.connect.take(w.uid.sara, pc.device, since)) {
+      since = c.seq;
+      if (c.cmd === "notices") told++;
+    }
+  }
+  assert.ok(told >= 1);
+  assert.equal(pc.ask().messages.ring, true);
+});

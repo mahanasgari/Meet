@@ -87,8 +87,10 @@ export class AccountStore {
    * long the old one still finds the account (sign-in, friends) and stays
    * closed to everyone else.
    */
-  constructor({ dir, backend = null, dataDocs = null, importData = false, renameCooldownDays = 30, aliasDays = 30, now = Date.now }) {
+  constructor({ dir, backend = null, dataDocs = null, importData = false, renameCooldownDays = 30, aliasDays = 30, lockedTo = 0, now = Date.now }) {
     this.dir = dir;
+    /** Names of so many characters or fewer are only given by the operator (rename, given). */
+    this.lockedTo = Math.max(0, Number(lockedTo) || 0);
     this.renameCooldownMs = Math.max(0, Number(renameCooldownDays) || 0) * DAY_MS;
     this.aliasMs = Math.max(0, Number(aliasDays) || 0) * DAY_MS;
     this.now = now;
@@ -183,17 +185,23 @@ export class AccountStore {
     return !this.#keyOf(name) && !this.heldName?.(name);
   }
 
+  /** As usernameShapeProblem, and short names are locked ("reserved"). */
+  #shapeProblem(name) {
+    return usernameShapeProblem(name) || (cleanName(name).length <= this.lockedTo ? "reserved" : null);
+  }
+
   /**
    * Whether [uid] may take [name] now: { ok: true } or { ok: false, error }
    * (bad_username, reserved, taken, same).
    */
-  checkUsername(uid, name) {
+  checkUsername(uid, name, { given = false } = {}) {
     const n = cleanName(name).replace(/^@/, "");
     const mine = this.usernameOf(uid);
     if (mine && n === mine) return { ok: false, error: "same" };
-    const shape = usernameShapeProblem(n);
-    if (shape) return { ok: false, error: shape };
     const holder = this.#keyOf(n);
+    // A short one they had until lately is still theirs.
+    const shape = given || (mine && holder === mine) ? usernameShapeProblem(n) : this.#shapeProblem(n);
+    if (shape) return { ok: false, error: shape };
     // Their own old name (still held for them) may be taken back.
     if (holder && holder !== mine) return { ok: false, error: "taken" };
     // Asked for by a sign-up still waiting for the admin.
@@ -221,18 +229,19 @@ export class AccountStore {
    * Changes [uid]'s username to [name]. The account (uid, friends, photos,
    * library) stays; the old name keeps leading to it for the alias window
    * and nobody else can take it then. At most once per cooldown.
+   * [given]: by the operator, who may give a locked name, at any time.
    * Returns { username, previous, nextChangeAt, aliasUntil }.
    */
-  rename(uid, name) {
+  rename(uid, name, { given = false } = {}) {
     const old = this.usernameOf(uid);
     if (!old) throw new Error("no_account");
     const u = this.data.users[old];
     const n = cleanName(name).replace(/^@/, "");
-    const check = this.checkUsername(uid, n);
+    const check = this.checkUsername(uid, n, { given });
     if (!check.ok) throw new Error(check.error);
     const now = this.now();
     const last = Date.parse(u.renamedAt || "");
-    if (Number.isFinite(last) && now - last < this.renameCooldownMs) {
+    if (!given && Number.isFinite(last) && now - last < this.renameCooldownMs) {
       const e = new Error("too_soon");
       e.nextChangeAt = new Date(last + this.renameCooldownMs).toISOString();
       throw e;
@@ -747,7 +756,7 @@ export class AccountStore {
    */
   newAccountProblem(username, password, { overPending = false } = {}) {
     const name = cleanName(username);
-    const shape = usernameShapeProblem(name);
+    const shape = this.#shapeProblem(name);
     if (shape === "bad_username") return shape;
     const pw = String(password ?? "");
     if (pw.length < 8 || pw.length > 200) return "bad_password";
@@ -958,9 +967,11 @@ export class AccountStore {
     // Create a Google-backed account: random unusable password hash + email username.
     let base = cleanName((googleEmail || "").split("@")[0]).replace(/[^a-z0-9_.]/g, "") || "user";
     if (base.length < 3) base = `g_${base}`;
+    // Too short for a name of one's own choice: some digits make it longer.
+    while (base.length <= this.lockedTo) base += randomInt(10);
     let name = base.slice(0, 20);
     let n = 0;
-    const usable = () => this.#nameFree(name) && !usernameShapeProblem(name);
+    const usable = () => this.#nameFree(name) && !this.#shapeProblem(name);
     while (!usable() && n < 50) {
       n++;
       name = `${base.slice(0, 18)}${n}`;

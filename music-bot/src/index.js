@@ -52,7 +52,7 @@ import { SharedDocs, docsBackend } from "./shared_docs.js";
 import { FeatureFlags, describeFlag, handleFeatureRoutes, telegramFeature } from "./feature_flags.js";
 import { Promos, handlePromoRoutes } from "./promos.js";
 import { limitsFor, updateFor } from "./app_channels.js";
-import { guestsOf, isOut, leaveSeat, putOut, refusal, restoreSeats, sit, vacate } from "./jam_seats.js";
+import { SEAT_HOLD_MS, guestsOf, isOut, leaveSeat, putOut, refusal, restoreSeats, sit, vacate } from "./jam_seats.js";
 import { ProfilePhotos } from "./profile_photos.js";
 import { StoreReads } from "./store_reads.js";
 import { SongGraph } from "./song_graph.js";
@@ -79,7 +79,7 @@ import { FriendsNow, renderRoomPage } from "./friends_now.js";
 import { monthsOf, topArtists } from "./friend_songs.js";
 import { PlanGifts } from "./plan_gifts.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
-import { DeviceSessions, deviceDetails } from "./device_sessions.js";
+import { DeviceSessions, OLDER_ID, deviceDetails } from "./device_sessions.js";
 import { Revocations, renewedToken, sessionKeyPair, verifyAnyUserToken } from "./sessions.js";
 import { ServerAuth, outgoingServerToken, serverCaller } from "./server_keys.js";
 import { imgProxyAllowed, imgProxyType, isPublicHttpUrl } from "./url_guard.js";
@@ -133,6 +133,10 @@ import { TgStore } from "./tg_store.js";
 import { poolFromEnv } from "./tg_pool.js";
 import { BaleStore, BALE_MAX_DOWNLOAD_BYTES } from "./bale_store.js";
 import { UpstreamCache, stableJson } from "./upstream_cache.js";
+import { Push } from "./push.js";
+import { handlePush } from "./push_routes.js";
+import { PushSender } from "./push_send.js";
+import { pushSources, watchPayments } from "./push_sources.js";
 import {
   InviteStore,
   RateLimiter,
@@ -445,6 +449,8 @@ function serverStats() {
 const PUBLIC_URL = (process.env.PUBLIC_URL || "https://music.cloudproducts.ir/extractor").replace(/\/+$/, "");
 /** @type {TelegramBot | null} set below on the home server */
 let tgBot = null;
+/** @type {Push | null} notifications for closed apps: set below on the home server */
+let push = null;
 const notifyTelegram = (text) => (tgBot ? tgBot.notify(text) : Promise.resolve(false));
 const monitor =
   !HOME_URL && SERVER_TOKEN && process.env.MONITOR !== "0"
@@ -1558,6 +1564,7 @@ const signups = accounts
       invites,
       backend: docsBackend(sharedDocs, "signup_requests"),
       onNew: (r) => tgBot?.notifySignup(r),
+      onApproved: (r) => push?.happened(`s:${r.id}`, "account"),
       dailyCap: Number(process.env.SIGNUP_DAILY_CAP) || DAILY_SIGNUP_CAP,
       maxPending: LIMITS.maxPending,
       readOnly: Boolean(HOME_URL),
@@ -1636,13 +1643,18 @@ const friends = profilePhotos
       accounts,
       enabled: photosOn,
       photos: (uid) => (photosOn(uid) ? profilePhotos.list(uid) : null),
+      onNews: ({ uid, kind, from }) => {
+        if (kind === "request") push?.happened(uid, "friends", { from });
+        else if (kind === "accepted") push?.news(uid, "friends", "accepted", from);
+        else push?.changed(uid);
+      },
     })
   : null;
 // Support chat (home only, own database): the app's threads and, with
 // SUPPORT_BOT_TOKEN, the public support bot's (docs/support.md).
 const support = HOME_URL
   ? null
-  : new Support({ file: joinPath(SHARES, "support", "support.db"), onUserMessage: (t, m) => tgBot?.notifySupport(t, m), planOf: (uid) => accounts?.access(uid).plan.id });
+  : new Support({ file: joinPath(SHARES, "support", "support.db"), onUserMessage: (t, m) => tgBot?.notifySupport(t, m), planOf: (uid) => accounts?.access(uid).plan.id, onReply: (uid) => push?.happened(uid, "support"), onRead: (uid) => push?.changed(uid) });
 let supportBot = null;
 if (support) {
   if (tgBot) tgBot.support = support;
@@ -1685,6 +1697,7 @@ const safety = new AccountSafety({
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["friends", (uid) => friends?.removeAll(uid)],
     ["friends now", (uid) => friendsNow.removeAll(uid)],
+    ["push", (uid) => push?.removeAll(uid)],
     ["rooms", (uid) => {
       for (const s of jamSessions.values()) forgetInRoom(s, uid);
       saveJamSoon();
@@ -1882,6 +1895,60 @@ const songLinks = sharedDocs
 // "Play on my other device": an account's open apps, in memory on home.
 const connect = new Connect();
 const friendsNow = new FriendsNow({ hosts: (room, uid) => jamSessions.get(room)?.host === uid });
+
+// Notifications for closed apps (docs/push.md): home only, behind the switch
+// "push"; PUSH=0 turns it off here. Without keys no device is woken, and
+// phones and running apps still ask by themselves.
+const PUSH_ON = process.env.PUSH !== "0";
+const PUSH_SITES = (process.env.PUSH_SITES || "https://miniplayer.ir,https://music.cloudproducts.ir").split(",").map((s) => s.trim());
+const pushFlag = (who, app) => PUSH_ON && featureFlags.evaluate({ ...who, ...app }).push === true;
+const NOBODY = { uid: null, username: null, group: "everyone" }; // waiting for approval: no account yet
+const pushOn = (uid) => {
+  if (!PUSH_ON) return false;
+  if (uid.startsWith("s:")) return featureFlags.onForAccount("push", NOBODY);
+  const username = isBlocked(uid) ? null : accounts.usernameOf(uid);
+  return Boolean(username) && featureFlags.onForAccount("push", { uid, username, group: accounts.access(uid).group });
+};
+/** The sign-in a device registered with still works (or its request is still there). */
+const pushStillIn = ({ uid, sid, iat }) => {
+  if (uid.startsWith("s:")) return ["pending", "approved"].includes(signups.byRequest(uid.slice(2))?.status);
+  const legacy = sid === OLDER_ID;
+  return Boolean(accounts.usernameOf(uid)) && !revocations.isRevoked({ uid, sid, iat: iat || 0, legacy }, { strictLegacy: Boolean(SESSION_KEY || SESSION_SIGNING_KEY) });
+};
+/** The rooms friends asked [uid] into that they can still join. */
+const pushRooms = (uid) => friendsNow.invitesOf(uid).filter(({ room }) => {
+  const s = getJam(room);
+  return s && s.host !== uid && !jamClosedTo(s, uid) && !(Date.now() - (s.seats?.[uid]?.at || 0) < SEAT_HOLD_MS);
+});
+if (accounts && !HOME_URL) {
+  try {
+    const sender = PushSender.fromEnv(PUSH_ON ? process.env : {}, { sub: PUSH_SITES[0], tell: notifyTelegram });
+    push = new Push({
+      file: joinPath(SHARES, "push", "push.db"),
+      connect,
+      sender,
+      on: pushOn,
+      stillIn: pushStillIn,
+      sources: pushSources({
+        accounts, friends, support, payments, signups, rooms: pushRooms, friendsOn: photosOn,
+        supportOn: (uid) => featureFlags.onForAccount("support_chat", { uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }),
+        isBlocked: (song) => blocks.isTrack(song),
+        signedInSince: (uid, at) => Boolean(deviceSessions?.list(uid).some((s) => Date.parse(s.firstSeen) + 1000 > at)),
+      }),
+    });
+    if (payments) watchPayments(payments, push, accounts);
+    setInterval(() => {
+      try {
+        push.tick();
+      } catch (e) {
+        console.error("[push] tick:", e.message);
+      }
+    }, 60 * 60_000).unref();
+    console.log(`[push] fcm ${sender.can("fcm") ? "on" : "off"}, web ${sender.can("web") ? "on" : "off"}`);
+  } catch (e) {
+    console.error("[push] off:", e.message);
+  }
+}
 
 // Every song each account played (History), on all servers.
 const playHistory = sharedDocs ? new PlayHistory(sharedDocs) : null;
@@ -4336,14 +4403,19 @@ function jamSignedOut(uid) {
   }
 }
 
-/** The sign-ins that ended stop showing what they play. [sub], [id]: the /account route. */
+/** The sign-ins that ended stop showing what they play, and their devices get no more notifications. [sub], [id]: the /account route. */
 function afterSignOut(sub, session, id) {
   const { uid, sid } = session;
-  if (sub === "devices/signout-others") friendsNow.signedOut(uid, (x) => x !== sid);
-  else if (sub === "devices/signout") friendsNow.signedOut(uid, (x) => !x || x === id);
-  else if (sub === "logout") friendsNow.signedOut(uid, (x) => !x || x === sid);
-  else if (sub === "logout-all" || sub === "delete") friendsNow.signedOut(uid);
-  else return;
+  const gone = {
+    "devices/signout-others": (x) => x !== sid,
+    "devices/signout": (x) => !x || x === id,
+    logout: (x) => !x || x === sid,
+    "logout-all": () => true,
+    delete: () => true,
+  }[sub];
+  if (!gone) return;
+  friendsNow.signedOut(uid, gone);
+  push?.signedOut(uid, gone, { renewed: sub === "devices/signout-others" });
   if (!sub.startsWith("devices/")) jamSignedOut(uid);
 }
 
@@ -4352,6 +4424,7 @@ function inviteAnswered(uid, room, device = null) {
   if (!friendsNow.answered(uid, room)) return;
   connect.drop(uid, "invite", (a) => a.room === room);
   connect.push(uid, "inviteClosed", { room }, { except: device });
+  push?.changed(uid);
 }
 
 const JAM_MAX_MESSAGES = 40;
@@ -4587,6 +4660,7 @@ setInterval(() => {
     if (now - session.updatedAt > JAM_IDLE_TTL_MS) {
       jamSessions.delete(id);
       saveJamSoon();
+      if (push) for (const uid of friendsNow.askedInto(id)) push.changed(uid);
     }
   }
 }, 60_000);
@@ -5110,6 +5184,42 @@ const server = http.createServer(async (req, res) => {
       if (done) return;
     }
 
+    // Notifications: /push/* (the app) and the dashboard's numbers.
+    if (url.pathname.startsWith("/push/")) {
+      await handlePush({
+        req,
+        res,
+        url,
+        push,
+        sendJson,
+        caller: () => featureCaller(req, res),
+        flagOn: pushFlag,
+        authUser: () => {
+          if (!requireApiToken(req, res)) return null;
+          const s = req.mpSession; // a listener's own token, never a server speaking for one
+          const username = s ? accounts.usernameOf(s.uid) : null;
+          return { uid: s?.uid, username, group: username ? accounts.access(s.uid).group : "everyone", sid: s?.legacy ? OLDER_ID : s?.sid, iat: s?.iat ?? null };
+        },
+        waitingId: (token) => {
+          const r = signups?.byToken(token);
+          return r && r.status !== "rejected" ? r.id : null;
+        },
+        siteOf: (r) => (PUSH_SITES.includes(r.headers.origin) ? r.headers.origin : null),
+        answered: inviteAnswered,
+        ip: clientIp(req),
+      });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/admin/api/push") {
+      if (!isMasterToken(req)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      sendJson(res, push ? 200 : 404, push ? push.stats() : { error: "not_here" });
+      return;
+    }
+
     // The install guide (before /web/, whose app would answer /web/install).
     if ((req.method === "GET" || req.method === "HEAD") && INSTALL_PATH.test(url.pathname)) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
@@ -5177,7 +5287,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: "device_gone" });
         return;
       }
-      const device = connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state });
+      const device = connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state, front: body.front });
       if (device && friends && photosOn(req.mpUser)) {
         friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends === true && !notCounted(req), room: body.room, sid: req.mpSession?.sid });
         for (const invite of friendsNow.take(req.mpUser)) connect.push(req.mpUser, "invite", invite);
@@ -6130,8 +6240,9 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           const username = accounts.usernameOf(uid);
+          let asked = false;
           try {
-            friendsNow.invite(uid, to, { room: room.roomId, user: username, name: accounts.profile(username).displayName || null });
+            asked = friendsNow.invite(uid, to, { room: room.roomId, user: username, name: accounts.profile(username).displayName || null });
           } catch {
             sendJson(res, 429, { error: "too_many" });
             return;
@@ -6139,6 +6250,7 @@ const server = http.createServer(async (req, res) => {
           // Now, if an app of theirs is waiting; else when one next checks in
           // (a resting phone's queue is dropped after a while).
           if (connect.listening(to)) for (const i of friendsNow.take(to)) connect.push(to, "invite", i);
+          if (asked) push?.happened(to, `room:${room.roomId}`, { from: uid });
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -6157,8 +6269,9 @@ const server = http.createServer(async (req, res) => {
                 sendJson(res, 400, { error: "bad_song" });
                 return;
               }
+              let sent = false;
               try {
-                songs.send(uid, to, body.song, body.note);
+                sent = songs.send(uid, to, body.song, body.note);
               } catch (e) {
                 const status = { bad_song: 400, too_many: 429 }[e.message];
                 if (!status) console.error("[friends] song", e);
@@ -6167,6 +6280,7 @@ const server = http.createServer(async (req, res) => {
               }
               // As with invites: now if an app waits, else at its next check-in.
               if (connect.listening(to)) for (const s of songs.take(to)) connect.push(to, "song", s);
+              if (sent) push?.happened(to, "songs", { from: uid });
               sendJson(res, 200, { ok: true });
               return;
             }
@@ -6176,6 +6290,7 @@ const server = http.createServer(async (req, res) => {
               sendJson(res, 400, { error: "bad_action" });
               return;
             }
+            push?.changed(uid);
           } else if (req.method !== "GET") {
             sendJson(res, 405, { error: "method" });
             return;
@@ -8804,6 +8919,11 @@ setInterval(() => {
 
 async function shutdown() {
   console.log("[music-bot] shutting down");
+  try {
+    push?.flush();
+  } catch (e) {
+    console.error("[push]", e.message);
+  }
   for (const session of [...sessions.values()]) {
     await disconnectSession(session);
   }

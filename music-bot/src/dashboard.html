@@ -1451,6 +1451,36 @@ function pageApp() {
     { k: "pl", label: "Platform", v: function (r) { return platformOf(r.file); }, h: function (r) { return esc(platformOf(r.file)); } },
     { k: "n", label: "Downloads", r: 1, v: function (r) { return r.n; }, h: function (r) { return fmt(r.n); } }
   ], Object.keys(byFile).map(function (f) { return { file: f, n: byFile[f] }; }), { sort: { k: "n", dir: "desc" }, empty: "No downloads yet" }));
+  h += '<div style="height:12px"></div>' + card("Notifications (last 14 days)", '<div id="pushBox">' + pushBody() + "</div>");
+  if (!state.push) setTimeout(loadPush, 0);
+  return h;
+}
+/* Wake-ups of closed apps: sums only (docs/push.md). */
+function loadPush() {
+  api("push").then(function (r) {
+    state.push = r;
+    var e = $("pushBox"); if (e) e.innerHTML = pushBody();
+  }).catch(function (e) { var x = $("pushBox"); if (x) x.innerHTML = empty("Failed: " + e.message); });
+}
+function pushBody() {
+  var p = state.push;
+  if (!p) return empty("Loading…");
+  var names = { fcm: "Android (Google)", web: "Browser", none: "Asks by itself" }, S = p.sender || {}, rows = {};
+  var h = '<div class="muted" style="margin-bottom:10px">' + fmt(arr(p.devices).reduce(function (n, d) { return n + d.n; }, 0)) + " devices of " + fmt(p.accounts) + " accounts · " + fmt(p.every15) + " phones look by themselves every 15 minutes · Google key: " + (S.fcm ? "set" : "none") + ", browser key: " + (S.web ? "set" : "none") + "</div>";
+  h += '<div class="tw"><table><thead><tr><th>Devices</th><th>System</th><th class="r">All</th><th class="r">May show</th><th class="r">Answered a wake-up</th></tr></thead><tbody>' + arr(p.devices).map(function (d) {
+    return "<tr><td>" + esc(names[d.type] || d.type) + "</td><td>" + esc(d.platform) + '</td><td class="r">' + fmt(d.n) + '</td><td class="r">' + fmt(d.allowed) + '</td><td class="r">' + fmt(d.proven) + "</td></tr>";
+  }).join("") + "</tbody></table></div>";
+  arr(p.wakes).forEach(function (w) {
+    var k = [w.type, w.hello, w.iran].join("|");
+    (rows[k] = rows[k] || { type: w.type, hello: w.hello, iran: w.iran })[w.what] = w.n;
+  });
+  var keys = Object.keys(rows).sort();
+  if (!keys.length) return h + empty("No wake-ups yet");
+  h += '<div style="height:10px"></div><div class="tw"><table><thead><tr><th>Wake-ups</th><th>In Iran</th><th class="r">Sent</th><th class="r">Within 10 s</th><th class="r">1 min</th><th class="r">10 min</th><th class="r">Later</th><th class="r">Not in an hour</th><th class="r">Lowered</th></tr></thead><tbody>' + keys.map(function (k) {
+    var w = rows[k], n = w.sent || 0, sum = 0;
+    var upTo = function (what) { sum += w[what] || 0; return '<td class="r">' + (n ? Math.round(100 * Math.min(sum, n) / n) + "%" : "–") + "</td>"; };
+    return "<tr><td>" + esc(names[w.type] || w.type) + (w.hello ? ", first hello" : "") + "</td><td>" + (w.iran === 1 ? "Yes" : w.iran === 0 ? "No" : "Unknown") + '</td><td class="r">' + fmt(n) + "</td>" + upTo("s10") + upTo("m1") + upTo("m10") + '<td class="r">' + fmt(w.late || 0) + '</td><td class="r">' + fmt(w.never || 0) + '</td><td class="r">' + fmt(w.lowered || 0) + "</td></tr>";
+  }).join("") + "</tbody></table></div>";
   return h;
 }
 

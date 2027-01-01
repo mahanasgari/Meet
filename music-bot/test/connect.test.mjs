@@ -90,3 +90,16 @@ test("what waits for a device and how many devices there are have a limit", () =
   assert.equal(c.devices("u").length, 30);
   assert.ok(c.devices("u").some((d) => d.id === "d99"));
 });
+
+test("the others hear that an app is off screen, when it says so", () => {
+  let now = 1000;
+  const c = new Connect({ now: () => now });
+  c.hello("u", { id: "phone" });
+  const pc = () => c.devices("u", "phone")[0];
+  c.hello("u", { id: "pc", platform: "windows" }); // an app that doesn't say
+  assert.equal("away" in pc(), false);
+  c.hello("u", { id: "pc", front: true });
+  assert.equal("away" in pc(), false);
+  c.hello("u", { id: "pc", front: false });
+  assert.equal(pc().away, true);
+});

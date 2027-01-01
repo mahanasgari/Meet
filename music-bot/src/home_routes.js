@@ -30,6 +30,7 @@ const HOME_ONLY = [
   /^\/share$/,
   /^\/share\/[A-Za-z0-9]{6}$/,
   /^\/feedback$/,
+  /^\/push\//, // notifications (only home has push.db)
   /^\/support\//, // the support chat (only home has support.db)
   /^\/charts\/weekly$/,
   /^\/discover\/(new|trending)$/,
@@ -53,7 +54,8 @@ export const isReceiptUpload = (pathname) => /^\/pay\/orders\/[^/]+\/receipt\/?$
 
 export const isHomeOnlyPath = (pathname) => HOME_ONLY.some((re) => re.test(String(pathname || "")));
 
-const COPY_REQ = ["authorization", "content-type", "content-encoding", "range", "x-mp-context", "x-mp-pay-time", "x-mp-pay-signature", "x-mp-pay-ref"];
+// origin: which of our pages a browser's notifications belong to (/push/device).
+const COPY_REQ = ["origin", "authorization", "content-type", "content-encoding", "range", "x-mp-context", "x-mp-pay-time", "x-mp-pay-signature", "x-mp-pay-ref"];
 const COPY_RES = [
   "content-type",
   "content-length",

@@ -201,3 +201,163 @@ test("a long list opens as groups; a choice shows in the open group", async () =
   await t.press("pl:g:99", { message_id: 101 }); // a button of an older list
   assert.ok(buttons(t.sent.at(-1)).some((b) => b.text.startsWith("Friends & co · all 20")));
 });
+
+// --- Shown to people: app/next.json ---
+
+const PARTS = [
+  { id: "a", name: "Alpha", text: "OWNER-A. Not tried on a phone yet.", say: "People line A.", state: "ready" },
+  { id: "b", name: "Beta <b>", text: "OWNER-B", state: "work", picture: "b.png", group: "OWNER-GROUP" },
+  { id: "c", name: "Gone out", text: "OWNER-C", say: "Out.", state: "live" },
+  ...[1, 2, 3, 4, 5].map((n) => ({ id: `d${n}`, name: `Extra ${n}`, text: "OWNER-D", say: "s".repeat(300), state: "ready" })),
+];
+
+function shop(items = PARTS) {
+  const dir = mkdtempSync(join(tmpdir(), "plan-"));
+  const t = make({ items, dir });
+  const out = join(dir, "app", "next.json");
+  t.bot.plan = t.plan = new ReleasePlan({ dir: t.at, out, now: () => t.clock.now });
+  const file = () => (existsSync(out) ? JSON.parse(readFileSync(out, "utf8")) : null);
+  const list = () => writeFileSync(join(t.at, "items.json"), JSON.stringify({ items: PARTS }));
+  const toast = () => t.sent.filter((x) => x.method === "answerCallbackQuery").at(-1)?.text;
+  const last = () => t.sent.filter((x) => x.method !== "answerCallbackQuery").at(-1);
+  const show = async (v) => {
+    await t.press(`pl:sp:${v}`);
+    const yes = buttons(last()).find((b) => b.text === "Yes, show this");
+    await t.press(yes.callback_data);
+  };
+  return { ...t, out, file, list, toast, last, show };
+}
+
+test("nothing goes out before the preview and the yes; only names, say lines and the day", async () => {
+  const t = shop();
+  for (const id of ["a", "b", "c"]) await t.press(`pl:v:${id}:2.1`);
+  await t.press("pl:v:d1:3.0");
+  await t.press("pl:t:2.1:2027-01-07");
+  await t.press("pl:n:a");
+  await t.say("OWNER-NOTE", plain(t.last().text));
+  await t.press("pl:d:2.1");
+  assert.ok(buttons(t.last()).some((b) => b.text === "📣 Show people" && b.callback_data === "pl:sp:2.1"));
+  assert.equal(t.file(), null);
+
+  await t.press("pl:sp:2.1");
+  const preview = t.last();
+  assert.equal(plain(preview.text), "People will read this in the app:\n\nComing next\n\nPlanned for 7 January\nAlpha\nPeople line A.\nBeta &lt;b&gt;\n\nPlans can change.");
+  assert.deepEqual(buttons(preview).map((b) => b.text), ["Yes, show this", "◀ Back"]);
+  assert.ok(buttons(preview).every((b) => Buffer.byteLength(b.callback_data) <= 64));
+  await t.press("pl:d:2.1"); // Back
+  assert.equal(t.file(), null);
+
+  await t.show("2.1");
+  assert.deepEqual(t.file(), { items: [{ name: "Alpha", text: "People line A.", day: "2027-01-07" }, { name: "Beta <b>", text: "", day: "2027-01-07" }] });
+  assert.doesNotMatch(readFileSync(t.out, "utf8"), /OWNER|png|state|ready|work|2\.1|3\.0|Extra/);
+  assert.ok(!existsSync(`${t.out}.tmp`));
+  assert.match(t.last().text, /People see this version/);
+  assert.ok(buttons(t.last()).some((b) => b.text === "🙈 Hide from people"));
+  await t.press("pl:vs");
+  assert.match(buttons(t.last())[0].text, /^📣 2\.1/);
+});
+
+test("five at most, in the order of the versions, and the message says who is left out", async () => {
+  const t = shop();
+  for (const id of ["d1", "d2", "d3", "d4"]) await t.press(`pl:v:${id}:3.0`);
+  for (const id of ["a", "b"]) await t.press(`pl:v:${id}:2.10`);
+  await t.show("3.0");
+  await t.press("pl:sp:2.10");
+  assert.match(t.last().text, /Only 5 are shown\. Left out: Extra 4\./);
+  await t.show("2.10");
+  const { items } = t.file();
+  assert.deepEqual(items.map((x) => x.name), ["Alpha", "Beta <b>", "Extra 1", "Extra 2", "Extra 3"]);
+  assert.equal([...items[2].text].length, 90);
+  assert.match(t.last().text, /Left out: Extra 4\./);
+});
+
+test("a shown version keeps the file up to date by itself", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.show("2.1");
+  const names = () => t.file().items.map((x) => x.name);
+  await t.press("pl:v:b:2.1"); // a part added
+  assert.deepEqual(names(), ["Alpha", "Beta <b>"]);
+  await t.press("pl:t:2.1:2026-12-31");
+  assert.equal(t.file().items[0].day, "2026-12-31");
+  await t.press("pl:od:2.1");
+  await t.say("2027-01-09", plain(t.last().text));
+  assert.equal(t.file().items[0].day, "2027-01-09");
+  await t.press("pl:t:2.1:0");
+  assert.ok(!("day" in t.file().items[0]));
+  await t.press("pl:s:b"); // not this one
+  assert.deepEqual(names(), ["Alpha"]);
+  await t.press("pl:v:b:2.1");
+  await t.press("pl:v:b:0"); // taken out
+  assert.deepEqual(names(), ["Alpha"]);
+  // A new items.json: the part is out.
+  writeFileSync(join(t.at, "items.json"), JSON.stringify({ items: PARTS.map((x) => (x.id === "a" ? { ...x, state: "live" } : x)) }));
+  t.plan.publish();
+  assert.deepEqual(t.file(), { items: [] });
+  t.list();
+  t.plan.publish();
+  assert.deepEqual(names(), ["Alpha"]);
+});
+
+test("hide, and remove the version: an empty list", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.show("2.1");
+  await t.press("pl:sh:2.1");
+  assert.equal(t.toast(), "Hidden");
+  assert.deepEqual(t.file(), { items: [] });
+  assert.ok(buttons(t.last()).some((b) => b.text === "📣 Show people"));
+  await t.show("2.1");
+  await t.press("pl:r:2.1");
+  assert.deepEqual(t.file(), { items: [] });
+});
+
+test("a yes to words that changed meanwhile shows them again", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.press("pl:sp:2.1");
+  const yes = buttons(t.last())[0].callback_data;
+  await t.press("pl:v:b:2.1");
+  await t.press(yes);
+  assert.equal(t.toast(), "It changed. Read it again.");
+  assert.match(t.last().text, /Beta/);
+  assert.equal(t.file(), null);
+});
+
+test("a broken or missing list keeps the file; hiding still empties it", async () => {
+  const t = shop();
+  for (const [id, v] of [["a", "2.1"], ["b", "3.0"]]) await t.press(`pl:v:${id}:${v}`);
+  await t.show("2.1");
+  await t.show("3.0");
+  const before = readFileSync(t.out, "utf8");
+  writeFileSync(join(t.at, "items.json"), "{half");
+  assert.equal(t.plan.publish(), true);
+  await t.press("pl:t:2.1:2027-01-07");
+  assert.equal(readFileSync(t.out, "utf8"), before);
+  await t.press("pl:sh:2.1");
+  assert.deepEqual(t.file(), { items: [] });
+  t.list();
+  t.plan.publish();
+  assert.deepEqual(t.file().items.map((x) => x.name), ["Beta <b>"]);
+});
+
+test("a file that cannot be written: nothing counts as shown, and the bot says so", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  mkdirSync(`${t.out}.tmp`, { recursive: true }); // in the way
+  mkdirSync(t.out, { recursive: true });
+  await t.show("2.1");
+  assert.equal(t.toast(), "Could not save it. Nothing is shown.");
+  assert.ok(!t.plan.answers.versions["2.1"].shown);
+});
+
+test("a version with nothing to show offers no yes; only the admin can show", async () => {
+  const t = shop();
+  await t.press("pl:v:c:2.1");
+  await t.press("pl:sp:2.1");
+  assert.deepEqual(buttons(t.last()).map((b) => b.text), ["◀ Back"]);
+  await t.press("pl:v:a:3.0");
+  await t.press("pl:sp:3.0");
+  await t.press(buttons(t.last())[0].callback_data, {}, 8);
+  assert.equal(t.file(), null);
+});

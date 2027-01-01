@@ -7,7 +7,7 @@ import { PROOF_HEADER } from "./client_ip.js";
 
 const HOME_ONLY = [
   /^\/invite\/redeem$/,
-  /^\/app\/(latest|servers)\.json$/,
+  /^\/app\/(latest|servers|next)\.json$/,
   /^\/app\/files\//,
   /^\/releases$/,
   /^\/chords$/,

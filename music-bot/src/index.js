@@ -568,7 +568,7 @@ if (monitor && process.env.TELEGRAM_BOT_TOKEN) {
     commands: botCommands,
     chatIds: String(process.env.TELEGRAM_CHAT_ID || "").split(",").map((x) => x.trim()).filter(Boolean),
   });
-  tgBot.plan = new ReleasePlan({ dir: joinPath(SHARES, "monitor", "plan") });
+  tgBot.plan = new ReleasePlan({ dir: joinPath(SHARES, "monitor", "plan"), out: joinPath(SHARES, "app", "next.json") });
   tgBot.plan.start(tgBot);
   tgBot.start();
 }
@@ -7227,8 +7227,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // servers.json: the list of music servers apps may use (edited by the
-    // operator, so adding a server needs no app update).
-    const appJson = url.pathname.match(/^\/app\/(latest|servers)\.json$/);
+    // operator, so adding a server needs no app update). next.json: what the
+    // next versions bring, written by the admin bot (release_plan.js).
+    const appJson = url.pathname.match(/^\/app\/(latest|servers|next)\.json$/);
     if (req.method === "GET" && appJson) {
       try {
         const body = readFileSync(joinPath(SHARES_DIR, "app", `${appJson[1]}.json`));

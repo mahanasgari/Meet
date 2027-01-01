@@ -5,8 +5,13 @@
 // Two files in <dir>: items.json is put there by hand ({ items: [{ id, name,
 // text, state, picture, group }] }), answers.json is written by the bot only.
 // With groups the list opens as groups: Telegram takes about 100 buttons.
+//
+// A version can be shown to people: its parts then stand in [out]
+// (app/next.json, public), which the app reads for "Coming next". Only a
+// part's name, its `say` line and the version's day ever go in there.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { escClip, escHtml } from "./telegram_bot.js";
 
 const TEHRAN_MS = 3.5 * 3600_000;
@@ -17,6 +22,9 @@ const FIRST_VERSIONS = ["2.1", "2.2", "3.0"];
 const MAX_NOTES = 30;
 const MAX_ROWS = 90; // buttons under one message
 const MAX_NAMES = 60; // parts named in one version's message
+const MAX_SHOWN = 5; // parts people see
+const NAME_LEN = 60;
+const SAY_LEN = 90;
 
 export const STATES = {
   ready: ["✅", "Finished"],
@@ -36,6 +44,7 @@ export function byVersion(a, b) {
 export const tehranDay = (ms) => new Date(ms + TEHRAN_MS).toISOString().slice(0, 10);
 
 const inUtc = (o) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", ...o });
+const longDay = inUtc({ day: "numeric", month: "long" });
 const dayName = inUtc({ weekday: "short", day: "numeric", month: "short" });
 const jalali = new Intl.DateTimeFormat("en-US-u-ca-persian", { timeZone: "UTC", day: "numeric", month: "long" });
 
@@ -58,13 +67,22 @@ export function readDay(text, nowMs) {
   return day >= tehranDay(nowMs) ? day : null;
 }
 
+/** Plain words on one line, [max] letters at most. */
+function plain(v, max) {
+  if (typeof v !== "string") return "";
+  const s = v.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").trim();
+  const letters = [...s];
+  return letters.length <= max ? s : `${letters.slice(0, max - 1).join("").trimEnd()}…`;
+}
+
 const button = (text, ...data) => ({ text, callback_data: ["pl", ...data].join(":") });
 const rows = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
 const keys = (inline_keyboard) => ({ reply_markup: { inline_keyboard } });
 
 export class ReleasePlan {
-  constructor({ dir, now = Date.now }) {
+  constructor({ dir, out = null, now = Date.now }) {
     this.dir = dir;
+    this.out = out;
     this.now = now;
     this.answers = { versions: {}, items: {}, lists: {}, groups: {}, reminded: {} };
     try {
@@ -81,11 +99,16 @@ export class ReleasePlan {
 
   /** Read each time: the list changes without a restart. */
   items() {
+    return this.#read() || [];
+  }
+
+  /** The list, or null when it can't be read. */
+  #read() {
     try {
       const { items } = JSON.parse(readFileSync(join(this.dir, "items.json"), "utf8"));
       return items.filter((x) => ID.test(x?.id) && x.name);
     } catch {
-      return [];
+      return null;
     }
   }
 
@@ -94,6 +117,84 @@ export class ReleasePlan {
     const file = join(this.dir, "answers.json");
     writeFileSync(`${file}.tmp`, JSON.stringify(this.answers, null, 1));
     renameSync(`${file}.tmp`, file);
+    this.publish();
+  }
+
+  // --- What people see ---
+
+  /** What the shown versions (and [more]) say, in order; [left] are the ones over the limit. */
+  forPeople(items = this.items(), more = null) {
+    const all = [];
+    for (const v of this.versions()) {
+      const { shown, date } = this.answers.versions[v];
+      if (!shown && v !== more) continue;
+      for (const x of items) {
+        const a = this.answers.items[x.id];
+        if (a?.version !== v || a.skip || x.state === "live") continue;
+        const name = plain(x.name, NAME_LEN);
+        if (name) all.push({ name, text: plain(x.say, SAY_LEN), ...(date ? { day: date } : {}) });
+      }
+    }
+    return { items: all.slice(0, MAX_SHOWN), left: all.slice(MAX_SHOWN).map((x) => x.name) };
+  }
+
+  /**
+   * Brings [out] up to date; false when it could not be written. While the
+   * list can't be read the file stays as it is, unless [hiding] something.
+   */
+  publish({ hiding = false } = {}) {
+    if (!this.out) return true;
+    try {
+      const items = this.#read();
+      const showing = this.versions().some((v) => this.answers.versions[v].shown);
+      if (!items && showing && !hiding) return true;
+      const text = JSON.stringify({ items: this.forPeople(items || []).items });
+      let old = null;
+      try {
+        old = readFileSync(this.out, "utf8");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+        if (!showing) return true; // nothing was ever shown
+      }
+      if (old === text) return true;
+      mkdirSync(dirname(this.out), { recursive: true });
+      writeFileSync(`${this.out}.tmp`, text);
+      renameSync(`${this.out}.tmp`, this.out);
+      return true;
+    } catch (e) {
+      console.error("[plan] next.json not written:", e.message);
+      return false;
+    }
+  }
+
+  /** The words before a version is shown, and a mark of what they were. */
+  #preview(v) {
+    const items = this.items();
+    const list = this.forPeople(items, v);
+    const own = this.inVersion(v).filter((x) => x.state !== "live");
+    // Digits: the bot lets only those into a button's last part.
+    const mark = String(createHash("sha256").update(JSON.stringify(list)).digest().readUInt32BE(0));
+    const today = tehranDay(this.now());
+    const when = (day) => (day && day >= today ? `Planned for ${longDay.format(new Date(`${day}T00:00:00Z`))}` : "Soon");
+    const lines = [];
+    let last = null;
+    for (const x of list.items) {
+      const w = when(x.day);
+      if (w !== last) lines.push(`\n<i>${w}</i>`);
+      last = w;
+      lines.push(`<b>${escHtml(x.name)}</b>${x.text ? `\n${escHtml(x.text)}` : ""}`);
+    }
+    const text = own.length
+      ? [`People will read this in the app:`, ``, `<b>Coming next</b>`, ...lines, ``, `<i>Plans can change.</i>`, ...this.#leftOut(list.left)].join("\n")
+      : `Version ${v} has nothing to show yet.`;
+    const yes = own.length ? [button("Yes, show this", "sy", v, mark)] : [];
+    return { text, mark, extra: keys([[...yes, button("◀ Back", "d", v)]]) };
+  }
+
+  #leftOut(left) {
+    if (!left.length) return [];
+    const named = left.slice(0, 10).map((n) => escHtml(n)).join(", ");
+    return [`\nOnly ${MAX_SHOWN} are shown. Left out: ${named}${left.length > 10 ? ` and ${left.length - 10} more` : ""}.`];
   }
 
   #answer(id) {
@@ -205,7 +306,7 @@ export class ReleasePlan {
     const about = (v) => {
       const { date } = this.answers.versions[v];
       const n = this.inVersion(v).length;
-      return `${v} · ${date ? showDay(date) : "no day"} · ${n} ${n === 1 ? "part" : "parts"}`;
+      return `${this.answers.versions[v].shown ? "📣 " : ""}${v} · ${date ? showDay(date) : "no day"} · ${n} ${n === 1 ? "part" : "parts"}`;
     };
     return {
       text: ["<b>Versions and dates</b>", vs.length ? "Tap a version to choose its day." : "No version yet. Give a part a version first, or add one here."].join("\n"),
@@ -214,7 +315,7 @@ export class ReleasePlan {
   }
 
   versionMessage(v) {
-    const { date } = this.answers.versions[v];
+    const { date, shown } = this.answers.versions[v];
     const parts = this.inVersion(v);
     const text = [
       `🚀 <b>Version ${v}</b>`,
@@ -223,6 +324,7 @@ export class ReleasePlan {
         ? [...parts.slice(0, MAX_NAMES).map((x) => `${STATES[x.state]?.[0] || "•"} ${escClip(x.name, 40)}`), ...(parts.length > MAX_NAMES ? [`and ${parts.length - MAX_NAMES} more`] : [])].join("\n")
         : "Nothing in it yet",
       ...(parts.some((x) => x.state !== "ready" && x.state !== "live") ? ["<i>Not everything in it is finished.</i>"] : []),
+      ...(shown ? ["📣 People see this version in the app.", ...this.#leftOut(this.forPeople().left)] : []),
     ].join("\n\n");
     // The next six Thursdays: the evening before the weekend.
     const today = Date.parse(`${tehranDay(this.now())}T00:00:00Z`);
@@ -233,6 +335,7 @@ export class ReleasePlan {
       extra: keys([
         ...rows(days.map((d) => button(d === date ? `• ${showDay(d)}` : showDay(d), "t", v, d)), 3),
         [button("Another day", "od", v), button("No day", "t", v, "0")],
+        ...(this.out ? [[shown ? button("🙈 Hide from people", "sh", v) : button("📣 Show people", "sp", v)]] : []),
         [button("🗑 Remove the version", "r", v), button("◀ Versions", "vs")],
       ]),
     };
@@ -316,7 +419,7 @@ export class ReleasePlan {
       await say();
       return this.#ask(bot, chat, "Which number? Reply with it, for example 3.1", "version");
     }
-    if (act === "d" || act === "t" || act === "od" || act === "r") {
+    if (["d", "t", "od", "r", "sp", "sy", "sh"].includes(act)) {
       const v = this.answers.versions[a];
       if (!v) return say("This version is gone");
       if (act === "od") {
@@ -327,8 +430,42 @@ export class ReleasePlan {
         for (const x of Object.values(this.answers.items)) if (x.version === a) delete x.version;
         delete this.answers.versions[a];
         this.#save();
-        await say(`Version ${a} removed`);
+        const done = this.publish({ hiding: true });
+        await say(done ? `Version ${a} removed` : "Removed, but the app's list could not be saved");
         return show(this.versionsMessage());
+      }
+      if (act === "sp") {
+        await say();
+        return show(this.#preview(a));
+      }
+      if (act === "sy") {
+        const now = this.#preview(a);
+        // Something changed since the words were read: read them again.
+        if (b !== now.mark) {
+          await say("It changed. Read it again.");
+          return show(now);
+        }
+        v.shown = true;
+        this.#save();
+        if (this.publish()) await say("People can see it now");
+        else {
+          delete v.shown;
+          this.#save();
+          await say("Could not save it. Nothing is shown.");
+        }
+        return show(this.versionMessage(a));
+      }
+      if (act === "sh") {
+        delete v.shown;
+        this.#save();
+        const done = this.publish({ hiding: true });
+        // Not written: the button stays "Hide".
+        if (!done) {
+          v.shown = true;
+          this.#save();
+        }
+        await say(done ? "Hidden" : "Could not save it. Try again.");
+        return show(this.versionMessage(a));
       }
       if (act === "t") {
         const day = b === "0" ? null : readDay(b, this.now());
@@ -443,6 +580,9 @@ export class ReleasePlan {
   }
 
   start(bot) {
+    // A new items.json (a part is out now) is put there by hand.
+    this.publish();
+    setInterval(() => this.publish(), 60_000).unref();
     setInterval(() => this.remind(bot).catch((e) => console.error("[plan] reminder failed:", e.message)), 10 * 60_000).unref();
   }
 }

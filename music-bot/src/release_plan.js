@@ -72,7 +72,7 @@ export function readDay(text, nowMs) {
 /** Plain words on one line, [max] letters at most. */
 function plain(v, max) {
   if (typeof v !== "string") return "";
-  const s = v.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").trim();
+  const s = v.toWellFormed().replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").trim();
   const letters = [...s];
   return letters.length <= max ? s : `${letters.slice(0, max - 1).join("").trimEnd()}…`;
 }
@@ -115,6 +115,10 @@ export class ReleasePlan {
   }
 
   #save() {
+    // What left its version needs a new yes when it comes back.
+    for (const [v, x] of Object.entries(this.answers.versions)) {
+      if (Array.isArray(x.shown)) x.shown = x.shown.filter((w) => this.answers.items[w.id]?.version === v);
+    }
     mkdirSync(this.dir, { recursive: true });
     const file = join(this.dir, "answers.json");
     writeFileSync(`${file}.tmp`, JSON.stringify(this.answers, null, 1));
@@ -156,7 +160,7 @@ export class ReleasePlan {
   #waiting(v) {
     const { shown } = this.answers.versions[v];
     if (!shown) return [];
-    return this.#words(v, this.items())
+    return this.forPeople(this.items(), v).own
       .filter((w) => !shown.some((o) => o.id === w.id && o.name === w.name && o.text === w.text))
       .map((w) => w.name);
   }
@@ -350,7 +354,7 @@ export class ReleasePlan {
         ? [...parts.slice(0, MAX_NAMES).map((x) => `${STATES[x.state]?.[0] || "•"} ${escClip(x.name, 40)}`), ...(parts.length > MAX_NAMES ? [`and ${parts.length - MAX_NAMES} more`] : [])].join("\n")
         : "Nothing in it yet",
       ...(parts.some((x) => x.state !== "ready" && x.state !== "live") ? ["<i>Not everything in it is finished.</i>"] : []),
-      ...(shown ? ["📣 People see this version in the app.", ...this.#leftOut(this.forPeople().left)] : []),
+      ...(shown ? ["📣 People see this version in the app.", ...this.#leftOut(this.forPeople(this.items(), v).left)] : []),
       ...(waiting.length ? [`⏳ New or changed, people don't see it yet: ${waiting.slice(0, 10).map(escHtml).join(", ")}${waiting.length > 10 ? ` and ${waiting.length - 10} more` : ""}.`] : []),
     ].join("\n\n");
     // The next six Thursdays: the evening before the weekend.

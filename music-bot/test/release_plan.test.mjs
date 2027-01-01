@@ -319,6 +319,31 @@ test("words changed in the list later stay as they were agreed to, until a new y
   assert.deepEqual(t.file().items, [{ name: "Other", text: "Other words" }]);
 });
 
+test("left out and taken back, or moved away and back: waits for a new yes", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.press("pl:v:b:2.1");
+  await t.show("2.1");
+  await t.press("pl:s:a");
+  await t.press("pl:s:a");
+  await t.press("pl:v:a:2.1");
+  await t.press("pl:v:b:2.2");
+  await t.press("pl:v:b:2.1");
+  assert.deepEqual(t.file(), { items: [] });
+  await t.show("2.1");
+  assert.equal(t.file().items.length, 2);
+});
+
+test("half an emoji in the list never goes out; the sixth part is left out, not waiting", async () => {
+  const many = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, name: `Part ${i}`, text: "x", state: "ready", say: "Hi \ud83d" }));
+  const t = shop(many);
+  for (const x of many) await t.press(`pl:v:${x.id}:2.1`);
+  await t.show("2.1");
+  assert.equal(t.file().items[0].text, "Hi \ufffd");
+  assert.match(t.last().text, /Left out: Part 5/);
+  assert.doesNotMatch(t.last().text, /don't see it yet/);
+});
+
 test("five are shown already: a later version gets no yes", async () => {
   const many = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, name: `Part ${i}`, text: "x", state: "ready" }));
   const t = shop(many);

@@ -11,6 +11,7 @@
 
 const ONLINE_MS = 45_000; // a device that hasn't polled for this long is gone
 const MAX_WAIT_MS = 20_000;
+const FRONT_MS = 30_000; // one long poll and a bit
 const MAX_QUEUED = 50;
 const MAX_QUEUED_CHARS = 1_000_000; // a whole queue moved to the device is one command
 const MAX_DEVICES = 30;
@@ -62,8 +63,8 @@ export class Connect {
     return u;
   }
 
-  /** [device] checks in (name, platform, what it plays). */
-  hello(uid, { id, name, platform, state }) {
+  /** [device] checks in (name, platform, what it plays, [front]: on screen now; older apps don't say). */
+  hello(uid, { id, name, platform, state, front }) {
     const devId = str(id, 64);
     if (!devId) return null;
     const u = this.#user(uid);
@@ -84,6 +85,8 @@ export class Connect {
       name: str(name, 60) || before?.name || "Device",
       platform: str(platform, 20) || before?.platform || "",
       seen: now,
+      front: front === true,
+      away: front === false,
       state: next,
       stateAt: nextAt,
     };
@@ -110,9 +113,15 @@ export class Connect {
         u.queues.delete(d.id);
         continue;
       }
-      if (d.id !== except) out.push({ id: d.id, name: d.name, platform: d.platform, state: d.state, stateAt: d.stateAt });
+      if (d.id !== except) out.push({ id: d.id, name: d.name, platform: d.platform, state: d.state, stateAt: d.stateAt, ...(d.away ? { away: true } : {}) });
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** The ids of [uid]'s devices whose app is on screen (newer apps say so). */
+  onScreen(uid) {
+    const now = this.now();
+    return [...(this.users.get(uid)?.devices.values() || [])].filter((d) => d.front && now - d.seen < FRONT_MS).map((d) => d.id);
   }
 
   /** Queues [cmd] for device [target] of [uid]. False when it isn't online. */

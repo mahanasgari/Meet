@@ -22,7 +22,7 @@ export class FriendsNow {
     this.playing = new Map();
     /** uid -> invites not picked up yet */
     this.waiting = new Map();
-    /** uid -> rooms they were asked into and haven't answered */
+    /** uid -> Map<room, { by, at }> they were asked into and haven't answered */
     this.asked = new Map();
     this.inviting = new RateLimiter(30, 3_600_000);
     this.sameFriend = new RateLimiter(1, 30_000);
@@ -89,10 +89,10 @@ export class FriendsNow {
     list.push({ ...invite, by: from, at: now });
     this.waiting.set(to, list.slice(-5));
     if (invite.room) {
-      const rooms = this.asked.get(to) || new Set();
+      const rooms = this.asked.get(to) || new Map();
       rooms.delete(invite.room);
-      rooms.add(invite.room);
-      if (rooms.size > 20) rooms.delete(rooms.values().next().value);
+      rooms.set(invite.room, { by: from, at: now });
+      if (rooms.size > 20) rooms.delete(rooms.keys().next().value);
       this.asked.set(to, rooms);
     }
     return true;
@@ -106,6 +106,17 @@ export class FriendsNow {
     const list = this.waiting.get(uid)?.filter((i) => i.room !== room);
     if (list) this.waiting.set(uid, list);
     return true;
+  }
+
+  /** The rooms [uid] can still answer: [{ room, by, at, until }], whether an app picked them up or not. */
+  invitesOf(uid) {
+    const now = this.now();
+    return [...(this.asked.get(uid) || [])].filter(([, i]) => now - i.at < INVITE_MS).map(([room, i]) => ({ room, ...i, until: i.at + INVITE_MS }));
+  }
+
+  /** Who was asked into [room] and hasn't answered. */
+  askedInto(room) {
+    return [...this.asked].filter(([, rooms]) => rooms.has(room)).map(([uid]) => uid);
   }
 
   /** The invites waiting for [uid]; each is handed out once. */

@@ -38,6 +38,10 @@ globalThis.fetch = async (input, init) => {
     }
     return Response.json({ id_token: code });
   }
-  if (process.env.TEST_YTM && url.pathname === "/youtubei/v1/next") return new Response(process.env.TEST_YTM, { headers: { "content-type": "application/json" } });
+  // "{asked}" in it becomes the first four signs of the song asked about.
+  if (process.env.TEST_YTM && url.pathname === "/youtubei/v1/next") {
+    const asked = /"videoId":"([\w-]{4})/.exec(String(init?.body))?.[1] ?? "";
+    return new Response(process.env.TEST_YTM.replaceAll("{asked}", asked), { headers: { "content-type": "application/json" } });
+  }
   throw new Error(`offline: ${url.hostname}`);
 };

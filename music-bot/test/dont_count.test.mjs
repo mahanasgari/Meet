@@ -95,7 +95,9 @@ test("a play an older server reports with the mark is left out", async () => {
 let home;
 let mirror;
 const relayed = [];
-const NEXT = { q: Array.from({ length: 8 }, (_, i) => ({ playlistPanelVideoRenderer: { videoId: `upnext0000${i}` } })) };
+/** What comes after a song: eight others, named after it. */
+const upNext = (id) => Array.from({ length: 8 }, (_, i) => `${id.slice(0, 4)}next00${i}`);
+const NEXT = { q: Array.from({ length: 8 }, (_, i) => ({ playlistPanelVideoRenderer: { videoId: `{asked}next00${i}` } })) };
 before(async () => {
   home = await startServer({ env: { TEST_YTM: JSON.stringify(NEXT) } });
   const relay = await listen((req, res) => {
@@ -122,14 +124,23 @@ function queued() {
 }
 
 test("songs asked about with the mark don't join the archive's list", async () => {
-  const next = (videoId, headers) => home.call("POST", "/ytm/next", { context: { client: {} }, videoId }, { token: MASTER, headers });
-  assert.equal((await next(ID, MARK)).status, 200);
-  assert.equal((await home.call("POST", "/interest", { ids: [ID] }, { token: MASTER, headers: MARK })).status, 200);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.deepEqual(queued(), []);
-  assert.equal((await next(ID)).status, 200); // the same answer, kept: somebody else's question counts
-  for (let i = 0; i < 50 && !queued().length; i++) await new Promise((r) => setTimeout(r, 50));
-  assert.equal(queued().length, 8);
+  const next = async (videoId, headers) => assert.equal((await home.call("POST", "/ytm/next", { context: { client: {} }, videoId }, { token: MASTER, headers })).status, 200);
+  const interest = async (id, headers) => (await home.call("POST", "/interest", { ids: [id] }, { token: MASTER, headers })).body;
+  /** The songs join the list a moment after the answer, in more than one step: until exactly [ids] are there. */
+  const waitFor = async (ids) => {
+    const want = [...ids].sort();
+    for (const end = Date.now() + 30_000; Date.now() < end && queued().length < want.length;) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(queued(), want);
+  };
+  const other = "aqz-KE-bpKQ";
+  await next(ID, MARK);
+  assert.deepEqual(await interest(ID, MARK), { queued: 0 }); // answered when it is done
+  // Asked later without the mark, and there: what the first question had to add would be there too.
+  await next(other);
+  await waitFor(upNext(other));
+  await next(ID); // the same answer, kept: somebody else's question counts
+  await waitFor([...upNext(other), ...upNext(ID)]);
+  assert.deepEqual(await interest(ID), { queued: 1 });
 });
 
 test("a mirror passes the mark on with what it asks another server", async () => {

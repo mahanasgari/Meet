@@ -37,12 +37,14 @@ export class SignupStore {
    * runs once per new request. Past [dailyCap] new requests in a UTC day
    * they are still taken, but [onNew] stays quiet and [onCap](count) warns
    * once. [readOnly]: a mirror, which never makes or changes a request.
+   * [onApproved](request) runs once when a request got its account.
    */
-  constructor({ accounts, invites = null, backend = null, onNew = null, onCap = null, dailyCap = DAILY_SIGNUP_CAP, maxPending = MAX_PENDING, readOnly = false, now = Date.now }) {
+  constructor({ accounts, invites = null, backend = null, onNew = null, onCap = null, dailyCap = DAILY_SIGNUP_CAP, maxPending = MAX_PENDING, readOnly = false, onApproved = null, now = Date.now }) {
     this.accounts = accounts;
     this.maxPending = maxPending;
     this.readOnly = readOnly;
     this.onCap = onCap;
+    this.onApproved = onApproved;
     this.dailyCap = dailyCap;
     this.capAlertedOn = null;
     // A waiting sign-up's username is nobody else's meanwhile.
@@ -147,6 +149,12 @@ export class SignupStore {
     delete this.data[userKey(name)];
     const { recoveryCode, credentials } = this.accounts.newCredentials(password);
     return { ...this.#request(userKey(name), { username: name, name, byPassword: true, credentials }), recoveryCode };
+  }
+
+  /** The request with this id, or null. */
+  byRequest(id) {
+    const r = this.#byId(id);
+    return r && !this.#expired(r) ? publicRecord(r) : null;
   }
 
   /** Is a username sign-up under [username] waiting? */
@@ -297,6 +305,11 @@ export class SignupStore {
       if (r.byPassword) r.username = a.username;
       Object.assign(r, { status: "approved", uid: a.uid, decidedAt: new Date(this.now()).toISOString(), decidedBy: by });
       this.#save();
+      try {
+        this.onApproved?.(publicRecord(r));
+      } catch (e) {
+        console.error("[signups] approved:", e.message);
+      }
     }
     return publicRecord(r);
   }

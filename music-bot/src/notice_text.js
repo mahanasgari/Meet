@@ -42,6 +42,16 @@ const TEXTS = {
       return [`${fa(n)} آهنگ از دوستان`, `از ${shown.join("، ")}${more ? ` و ${fa(more)} نفر دیگر` : ""}`];
     },
   },
+  messages: {
+    en: ({ names }) => {
+      const { shown, more } = people(names);
+      return [names.length === 1 ? `${line(names[0], 40)} wrote to you` : "New messages from friends", names.length === 1 ? "Tap to read." : `From ${shown.join(", ")}${more ? ` and ${more} more` : ""}`];
+    },
+    fa: ({ names }) => {
+      const { shown, more } = people(names);
+      return [names.length === 1 ? `${line(names[0], 40)} برایتان پیام فرستاد` : "پیام‌های تازه از دوستان", names.length === 1 ? "برای خواندن بزنید." : `از ${shown.join("، ")}${more ? ` و ${fa(more)} نفر دیگر` : ""}`];
+    },
+  },
   friends: {
     en: ({ names }) => (names.length === 1 ? [`${line(names[0], 40)} wants to be your friend`, "Tap to answer."] : [`${names.length} friend requests`, "Tap to answer."]),
     fa: ({ names }) => (names.length === 1 ? [`${line(names[0], 40)} می‌خواهد با شما دوست شود`, "برای پاسخ بزنید."] : [`${fa(names.length)} درخواست دوستی`, "برای پاسخ بزنید."]),

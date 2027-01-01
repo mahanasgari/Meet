@@ -7,10 +7,11 @@ import { TOKEN_KEEP_MS } from "./signups.js";
 /**
  * [rooms](uid): open invites into rooms that are there and not closed to them,
  * [{ room, by, at, until }]. [friendsOn](uid) and [supportOn](uid): the switch
- * for that part reaches the account. [isBlocked](song): a removed song.
+ * for that part reaches the account. [messagesOn](uid, app): the same for
+ * written messages; app: { build, platform } of one device, or nothing. [isBlocked](song): a removed song.
  * [signedInSince](uid, at): somebody signed in to the account after [at].
  */
-export function pushSources({ accounts, friends = null, rooms = () => [], support = null, payments = null, signups = null, friendsOn = () => true, supportOn = () => true, isBlocked = () => false, signedInSince = () => false, now = Date.now }) {
+export function pushSources({ accounts, friends = null, rooms = () => [], support = null, payments = null, signups = null, friendsOn = () => true, messagesOn = () => false, supportOn = () => true, isBlocked = () => false, signedInSince = () => false, now = Date.now }) {
   const nameOf = (uid) => {
     const username = accounts.usernameOf(uid);
     return username && (accounts.profile(username)?.displayName || username);
@@ -31,6 +32,15 @@ export function pushSources({ accounts, friends = null, rooms = () => [], suppor
       const [last] = list;
       return { v: last.id, n: list.length, names: list.map((s) => s.name || s.user), song: { ...last.track, note: last.note } };
     },
+
+    /** Messages not read yet, without a word of them: { v, names, people: [{ uid, n }] }. */
+    messages(uid) {
+      if (!friends || !friendsOn(uid) || !messagesOn(uid)) return null;
+      const people = friends.talks.unseenFrom(uid).map((r) => ({ uid: r.from, n: r.n, v: r.last, name: nameOf(r.from) })).filter((r) => r.name);
+      return people.length ? { v: people[0].v, names: people.map((p) => p.name), people } : null;
+    },
+
+    messagesIn: (uid, { build, platform }) => messagesOn(uid, { build, platform }),
 
     /** The newest answer they haven't read. */
     support: (uid) => (support && supportOn(uid) && support.unreadFor(uid) > 0 ? support.lastReply(uid) : 0),

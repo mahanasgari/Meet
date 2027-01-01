@@ -2154,6 +2154,23 @@ export class Catalog {
     return !!this.#sql("SELECT 1 FROM lastfm_artists WHERE artist_id=?").get(artistId);
   }
 
+  /**
+   * The id of artist [name] of song [videoId]: the song's own artist of that
+   * name (or the one a joined name begins with), else the only artist called
+   * so. Null rather than a namesake.
+   */
+  artistIdOfSong(name, videoId) {
+    const wanted = String(name || "").trim().toLowerCase();
+    if (!wanted) return null;
+    const own = this.#sql(
+      "SELECT a.id, a.name FROM song_artists s JOIN artists a ON a.id = s.artist_id WHERE s.video_id = ? ORDER BY s.position LIMIT 10",
+    ).all(videoId).map((a) => ({ id: a.id, name: String(a.name || "").trim().toLowerCase() })).filter((a) => a.name);
+    const hit = own.find((a) => a.name === wanted) || own.find((a) => wanted.startsWith(a.name) && /^\s*(,|&|x\s|feat|ft\b|و\s|،)/.test(wanted.slice(a.name.length)));
+    if (hit) return hit.id;
+    const named = this.artistIdsByName(String(name).trim());
+    return named.length === 1 ? named[0] : null;
+  }
+
   /** Our artist ids by name (NOCASE index). */
   artistIdsByName(name) {
     return this.#sql("SELECT id FROM artists WHERE name = ? COLLATE NOCASE LIMIT 5").all(name).map((r) => r.id);

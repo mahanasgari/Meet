@@ -11,6 +11,8 @@
 
 const ONLINE_MS = 45_000; // a device that hasn't polled for this long is gone
 const MAX_WAIT_MS = 20_000;
+/** Waiting requests of one account; more than that, and the oldest is answered. */
+const MAX_WAITING = 60;
 const FRONT_MS = 30_000; // one long poll and a bit
 const MAX_QUEUED = 50;
 const MAX_QUEUED_CHARS = 1_000_000; // a whole queue moved to the device is one command
@@ -181,14 +183,16 @@ export class Connect {
 
   /**
    * Waits (up to [waitMs]) for a command for [deviceId] or a change among
-   * the devices, then answers { commands, devices }.
+   * the devices, then answers { commands, devices, key }. [mark](): something
+   * else to wait for, a word that changes with it; it is part of the key.
    */
-  async poll(uid, deviceId, { since = 0, waitMs = MAX_WAIT_MS, known = null } = {}) {
+  async poll(uid, deviceId, { since = 0, waitMs = MAX_WAIT_MS, known = null, mark = null } = {}) {
     const u = this.#user(uid);
+    const key = () => this.#devicesKey(uid, deviceId) + (mark ? `|${mark()}` : "");
     const ready = () => {
       const q = u.queues.get(deviceId) || [];
       if (q.some((c) => c.seq > since)) return true;
-      return known != null && known !== this.#devicesKey(uid, deviceId);
+      return known != null && known !== key();
     };
     if (!ready() && waitMs > 0) {
       await new Promise((resolve) => {
@@ -197,15 +201,24 @@ export class Connect {
           u.waiters.delete(check);
           resolve();
         };
+        // Too many wait: the one that waited longest is answered now.
+        if (u.waiters.size >= MAX_WAITING) [...u.waiters][0].end();
         const check = () => {
           if (ready()) done();
         };
         const timer = setTimeout(done, Math.min(waitMs, MAX_WAIT_MS));
         timer.unref?.();
+        check.end = done;
         u.waiters.add(check);
       });
     }
-    return { commands: this.take(uid, deviceId, since), devices: this.devices(uid, deviceId), key: this.#devicesKey(uid, deviceId) };
+    return { commands: this.take(uid, deviceId, since), devices: this.devices(uid, deviceId), key: key() };
+  }
+
+  /** What a [mark] of [uid]'s polls stands for may have changed: they look again. */
+  look(uid) {
+    const u = this.users.get(uid);
+    if (u) this.#wake(u);
   }
 
   /** Changes when a device comes, goes or its playing state changes. */

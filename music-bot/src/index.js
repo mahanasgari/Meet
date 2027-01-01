@@ -75,8 +75,11 @@ import { Rest } from "./rest.js";
 import { ChordStore } from "./chords.js";
 import { AccountStore } from "./accounts.js";
 import { Friends, renderFriendPage } from "./friends.js";
+import { Moderation, handleModeration } from "./moderation.js";
+import { Presence } from "./presence.js";
+import { handleTalkRoutes } from "./talk_routes.js";
 import { FriendsNow, renderRoomPage } from "./friends_now.js";
-import { monthsOf, topArtists } from "./friend_songs.js";
+import { monthsOf } from "./friend_songs.js";
 import { PlanGifts } from "./plan_gifts.js";
 import { AccountSafety, ownedSyncId } from "./account_safety.js";
 import { DeviceSessions, OLDER_ID, deviceDetails } from "./device_sessions.js";
@@ -1637,12 +1640,32 @@ const photosShown = (uid, asker) => {
   const { group } = accounts.access(uid);
   return group !== "everyone" || featureFlags.evaluate({ ...asker, uid, username: accounts.usernameOf(uid), group }).friends === true;
 };
+/** Is switch [key] on for this account? (Messages, reactions, online, the new Friends pages.) */
+const switchOn = (key, uid) => {
+  const username = uid && accounts ? accounts.usernameOf(uid) : null;
+  return Boolean(username) && featureFlags.onForAccount(key, { uid, username, group: accounts.access(uid).group });
+};
+/** What the red number of [uid] counts, and one word for each list behind it (Friends.marks). */
+const friendNews = (uid) => ({ waiting: friends.waiting(uid), songs: friends.songs.unseen(uid), marks: friends.marks(uid) });
+/** Does [work]; when it changed a list of the friends pages of [uid], an open app of theirs is asked to look. */
+const tellingFriend = (uid, work) => {
+  const open = uid && connect.listening(uid) && switchOn("friends_new_look", uid);
+  const before = open && JSON.stringify(friends.marks(uid));
+  const result = work();
+  if (open && JSON.stringify(friends.marks(uid)) !== before) {
+    connect.drop(uid, "friends", () => true);
+    connect.push(uid, "friends", {});
+  }
+  return result;
+};
 const friends = profilePhotos
   ? new Friends({
       file: joinPath(SHARES, "friends", "friends.db"),
       accounts,
       enabled: photosOn,
       photos: (uid) => (photosOn(uid) ? profilePhotos.list(uid) : null),
+      threads: (uid) => switchOn("direct_messages", uid),
+      on: (key, uid) => switchOn(key, uid),
       onNews: ({ uid, kind, from }) => {
         if (kind === "request") push?.happened(uid, "friends", { from });
         else if (kind === "accepted") push?.news(uid, "friends", "accepted", from);
@@ -1650,6 +1673,33 @@ const friends = profilePhotos
       },
     })
   : null;
+// Friends who have the app open now: in memory only.
+const presence = friends ? new Presence({ friends, look: (uid) => connect.look(uid) }) : null;
+if (friends) {
+  setInterval(() => presence.sweep(), 15_000).unref();
+  // Messages past their days: a few at a time, once a day.
+  setTimeout(() => void friends.talks.tidy(), 10 * 60_000).unref();
+  setInterval(() => void friends.talks.tidy(), 24 * 3600_000).unref();
+}
+/** What a friend's page is made of (friend_privacy.js), as [viewer]'s app knows it: covers and the artists' pictures for the new look only. */
+const friendSources = (viewer) => {
+  const look = switchOn("friends_new_look", viewer);
+  return {
+    playlists: (uid) => !look
+      ? publicPlaylists?.mine(uid) || []
+      : (publicPlaylists?.shown(uid) || []).map(({ songs, ...p }) => ({ ...p, covers: songs.filter((s) => !blocks.isTrack(s)).map((s) => s.id.slice(3)) })),
+    months: playHistory ? (uid, days) => Object.fromEntries(monthsOf(Date.now(), days).map((m) => [m, sharedDocs.get(HISTORY_COLL, `${uid}:${m}`)?.e || []])) : null,
+    now: (uid, since) => friendsNow.of(uid, since),
+    blocked: (track) => blocks.isTrack(track),
+    artistId: !look ? null : (name, song) => {
+      try {
+        return catalog?.artistIdOfSong(name, song) ?? null;
+      } catch {
+        return null; // a busy catalogue: the page comes without the picture
+      }
+    },
+  };
+};
 // Support chat (home only, own database): the app's threads and, with
 // SUPPORT_BOT_TOKEN, the public support bot's (docs/support.md).
 const support = HOME_URL
@@ -1685,6 +1735,7 @@ const safety = new AccountSafety({
   devices: deviceSessions,
   dataDir: SHARES,
   isMirror: Boolean(HOME_URL),
+  signedOut: (uid) => presence?.signedOut(uid),
   // uploads, publicPlaylists and playHistory are made further down.
   steps: [
     ["play history", (uid) => {
@@ -1697,6 +1748,7 @@ const safety = new AccountSafety({
     ["photos", (uid) => profilePhotos?.removeAll(uid)],
     ["friends", (uid) => friends?.removeAll(uid)],
     ["friends now", (uid) => friendsNow.removeAll(uid)],
+    ["online", (uid) => presence?.removeAll(uid)],
     ["push", (uid) => push?.removeAll(uid)],
     ["rooms", (uid) => {
       for (const s of jamSessions.values()) forgetInRoom(s, uid);
@@ -1931,6 +1983,7 @@ if (accounts && !HOME_URL) {
       stillIn: pushStillIn,
       sources: pushSources({
         accounts, friends, support, payments, signups, rooms: pushRooms, friendsOn: photosOn,
+        messagesOn: (uid, app = null) => app ? featureFlags.evaluate({ ...app, uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }).direct_messages === true : switchOn("direct_messages", uid),
         supportOn: (uid) => featureFlags.onForAccount("support_chat", { uid, username: accounts.usernameOf(uid), group: accounts.access(uid).group }),
         isBlocked: (song) => blocks.isTrack(song),
         signedInSince: (uid, at) => Boolean(deviceSessions?.list(uid).some((s) => Date.parse(s.firstSeen) + 1000 > at)),
@@ -2842,6 +2895,22 @@ function requireApiToken(req, res, { optional = false } = {}) {
 // the LEGAL_* values are set, see legal_pages.js).
 const legalVars = HOME_URL ? null : legalConfig();
 const contentReports = legalVars ? new ContentReports({ file: joinPath(SHARES, "legal", "reports.db") }) : null;
+// What the operator does with a report (/admin/api/reports*, moderation.js).
+const moderation = contentReports && accounts
+  ? new Moderation({
+      reports: contentReports, accounts, friends,
+      tell: (uid, line) => support?.notice(uid, accounts.usernameOf(uid), line),
+      changed: (uid) => {
+        connect.look(uid);
+        push?.read(uid);
+      },
+    })
+  : null;
+/** Keeps report [r] from inside the app; false: there are too many. The operator's chat is told that there is one, never what it says. */
+function keepReport(r, ip) {
+  if (contentReports.add(r, { ip }) === null) return false;
+  if (contentReports.alert()) notifyTelegram("🚩 Something was reported. Dashboard → Reports").catch(() => {});
+}
 
 /** Hosts that need yt-dlp (page URLs, not raw media files). */
 const EXTRACTOR_HOST_RE =
@@ -4415,8 +4484,32 @@ function afterSignOut(sub, session, id) {
   }[sub];
   if (!gone) return;
   friendsNow.signedOut(uid, gone);
+  presence?.signedOut(uid, gone);
   push?.signedOut(uid, gone, { renewed: sub === "devices/signout-others" });
   if (!sub.startsWith("devices/")) jamSignedOut(uid);
+}
+
+/** The newer routes of friends and their switches. */
+const FRIEND_ROUTES = { "friends/talk": "direct_messages", "friends/react": "song_reactions", "friends/writing": "online_status", "friends/privacy": "online_status", "friends/preview": "online_status" };
+
+/**
+ * Is /account/[sub] one of them, and on for who asks? Else it is not there at
+ * all. Who chose who sees what keeps that page also when its switch goes off.
+ */
+function friendRouteOn(req, sub) {
+  const key = friends && Object.hasOwn(FRIEND_ROUTES, sub) && FRIEND_ROUTES[sub];
+  if (!key) return false;
+  const got = extractBearerOrHeader(req);
+  const uid = optionalUser(req) || (got && serverCaller(serverAuth, got, req.headers["x-mp-user"])?.mpUser);
+  return switchOn(key, uid) || (["friends/privacy", "friends/preview"].includes(sub) && Boolean(uid && accounts.usernameOf(uid)) && friends.privacy.chosen(uid));
+}
+
+/** [uid] reports the words under song [id]. Throws not_found, too_many. */
+function reportWords(uid, id, ip) {
+  friends.songs.report(uid, id, ({ about, words }) => keepReport({
+    kind: "other", type: "message", target: `Words with a song from @${accounts.usernameOf(about)}`, details: `Reported:\n${words}`, name: `@${accounts.usernameOf(uid)}`, contact: "", confirm: true,
+    item: { k: "words", id, uid: about, show: { words } },
+  }, ip));
 }
 
 /** [uid] answered the invite into [room] ([device] says so, or they joined): it closes on their other devices. */
@@ -5254,6 +5347,13 @@ const server = http.createServer(async (req, res) => {
       }
       }
 
+    // Dashboard → Reports: the open ones, and what the operator does with them.
+    if (url.pathname === "/admin/api/reports" || url.pathname.startsWith("/admin/api/reports/")) {
+      if (!isMasterToken(req)) sendJson(res, 401, { error: "unauthorized" });
+      else await handleModeration({ req, res, url, moderation, readBody, sendJson });
+      return;
+    }
+
     if (url.pathname.startsWith("/admin/api/songs/")) {
       const done = await handleBlockedAdmin({ req, res, url, blocks: homeCatalog?.blocked, isAdmin: isMasterToken, sendJson, readBody });
       if (done) return;
@@ -5289,18 +5389,34 @@ const server = http.createServer(async (req, res) => {
       }
       const device = connect.hello(req.mpUser, { id: body.device, name: body.name, platform: body.platform, state: body.state, front: body.front });
       if (device && friends && photosOn(req.mpUser)) {
-        friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), share: body.friends === true && !notCounted(req), room: body.room, sid: req.mpSession?.sid });
+        friendsNow.report(req.mpUser, device.id, { state: cleanState(body.state), begunAgoMs: body.state?.begunAgoMs, share: body.friends === true && !notCounted(req), room: body.room, sid: req.mpSession?.sid });
         for (const invite of friendsNow.take(req.mpUser)) connect.push(req.mpUser, "invite", invite);
         for (const song of friends.songs.take(req.mpUser)) connect.push(req.mpUser, "song", song);
       }
+      // [here]: is the app on the screen now? Newer apps say so; they are told
+      // which friends are online and when their talks have something new.
+      // [open]: the friend whose talk is on the screen, for "writing...".
+      const here = device && friends && typeof body.here === "boolean" && photosOn(req.mpUser);
+      const showsOnline = here && switchOn("online_status", req.mpUser);
+      const news = here && switchOn("direct_messages", req.mpUser) ? () => friends.talks.mark(req.mpUser) : null;
+      const open = showsOnline && news && typeof body.open === "string" ? friends.friendUid(req.mpUser, body.open) : undefined;
+      const writing = () => Boolean(open) && presence.writing(req.mpUser, open);
+      const mark = news && (() => news() + (writing() ? ".w" : ""));
+      if (showsOnline) presence.report(req.mpUser, device.id, { front: body.here, sid: req.mpSession?.sid, open });
       let gone = false;
       req.on("close", () => (gone = true));
       const r = await connect.poll(req.mpUser, body.device, {
         since: Number(body.since) || 0,
         waitMs: Math.min(Number(body.wait) || 0, 20_000),
         known: typeof body.known === "string" ? body.known : null,
+        mark,
       });
-      if (!gone) sendJson(res, 200, r);
+      if (!gone) {
+        sendJson(res, 200, {
+          ...r, ...(news ? { talk: news() } : {}), ...(showsOnline ? { online: presence.of(req.mpUser) } : {}),
+          ...(open === undefined ? {} : { writing: writing() }),
+        });
+      }
       return;
     }
 
@@ -6178,7 +6294,7 @@ const server = http.createServer(async (req, res) => {
           // What Plus would give, so the app never states a number of its own.
           plusLimits: limitsOf(req.mpUser, { ...asker, plan: "plus" }),
           freeLimits: limitsOf(req.mpUser, { ...asker, plan: "free" }),
-          ...(username && photosShown(req.mpUser, asker) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser) } } : {}),
+          ...(username && photosShown(req.mpUser, asker) ? { photos: profilePhotos.list(req.mpUser), friends: { waiting: friends.waiting(req.mpUser), songs: friends.songs.unseen(req.mpUser), ...friends.talks.counts(req.mpUser), ...(friends.privacy.chosen(req.mpUser) ? { chosen: true } : {}) } } : {}),
           inviteRemaining: req.mpUser ? invites.remainingQuota(req.mpUser) : 0,
           // Only the switches that are on (?build=&platform= from the app).
           features: featureFlags.evaluate({
@@ -6193,7 +6309,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // The account's photo album (its friends see it too, with ?user=) and friends.
-      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "friends/now" || sub === "friends/invite" || sub === "friends/songs" || sub === "friends/person" || sub === "friends/show" || sub === "photo/report") {
+      if (sub === "photos" || sub === "photo" || sub === "friends" || sub === "friends/find" || sub === "friends/now" || sub === "friends/invite" || sub === "friends/songs" || sub === "friends/person" || sub === "friends/show" || sub === "photo/report" || friendRouteOn(req, sub)) {
         if (!requireApiToken(req, res)) return;
         const uid = req.mpUser;
         if (!uid || !accounts.usernameOf(uid)) {
@@ -6205,6 +6321,22 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         res.setHeader("Cache-Control", "private, no-store");
+        // For an app that reads only what changed (?news=1): the word of the list it gets.
+        const withNews = url.searchParams.get("news") === "1" && switchOn("friends_new_look", uid);
+        const markOf = (part) => (withNews ? { mark: friends.marks(uid)[part] } : {});
+        if (["friends/talk", "friends/react", "friends/writing"].includes(sub)) {
+          await handleTalkRoutes({
+            req, res, url, sub, uid, friends, presence, readBody, sendJson, open: photosOn,
+            flag: (tracks) => blocks.flag(tracks),
+            changed: (who) => connect.look(who),
+            reportSong: (u, id) => reportWords(u, id, clientIp(req)),
+            report: contentReports && ((r) => keepReport(r, clientIp(req))),
+            wrote: (to) => push?.happened(to, "messages", { from: uid }),
+            looked: (who) => push?.read(who),
+            send: (body) => sendPacked(req, res, body),
+          });
+          return;
+        }
         // Friends listening now, and asking one of them into a room.
         if (sub === "friends/now") {
           if (req.method !== "GET") {
@@ -6212,12 +6344,13 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           const list = [];
+          const sources = friendSources(uid);
           for (const id of friends.ids(uid)) {
-            const now = photosOn(id) && friendsNow.of(id);
+            const now = photosOn(id) && friends.privacy.playing(id, uid, sources);
             const username = now && accounts.usernameOf(id);
-            if (username) list.push({ username, ...now, track: blocks.flag([now.track])[0] });
+            if (username) list.push({ username, ...now });
           }
-          sendJson(res, 200, { friends: list });
+          sendJson(res, 200, { friends: list, ...(withNews ? { news: friendNews(uid) } : {}) });
           return;
         }
         if (sub === "friends/invite") {
@@ -6257,8 +6390,10 @@ const server = http.createServer(async (req, res) => {
         // Songs friends sent: the list, sending one, and "seen" / "remove".
         if (sub === "friends/songs") {
           const songs = friends.songs;
+          const talking = switchOn("direct_messages", uid);
           if (req.method === "POST") {
-            const body = (await readBody(req, 4_000).catch(() => null)) || {};
+            // 200 letters can be long: a joined emoji alone takes 25 bytes.
+            const body = (await readBody(req, talking ? 20_000 : 4_000).catch(() => null)) || {};
             if (body.action === "send") {
               const to = friends.friendUid(uid, body.user);
               if (!to || !photosOn(to)) {
@@ -6271,7 +6406,7 @@ const server = http.createServer(async (req, res) => {
               }
               let sent = false;
               try {
-                sent = songs.send(uid, to, body.song, body.note);
+                sent = songs.send(uid, to, body.song, body.note, talking ? { replyTo: body.reply_to, cid: body.cid } : {});
               } catch (e) {
                 const status = { bad_song: 400, too_many: 429 }[e.message];
                 if (!status) console.error("[friends] song", e);
@@ -6280,7 +6415,8 @@ const server = http.createServer(async (req, res) => {
               }
               // As with invites: now if an app waits, else at its next check-in.
               if (connect.listening(to)) for (const s of songs.take(to)) connect.push(to, "song", s);
-              if (sent) push?.happened(to, "songs", { from: uid });
+              for (const who of [uid, to]) connect.look(who);
+              if (sent && !songs.mutes(to).has(uid)) push?.happened(to, "songs", { from: uid });
               sendJson(res, 200, { ok: true });
               return;
             }
@@ -6290,14 +6426,38 @@ const server = http.createServer(async (req, res) => {
               sendJson(res, 400, { error: "bad_action" });
               return;
             }
+            connect.look(uid);
             push?.changed(uid);
           } else if (req.method !== "GET") {
             sendJson(res, 405, { error: "method" });
             return;
           }
+          // Reactions on what they sent, not looked at yet (the card "For you").
+          const news = switchOn("song_reactions", uid) ? { reactions: friends.talks.news(uid) } : {};
+          // The thread with one friend, or all threads in short.
+          if (req.method === "GET" && talking) {
+            const flagged = (l) => {
+              const tracks = blocks.flag(l.map((s) => s.track));
+              return l.map((s, i) => ({ ...s, track: tracks[i] }));
+            };
+            if (url.searchParams.has("with")) {
+              const other = friends.friendUid(uid, url.searchParams.get("with"));
+              if (!other || !photosOn(other)) {
+                sendJson(res, 404, { error: "not_found" });
+                return;
+              }
+              const talk = songs.thread(uid, other);
+              sendJson(res, 200, { talk: { ...talk, songs: flagged(talk.songs) } });
+              return;
+            }
+            if (url.searchParams.get("threads") === "1") {
+              sendJson(res, 200, { threads: songs.threadList(uid).map((t) => ({ ...t, songs: flagged(t.songs) })), ...news });
+              return;
+            }
+          }
           const list = songs.list(uid);
           const tracks = blocks.flag(list.map((s) => s.track));
-          sendJson(res, 200, { songs: list.map((s, i) => ({ ...s, track: tracks[i] })), unseen: songs.unseen(uid) });
+          sendJson(res, 200, { songs: list.map((s, i) => ({ ...s, track: tracks[i] })), unseen: songs.unseen(uid), ...markOf("songs"), ...news });
           return;
         }
         // What this account shows its friends.
@@ -6312,26 +6472,36 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         // A friend's page: what plays now, their top artists (null: not
-        // shown to friends) and public playlists.
+        // shown to friends) and public playlists, as they chose.
         if (sub === "friends/person") {
           const other = req.method === "GET" ? friends.friendUid(uid, url.searchParams.get("user")) : null;
           if (!other || !photosOn(other)) {
             sendJson(res, 404, { error: "not_found" });
             return;
           }
-          const now = friendsNow.of(other);
-          let artists = null;
-          if (playHistory && friends.songs.shows(other).artists) {
-            const t = Date.now();
-            const months = Object.fromEntries(monthsOf(t).map((m) => [m, sharedDocs.get(HISTORY_COLL, `${other}:${m}`)?.e || []]));
-            artists = topArtists(months, t);
-          }
-          sendJson(res, 200, {
-            username: accounts.usernameOf(other),
-            now: now && { ...now, track: blocks.flag([now.track])[0] },
-            artists,
-            playlists: (publicPlaylists?.mine(other) || []).filter((p) => !p.hidden).slice(0, 20),
-          });
+          sendJson(res, 200, { username: accounts.usernameOf(other), ...friends.privacy.page(other, uid, friendSources(uid)) });
+          return;
+        }
+        // Who sees what (see friend_privacy.js): the owner's own choices.
+        if (sub === "friends/privacy") {
+          if (req.method === "GET") sendJson(res, 200, friends.privacy.get(uid));
+          else if (req.method === "POST") {
+            const body = (await readBody(req, 40_000).catch(() => null)) || {};
+            try {
+              sendJson(res, 200, friends.privacy.change(uid, body));
+            } catch (e) {
+              if (e.message !== "too_many") console.error("[friends] privacy", e);
+              sendJson(res, e.message === "too_many" ? 429 : 500, { error: e.message === "too_many" ? "too_many" : "failed" });
+            }
+          } else sendJson(res, 405, { error: "method" });
+          return;
+        }
+        // "See what Sara sees": one's own things, as that friend gets them.
+        if (sub === "friends/preview") {
+          const other = req.method === "GET" ? friends.friendUid(uid, url.searchParams.get("user")) : null;
+          if (!other) sendJson(res, 404, { error: "not_found" });
+          else if (!friends.privacy.reading.hit(uid)) sendJson(res, 429, { error: "too_many" });
+          else sendJson(res, 200, { me: friends.card(uid, other), ...friends.privacy.page(uid, other, friendSources(uid)) });
           return;
         }
         if (sub === "friends" || sub === "friends/find") {
@@ -6340,12 +6510,13 @@ const server = http.createServer(async (req, res) => {
             if (req.method === "GET") {
               sendJson(res, 200, find
                 ? friends.find(uid, { user: url.searchParams.get("user"), code: url.searchParams.get("code") })
-                : friends.list(uid));
+                : { ...friends.list(uid), ...markOf("people") });
             } else if (req.method === "POST" && !find) {
               const body = await readBody(req, 2_000).catch(() => null);
-              const list = friends.act(uid, body && typeof body === "object" ? body : {});
+              const act = body && typeof body === "object" ? body : {};
+              const list = tellingFriend(friends.whom(act), () => friends.act(uid, act));
               if (body.action === "block") jamAfterBlock(uid);
-              sendJson(res, 200, list);
+              sendJson(res, 200, { ...list, ...markOf("people") });
             } else sendJson(res, 405, { error: "method" });
           } catch (e) {
             const code = String(e.message);
@@ -7037,7 +7208,7 @@ const server = http.createServer(async (req, res) => {
         ? Number(url.searchParams.get("days"))
         : 7;
       // The Support and Payments badges are never the cached copy.
-      sendJson(res, 200, { ...dashboardData(days), supportWaiting: support?.waiting() ?? 0, payWaiting: payments?.waiting() ?? 0 });
+      sendJson(res, 200, { ...dashboardData(days), supportWaiting: support?.waiting() ?? 0, payWaiting: payments?.waiting() ?? 0, reportsWaiting: contentReports?.things() ?? 0 });
       return;
     }
     if (req.method === "POST" && url.pathname === "/admin/api/alert-test") {

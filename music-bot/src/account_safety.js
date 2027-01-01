@@ -96,10 +96,11 @@ export function deleteFeedback(dir, uid) {
 export class AccountSafety {
   /**
    * [steps] extra per-user data to remove on deletion: [name, async (uid)].
-   * [isMirror]: only home signs out or deletes.
+   * [isMirror]: only home signs out or deletes. [signedOut](uid): they are
+   * out on every device now.
    */
-  constructor({ sessionKey, legacyKey, signingKey = null, verifyKey = null, legacyOff = false, accounts, invites, signups = null, revocations, devices = null, dataDir, steps = [], isMirror = false, log = console, now = Date.now }) {
-    Object.assign(this, { sessionKey, legacyKey, signingKey, verifyKey, legacyOff, accounts, invites, signups, revocations, devices, dataDir, steps, isMirror, log, now });
+  constructor({ sessionKey, legacyKey, signingKey = null, verifyKey = null, legacyOff = false, accounts, invites, signups = null, revocations, devices = null, dataDir, steps = [], isMirror = false, log = console, now = Date.now, signedOut = () => {} }) {
+    Object.assign(this, { sessionKey, legacyKey, signingKey, verifyKey, legacyOff, accounts, invites, signups, revocations, devices, dataDir, steps, isMirror, log, now, signedOut });
     this.limiter = new FailureLimiter({ now });
     this.googleLogins = new Map(); // sid -> when (ms): proof of a recent Google sign-in
   }
@@ -246,6 +247,7 @@ export class AccountSafety {
     this.revocations.logoutAll(uid);
     this.signups?.dropTokens(uid); // an approved poll token gives logins too
     this.devices?.removeAll(uid);
+    this.signedOut(uid);
   }
 
   /** Everything of [uid], and the uid stays blocked. False when a step failed (safe to run again). */

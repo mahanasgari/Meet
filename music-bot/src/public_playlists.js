@@ -29,6 +29,7 @@ export function parseTags(v) {
   const list = Array.isArray(v) ? v : String(v || "").split(",");
   return [...new Set(list.map((t) => String(t).trim().toLowerCase()).filter((t) => ALL_TAGS.has(t)))].slice(0, 5);
 }
+const COVERED = /^yt_[A-Za-z0-9_-]{11}$/;
 export const isPublicId = (id) => /^[A-Z2-9]{8}$/.test(String(id || ""));
 
 export class PublicPlaylists {
@@ -51,6 +52,12 @@ export class PublicPlaylists {
         playlist TEXT NOT NULL, uid TEXT NOT NULL, kind TEXT NOT NULL, day INTEGER NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (playlist, uid, kind, day));
       CREATE INDEX IF NOT EXISTS events_at ON events(at);
+      -- The first songs of a playlist, for the covers friends are shown, so its
+      -- whole list isn't read for them. Made from the list, so it has no key
+      -- that would put it among the synced tables. at: the playlist's
+      -- updated_at they were made from; after another change they are made again.
+      CREATE TABLE IF NOT EXISTS lately_covers (playlist TEXT NOT NULL, at INTEGER NOT NULL, songs TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS lately_covers_playlist ON lately_covers(playlist);
       CREATE TABLE IF NOT EXISTS reports (
         playlist TEXT NOT NULL, uid TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (playlist, uid));
@@ -136,6 +143,7 @@ export class PublicPlaylists {
         cover_json=?, updated_at=? WHERE id=?`)
         .run(ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, id);
       this.#setTags(id, chosen, { keepLegacy: true });
+      this.#keepCovers(id, list, now);
       return id;
     }
     const mine = this.db.prepare("SELECT COUNT(*) n FROM playlists WHERE owner=?").get(owner).n;
@@ -146,7 +154,25 @@ export class PublicPlaylists {
       cover_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
       .run(pid, owner, ownerName, title, desc, t, JSON.stringify(list), list.length, JSON.stringify(cover), now, now);
     this.#setTags(pid, chosen, { keepLegacy: true });
+    this.#keepCovers(pid, list, now);
     return pid;
+  }
+
+  /** Keeps the first four songs of [list] that have a cover beside playlist [id], changed [at]. */
+  #keepCovers(id, list, at) {
+    const songs = list
+      .filter((t) => COVERED.test(t.id))
+      .slice(0, 4)
+      .map((t) => ({ id: t.id, title: t.t, artist: t.a }));
+    this.db.prepare("INSERT OR REPLACE INTO lately_covers(playlist, at, songs) VALUES(?, ?, ?)").run(id, at, JSON.stringify(songs));
+    return songs;
+  }
+
+  /** The kept songs; a playlist from before they were kept, or changed since, is read once. */
+  #covers(id, kept) {
+    if (kept != null) return JSON.parse(kept);
+    const r = this.db.prepare("SELECT tracks_json, updated_at FROM playlists WHERE id=?").get(id);
+    return r ? this.#keepCovers(id, JSON.parse(r.tracks_json), r.updated_at) : [];
   }
 
   /** Owner (or [admin]) removes it for good. */
@@ -158,6 +184,7 @@ export class PublicPlaylists {
     this.db.prepare("DELETE FROM events WHERE playlist=?").run(id);
     this.db.prepare("DELETE FROM reports WHERE playlist=?").run(id);
     this.db.prepare("DELETE FROM playlist_tags WHERE playlist=?").run(id);
+    this.db.prepare("DELETE FROM lately_covers WHERE playlist=?").run(id);
     return true;
   }
 
@@ -329,6 +356,15 @@ export class PublicPlaylists {
   matchSet(key, m, now = Date.now()) {
     this.db.prepare("INSERT OR REPLACE INTO platform_matches(key, video_id, title, artist, d, at) VALUES(?,?,?,?,?,?)")
       .run(key, m?.videoId || null, m?.title || null, m?.artist || null, Number.isFinite(m?.d) ? m.d : null, now);
+  }
+
+  /** [owner]'s page for a friend: the visible playlists without their lists. */
+  shown(owner) {
+    return this.db.prepare(`SELECT p.id, p.name, p.description, p.tag, p.owner_name, p.count, p.cover_json, p.plays, p.saves,
+        p.created_at, p.updated_at, p.source, p.tags_json, c.songs AS kept FROM playlists p
+        LEFT JOIN lately_covers c ON c.playlist = p.id AND c.at = p.updated_at WHERE p.owner=? AND p.hidden=0 ORDER BY p.updated_at DESC LIMIT 20`)
+      .all(owner)
+      .map((r) => ({ ...this.#row(r), songs: this.#covers(r.id, r.kept) }));
   }
 
   /** [owner]'s playlists, hidden ones too. */

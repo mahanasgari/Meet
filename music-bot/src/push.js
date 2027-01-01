@@ -38,7 +38,9 @@ const GONE_WAIT_MS = 5_000;
 const MISSED_MS = 10 * MINUTE;
 const FLUSH_MS = 30_000;
 /** The same person rings once in this time; asking to be friends (again) once a day. */
-const SAME_PERSON_MS = { songs: MINUTE, friends: DAY, family: DAY };
+const SAME_PERSON_MS = { songs: MINUTE, messages: MINUTE, friends: DAY, family: DAY };
+/** A talk is read line by line: other devices hear of it once in this time. */
+const READ_MS = MINUTE;
 const TTL_S = 86_400;
 const COMPUTERS = new Set(["windows", "linux"]);
 const ENDS_SOON_MS = 3 * DAY;
@@ -46,7 +48,7 @@ const ENDS_EVERY_MS = 4 * HOUR;
 
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 const KEY = /^[A-Za-z0-9_-]{43}$/;
-const TAG = /^(songs|friends|accepted|support|plan|family|account|room:[a-z0-9]{8,40})$/;
+const TAG = /^(songs|messages|friends|accepted|support|plan|family|account|room:[a-z0-9]{8,40})$/;
 const isRoom = (tag) => tag.startsWith("room:");
 
 export class PushError extends Error {
@@ -326,6 +328,9 @@ export class Push {
     if (accepted.length) out.push({ tag: "accepted", v: accepted[0].id, kind: "friends", open: "n/friends", about: "accepted", data: { names: accepted.map((n) => n.name) } });
     const songs = s.songs(uid);
     if (songs) out.push({ tag: "songs", v: songs.v, kind: "songs", open: "n/songs", about: "songs", data: songs });
+    // With the switch of the songs: what friends send, in one talk.
+    const messages = s.messages(uid);
+    if (messages) out.push({ tag: "messages", v: messages.v, kind: "songs", open: "n/friends", about: "messages", data: messages });
     const answer = s.support(uid);
     if (answer) out.push({ tag: "support", v: answer, kind: "support", open: "n/support", about: "support", data: {} });
     for (const n of notes) {
@@ -337,6 +342,11 @@ export class Push {
     const family = s.family(uid);
     if (family) out.push({ tag: "family", v: family.at, kind: "plan", open: "n/plan", about: "family", data: family });
     return out;
+  }
+
+  /** Does this device want [n], and does its app know what it is about? */
+  #wants(row, n) {
+    return !row.off.includes(n.kind) && (n.tag !== "messages" || this.sources.messagesIn(row.uid, row));
   }
 
   /** The highest version per tag a device says it has shown. */
@@ -354,7 +364,7 @@ export class Push {
     const have = this.#have(body.have);
     const front = body.front === true;
     if (typeof body.woke === "string") this.#answered(row, body.woke, body.high);
-    let list = this.#waiting(row.uid).filter((n) => !row.off.includes(n.kind));
+    let list = this.#waiting(row.uid).filter((n) => this.#wants(row, n));
     if (front) {
       let seen = 0;
       for (const n of list) {
@@ -363,7 +373,7 @@ export class Push {
         seen += this.#sql("UPDATE notes SET seen = 1 WHERE uid = ? AND kind = ? AND id <= ? AND seen = 0").run(row.uid, kind, n.v).changes;
       }
       if (seen) {
-        list = this.#waiting(row.uid).filter((n) => !row.off.includes(n.kind));
+        list = this.#waiting(row.uid).filter((n) => this.#wants(row, n));
         this.changed(row.uid);
       }
     }
@@ -429,15 +439,19 @@ export class Push {
       if (!n) return;
       const now = this.now();
       const id = `${uid}\n${tag}`;
+      const talk = tag === "messages";
+      // The first one after they read the others is news at once.
+      if (talk && n.data.people.find((p) => p.uid === from)?.n === 1) this.people.delete(`${id}\n${from}`);
       const before = this.rings.get(id);
       const again = Boolean(from && SAME_PERSON_MS[tag] && !this.#firstFrom(`${id}\n${from}`, SAME_PERSON_MS[tag]));
+      if (again && talk) return; // they write on: it was told, without a number
       // A sound somebody still has to make isn't lost to the next, quiet one.
       const owed = Boolean(before && !before.quiet && !before.done);
       const keep = again && owed && tag !== "songs";
       if (keep) before.v = n.v;
       else this.rings.set(id, { v: n.v, key: undefined, quiet: again && !owed, done: false, tried: [], at: now });
       const front = this.#onScreen(uid, rows);
-      this.#tell(uid);
+      if (!talk || !front.size) this.#tell(uid); // an open app hears of messages by itself
       if (again && tag !== "songs") return; // asked, took it back, asked again: no new wake-up
       if (!front.size) this.#decide(uid, tag);
       else if (!this.jobs.has(`later\n${id}`)) this.jobs.at(now + (isRoom(tag) ? ROOM_WAIT_MS : NEWS_WAIT_MS), `later\n${id}`, () => this.#decide(uid, tag));
@@ -464,6 +478,23 @@ export class Push {
         const there = new Set(this.#waiting(uid).map((n) => n.tag));
         for (const r of this.#rows(uid)) if (r.type === "fcm" && Object.keys(r.shown).some((t) => !there.has(t))) this.#wake(r, { gone: true });
       });
+    });
+  }
+
+  /** They read, muted or lost some of what friends sent; as [changed], but not at every line. */
+  read(uid) {
+    this.#safely(() => {
+      const shown = () => this.#rows(uid).some((r) => r.shown.messages || r.shown.songs);
+      if (this.jobs.has(`read\n${uid}`) || !shown()) return;
+      const id = `${uid}\nread`;
+      const due = Math.max(this.now(), (this.people.get(id) ?? -Infinity) + READ_MS);
+      const go = () => {
+        if (!shown()) return;
+        this.people.set(id, this.now());
+        this.changed(uid);
+      };
+      if (due <= this.now()) go();
+      else this.jobs.at(due, `read\n${uid}`, go);
     });
   }
 
@@ -509,7 +540,7 @@ export class Push {
     const running = new Set(uid.startsWith("s:") ? [] : this.connect.devices(uid).map((d) => d.id));
     const turn = (r) => (COMPUTERS.has(r.platform) ? 2 : 0) + (front.has(r.key) ? 1 : 0);
     return rows
-      .filter((r) => r.allowed && !r.off.includes(n.kind) && ((this.#reach(r) && (isRoom(n.tag) || !this.#stuck(r.key))) || running.has(r.device)))
+      .filter((r) => r.allowed && this.#wants(r, n) && ((this.#reach(r) && (isRoom(n.tag) || !this.#stuck(r.key))) || running.has(r.device)))
       .sort((a, b) => turn(a) - turn(b) || b.used - a.used);
   }
 
@@ -606,7 +637,7 @@ export class Push {
     const row = this.#byKey(key);
     if (!row || row.address !== address || !this.stillIn(row) || !this.on(row.uid)) return null;
     const now = this.now();
-    const list = this.#waiting(row.uid).filter((n) => !row.off.includes(n.kind));
+    const list = this.#waiting(row.uid).filter((n) => this.#wants(row, n));
     const news = row.allowed ? list.filter((n) => job.tags.has(n.tag) && (job.tags.get(n.tag) || !(row.shown[n.tag] >= n.v))) : [];
     const high = news.length > 0;
     if (!high) {

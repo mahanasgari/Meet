@@ -344,6 +344,21 @@ test("half an emoji in the list never goes out; the sixth part is left out, not 
   assert.doesNotMatch(t.last().text, /don't see it yet/);
 });
 
+test("the nearest day stands first; no day and a day that is over at the end", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.press("pl:v:b:2.2");
+  await t.show("2.1");
+  await t.show("2.2");
+  const names = () => t.file().items.map((x) => x.name);
+  assert.deepEqual(names(), ["Alpha", "Beta <b>"]);
+  await t.press("pl:t:2.2:2026-12-31");
+  assert.deepEqual(names(), ["Beta <b>", "Alpha"]);
+  t.clock.now = Date.parse("2027-02-01T09:00:00Z");
+  t.plan.publish();
+  assert.deepEqual(names(), ["Alpha", "Beta <b>"]);
+});
+
 test("five are shown already: a later version gets no yes", async () => {
   const many = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, name: `Part ${i}`, text: "x", state: "ready" }));
   const t = shop(many);

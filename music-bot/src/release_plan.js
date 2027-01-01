@@ -142,6 +142,10 @@ export class ReleasePlan {
       const list = v === more ? today : (shown || []).filter((w) => today.some((x) => x.id === w.id));
       for (const w of list) all.push({ v, w, date });
     }
+    // The nearest day first; no day or a day that is over ("Soon") at the end.
+    const today = tehranDay(this.now());
+    const key = (x) => (x.date && x.date >= today ? x.date : "9999");
+    all.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
     const seen = all.slice(0, MAX_SHOWN);
     return {
       items: seen.map(({ w, date }) => ({ name: w.name, text: w.text, ...(w.art ? { art: w.art } : {}), ...(date ? { day: date } : {}) })),

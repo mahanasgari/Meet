@@ -418,3 +418,27 @@ test("a version with nothing to show offers no yes; only the admin can show", as
   await t.press(buttons(t.last())[0].callback_data, {}, 8);
   assert.equal(t.file(), null);
 });
+
+test("art: only a word of the list, shown in the preview; a new one waits for a yes", async () => {
+  const parts = (bell) => [
+    { id: "a", name: "Alpha", text: "OWNER-A", say: "Line A.", art: bell, state: "ready" },
+    { id: "b", name: "Beta", text: "OWNER-B", art: "rocket", state: "ready" },
+    { id: "c", name: "Gamma", text: "OWNER-C", art: "<b>x</b>", state: "ready" },
+    { id: "d", name: "Delta", text: "OWNER-D", art: ["bell"], state: "ready" },
+  ];
+  const t = shop(parts("bell"));
+  for (const id of ["a", "b", "c", "d"]) await t.press(`pl:v:${id}:2.1`);
+  await t.press("pl:sp:2.1");
+  assert.match(plain(t.last().text), /Alpha · picture: bell\nLine A\.\nBeta\nGamma\nDelta\n/);
+  await t.show("2.1");
+  assert.deepEqual(t.file().items, [{ name: "Alpha", text: "Line A.", art: "bell" }, { name: "Beta", text: "" }, { name: "Gamma", text: "" }, { name: "Delta", text: "" }]);
+  assert.equal(t.plan.answers.versions["2.1"].shown[0].art, "bell");
+
+  writeFileSync(join(t.at, "items.json"), JSON.stringify({ items: parts("gift") }));
+  t.plan.publish();
+  assert.equal(t.file().items[0].art, "bell");
+  await t.press("pl:d:2.1");
+  assert.match(t.last().text, /people don't see it yet: Alpha\./);
+  await t.show("2.1");
+  assert.equal(t.file().items[0].art, "gift");
+});

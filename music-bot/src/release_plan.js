@@ -8,8 +8,8 @@
 //
 // A version can be shown to people: its parts then stand in [out]
 // (app/next.json, public), which the app reads for "Coming next". Only a
-// part's name, its `say` line and the version's day ever go in there, in the
-// words that were read and agreed to: `shown` keeps them. What is added or
+// part's name, its `say` line, its `art` word and the version's day ever go
+// in there, in the words that were read and agreed to: `shown` keeps them. What is added or
 // reworded later waits for a new yes.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
@@ -27,6 +27,8 @@ const MAX_NAMES = 60; // parts named in one version's message
 const MAX_SHOWN = 5; // parts people see
 const NAME_LEN = 60;
 const SAY_LEN = 90;
+// The drawings the app has; any other word stays here and it shows its own.
+export const ARTS = ["bell", "play", "chat", "friends", "mic", "party", "game", "story", "gift", "letter", "posts"];
 
 export const STATES = {
   ready: ["✅", "Finished"],
@@ -142,7 +144,7 @@ export class ReleasePlan {
     }
     const seen = all.slice(0, MAX_SHOWN);
     return {
-      items: seen.map(({ w, date }) => ({ name: w.name, text: w.text, ...(date ? { day: date } : {}) })),
+      items: seen.map(({ w, date }) => ({ name: w.name, text: w.text, ...(w.art ? { art: w.art } : {}), ...(date ? { day: date } : {}) })),
       left: all.slice(MAX_SHOWN).map((x) => x.w.name),
       own: seen.filter((x) => x.v === more).map((x) => x.w),
     };
@@ -152,7 +154,7 @@ export class ReleasePlan {
   #words(v, items) {
     return items
       .filter((x) => this.answers.items[x.id]?.version === v && !this.answers.items[x.id].skip && x.state !== "live")
-      .map((x) => ({ id: x.id, name: plain(x.name, NAME_LEN), text: plain(x.say, SAY_LEN) }))
+      .map((x) => ({ id: x.id, name: plain(x.name, NAME_LEN), text: plain(x.say, SAY_LEN), ...(ARTS.includes(x.art) ? { art: x.art } : {}) }))
       .filter((w) => w.name);
   }
 
@@ -161,7 +163,7 @@ export class ReleasePlan {
     const { shown } = this.answers.versions[v];
     if (!shown) return [];
     return this.forPeople(this.items(), v).own
-      .filter((w) => !shown.some((o) => o.id === w.id && o.name === w.name && o.text === w.text))
+      .filter((w) => !shown.some((o) => o.id === w.id && o.name === w.name && o.text === w.text && o.art === w.art))
       .map((w) => w.name);
   }
 
@@ -209,7 +211,7 @@ export class ReleasePlan {
       const w = when(x.day);
       if (w !== last) lines.push(`\n<i>${w}</i>`);
       last = w;
-      lines.push(`<b>${escHtml(x.name)}</b>${x.text ? `\n${escHtml(x.text)}` : ""}`);
+      lines.push(`<b>${escHtml(x.name)}</b>${x.art ? ` · picture: ${x.art}` : ""}${x.text ? `\n${escHtml(x.text)}` : ""}`);
     }
     const text = list.own.length
       ? [`People will read this in the app:`, ``, `<b>Coming next</b>`, ...lines, ``, `<i>Plans can change.</i>`, ...this.#leftOut(list.left)].join("\n")

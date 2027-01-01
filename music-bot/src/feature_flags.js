@@ -32,6 +32,7 @@ export const KNOWN_FLAGS = {
   upsell: "A short Plus sheet when a Free user reaches a limit (at most one a day)",
   signup_queue: "Username sign-up without an invite code waits for approval (registration mode Approval). People signing up have no account: only audience Everyone at 100% reaches them",
   free_limits: "Plan limits: offline songs, uploads, Listen Together guests, skips an hour, all-time stats (numbers: PLAN_LIMITS in app_channels.js). Off = nothing is limited",
+  push: "Real notifications: songs, friend requests, room invites, support and plan news reach a closed app (docs/push.md)",
   friends: "Friends, sending songs to them and the photo album, for accounts outside Beta and Team (those always have them)",
   hold_seek: "Holding Next or Back in the big player moves inside the song",
   search_history: "Past searches on the search page, kept on the device only",

@@ -48,6 +48,7 @@ export class FriendSongs {
         (SELECT sender FROM songs WHERE target = ? GROUP BY sender ORDER BY COUNT(*) DESC, MIN(id) LIMIT 1))`),
       list: p(`SELECT s.* ${from} ORDER BY s.id DESC LIMIT ${MAX_KEPT}`),
       unseen: p(`SELECT COUNT(*) AS n ${from} AND s.seen = 0`),
+      unseenList: p(`SELECT s.* ${from} AND s.seen = 0 ORDER BY s.id DESC LIMIT ${MAX_KEPT}`),
       untold: p(`SELECT s.* ${from} AND s.told = 0 ORDER BY s.id`),
       told: p("UPDATE songs SET told = 1 WHERE target = ? AND told = 0"),
       see: p("UPDATE songs SET seen = 1, told = 1 WHERE target = ? AND id <= ? AND seen = 0"),
@@ -95,6 +96,11 @@ export class FriendSongs {
 
   unseen(uid) {
     return this.q.unseen.get(uid).n;
+  }
+
+  /** The songs [uid] hasn't looked at, newest first. */
+  unseenList(uid) {
+    return this.q.unseenList.all(uid).map((r) => this.#shown(r)).filter(Boolean);
   }
 
   /** Songs no app of [uid] was told about yet; each is handed out once. */

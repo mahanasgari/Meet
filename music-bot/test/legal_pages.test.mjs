@@ -200,3 +200,11 @@ test("a mirror keeps the page's Content-Security-Policy", async () => {
   });
   assert.equal(headers["content-security-policy"], "default-src 'none'");
 });
+
+test("push services are named only once notifications are on for everyone (docs/push.md, last step)", () => {
+  const pages = ["../src/legal/privacy.en.md", "../src/legal/privacy.fa.md", "../../deploy/iran-front/legal/privacy.html"];
+  for (const p of pages) assert.doesNotMatch(readFileSync(new URL(p, import.meta.url), "utf8"), /push service|Mozilla|موزیلا/, p);
+  const step = readFileSync(new URL("../docs/push.md", import.meta.url), "utf8");
+  assert.match(step, /push service\. It gets a technical address/);
+  assert.match(step, /موزیلا/);
+});

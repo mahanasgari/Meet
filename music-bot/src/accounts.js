@@ -138,8 +138,15 @@ export class AccountStore {
   }
 
   usernameOf(uid) {
-    return Object.keys(this.data.users).find((n) => this.data.users[n].uid === uid) || null;
+    // The name found last time, if it is still theirs (asked for on most requests).
+    const last = this.#names.get(uid);
+    if (last && this.data.users[last]?.uid === uid) return last;
+    const name = Object.keys(this.data.users).find((n) => this.data.users[n].uid === uid) || null;
+    if (name) this.#names.set(uid, name);
+    else this.#names.delete(uid);
+    return name;
   }
+  #names = new Map(); // uid -> username
 
   /** An account's old usernames that still lead to it ({ name, until }). */
   #liveAliases(u, now = this.now()) {

@@ -45,6 +45,7 @@ export class Support {
    * [onUserMessage](thread, message): tell the admin (never awaited).
    * [sendToChat](chat, text): deliver a reply to a support bot chat.
    * [planOf](uid): their plan's id; people with a plan are answered first.
+   * [onReply](uid): support answered in the app; [onRead](uid): they read it.
    */
   constructor({
     file,
@@ -56,8 +57,10 @@ export class Support {
     onUserMessage = null,
     sendToChat = null,
     planOf = null,
+    onReply = null,
+    onRead = null,
   }) {
-    Object.assign(this, { now, perHour, newBotThreads, botPerDay, attachmentBytes, onUserMessage, sendToChat, planOf });
+    Object.assign(this, { now, perHour, newBotThreads, botPerDay, attachmentBytes, onUserMessage, sendToChat, planOf, onReply, onRead });
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     // One file at rest (no WAL): the nightly backup copies the folder as it is.
@@ -243,6 +246,7 @@ export class Support {
       now,
       thread.id,
     );
+    if (thread.uid) this.onReply?.(thread.uid);
     return { thread: this.byId(thread.id), message: this.#messages(thread.id, id - 1, 1)[0] };
   }
 
@@ -251,12 +255,20 @@ export class Support {
     const row = this.#get("SELECT * FROM threads WHERE uid = ?", uid);
     if (!row) return { messages: [], unread: 0, blocked: false };
     const messages = this.#messages(row.id, Number(after) || 0);
-    if (read && row.unread_user) this.#run("UPDATE threads SET unread_user = 0 WHERE id = ?", row.id);
+    if (read && row.unread_user) {
+      this.#run("UPDATE threads SET unread_user = 0 WHERE id = ?", row.id);
+      this.onRead?.(uid);
+    }
     return { messages, unread: read ? 0 : row.unread_user, blocked: Boolean(row.blocked) };
   }
 
   unreadFor(uid) {
     return this.#get("SELECT unread_user AS n FROM threads WHERE uid = ?", uid)?.n ?? 0;
+  }
+
+  /** The id of support's newest message to [uid], or 0. */
+  lastReply(uid) {
+    return this.#get("SELECT max(m.id) AS id FROM messages m JOIN threads t ON t.id = m.thread WHERE t.uid = ? AND m.admin = 1", uid)?.id ?? 0;
   }
 
   /** Threads for the dashboard: waiting ones first (Plus before Free), then newest. */

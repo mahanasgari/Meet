@@ -24,9 +24,11 @@ export class Friends {
   /**
    * [accounts]: the AccountStore. [enabled](uid): the feature is open to that
    * account. [photos](uid): its album ({ main, mainAt, items }) or null.
+   * [onNews]({ uid, kind, from }): for [uid] there is a "request" or an
+   * "accepted" one, or something of theirs "changed" (went away).
    */
-  constructor({ file, accounts, enabled = () => true, photos = () => null, now = Date.now, lookups = 60 }) {
-    Object.assign(this, { accounts, enabled, photos, now });
+  constructor({ file, accounts, enabled = () => true, photos = () => null, now = Date.now, lookups = 60, onNews = null }) {
+    Object.assign(this, { accounts, enabled, photos, now, onNews });
     this.lookups = new RateLimiter(lookups, 3_600_000);
     this.reporting = new RateLimiter(20, 86_400_000);
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
@@ -158,6 +160,11 @@ export class Friends {
     return this.#waiting(uid).length;
   }
 
+  /** The same requests, newest first: [{ id (their uid), at }]. */
+  requestsFor(uid) {
+    return this.#waiting(uid);
+  }
+
   link(uid) {
     return this.#get("SELECT code FROM links WHERE uid = ?", uid)?.code || this.#newLink(uid);
   }
@@ -284,8 +291,31 @@ export class Friends {
     const other = action === "request" ? this.#lookUp(uid, { user, code }) : this.#uidOf(user);
     if (!other) throw new Error("not_found");
     if (other === uid) throw new Error("yourself");
+    const was = this.onNews && this.#between(uid, other);
     this.#together(() => this[`_${action}`](uid, other));
+    if (was) this.#tellNews(uid, other, was, this.#between(uid, other));
     return this.list(uid);
+  }
+
+  /** What each of the two sees of the other now (a blocked request is seen by nobody). */
+  #between(uid, other) {
+    const asks = (a, b) => Boolean(this.#get("SELECT 1 FROM requests WHERE sender = ? AND target = ? AND state = 'pending'", a, b)) && !this.#blocks(b, a);
+    return { friends: this.are(uid, other), asked: asks(uid, other), asking: asks(other, uid) };
+  }
+
+  /** [uid] did something: only what [other] can see of it is news to them (never a decline or a block). */
+  #tellNews(uid, other, was, is) {
+    const tell = (to, kind, from) => {
+      try {
+        this.onNews({ uid: to, kind, from });
+      } catch (e) {
+        console.error("[friends] news:", e.message);
+      }
+    };
+    if (was.friends !== is.friends || was.asking !== is.asking) tell(uid, "changed", other);
+    if ((was.friends && !is.friends) || (was.asked && !is.asked)) tell(other, "changed", uid);
+    if (!was.friends && is.friends) tell(other, "accepted", uid);
+    if (!was.asked && is.asked) tell(other, "request", uid);
   }
 
   #befriend(a, b) {

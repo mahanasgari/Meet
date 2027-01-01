@@ -8,7 +8,9 @@
 //
 // A version can be shown to people: its parts then stand in [out]
 // (app/next.json, public), which the app reads for "Coming next". Only a
-// part's name, its `say` line and the version's day ever go in there.
+// part's name, its `say` line and the version's day ever go in there, in the
+// words that were read and agreed to: `shown` keeps them. What is added or
+// reworded later waits for a new yes.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { createHash } from "node:crypto";
@@ -122,20 +124,41 @@ export class ReleasePlan {
 
   // --- What people see ---
 
-  /** What the shown versions (and [more]) say, in order; [left] are the ones over the limit. */
+  /**
+   * What the shown versions say, in order, and [more] in today's words;
+   * [left] are the ones over the limit, [own] what [more] gets in.
+   */
   forPeople(items = this.items(), more = null) {
     const all = [];
     for (const v of this.versions()) {
       const { shown, date } = this.answers.versions[v];
-      if (!shown && v !== more) continue;
-      for (const x of items) {
-        const a = this.answers.items[x.id];
-        if (a?.version !== v || a.skip || x.state === "live") continue;
-        const name = plain(x.name, NAME_LEN);
-        if (name) all.push({ name, text: plain(x.say, SAY_LEN), ...(date ? { day: date } : {}) });
-      }
+      const today = this.#words(v, items);
+      const list = v === more ? today : (shown || []).filter((w) => today.some((x) => x.id === w.id));
+      for (const w of list) all.push({ v, w, date });
     }
-    return { items: all.slice(0, MAX_SHOWN), left: all.slice(MAX_SHOWN).map((x) => x.name) };
+    const seen = all.slice(0, MAX_SHOWN);
+    return {
+      items: seen.map(({ w, date }) => ({ name: w.name, text: w.text, ...(date ? { day: date } : {}) })),
+      left: all.slice(MAX_SHOWN).map((x) => x.w.name),
+      own: seen.filter((x) => x.v === more).map((x) => x.w),
+    };
+  }
+
+  /** What the parts of version [v] say today. */
+  #words(v, items) {
+    return items
+      .filter((x) => this.answers.items[x.id]?.version === v && !this.answers.items[x.id].skip && x.state !== "live")
+      .map((x) => ({ id: x.id, name: plain(x.name, NAME_LEN), text: plain(x.say, SAY_LEN) }))
+      .filter((w) => w.name);
+  }
+
+  /** Parts of a shown version that people don't see yet, or in older words. */
+  #waiting(v) {
+    const { shown } = this.answers.versions[v];
+    if (!shown) return [];
+    return this.#words(v, this.items())
+      .filter((w) => !shown.some((o) => o.id === w.id && o.name === w.name && o.text === w.text))
+      .map((w) => w.name);
   }
 
   /**
@@ -171,7 +194,7 @@ export class ReleasePlan {
   #preview(v) {
     const items = this.items();
     const list = this.forPeople(items, v);
-    const own = this.inVersion(v).filter((x) => x.state !== "live");
+    const any = this.#words(v, items).length > 0;
     // Digits: the bot lets only those into a button's last part.
     const mark = String(createHash("sha256").update(JSON.stringify(list)).digest().readUInt32BE(0));
     const today = tehranDay(this.now());
@@ -184,11 +207,13 @@ export class ReleasePlan {
       last = w;
       lines.push(`<b>${escHtml(x.name)}</b>${x.text ? `\n${escHtml(x.text)}` : ""}`);
     }
-    const text = own.length
+    const text = list.own.length
       ? [`People will read this in the app:`, ``, `<b>Coming next</b>`, ...lines, ``, `<i>Plans can change.</i>`, ...this.#leftOut(list.left)].join("\n")
-      : `Version ${v} has nothing to show yet.`;
-    const yes = own.length ? [button("Yes, show this", "sy", v, mark)] : [];
-    return { text, mark, extra: keys([[...yes, button("◀ Back", "d", v)]]) };
+      : any
+        ? `People see ${MAX_SHOWN} parts already. Hide another version first.`
+        : `Version ${v} has nothing to show yet.`;
+    const yes = list.own.length ? [button("Yes, show this", "sy", v, mark)] : [];
+    return { text, mark, own: list.own, extra: keys([[...yes, button("◀ Back", "d", v)]]) };
   }
 
   #leftOut(left) {
@@ -317,6 +342,7 @@ export class ReleasePlan {
   versionMessage(v) {
     const { date, shown } = this.answers.versions[v];
     const parts = this.inVersion(v);
+    const waiting = this.#waiting(v);
     const text = [
       `🚀 <b>Version ${v}</b>`,
       date ? `Planned for ${showDay(date, true)}` : "No day yet",
@@ -325,6 +351,7 @@ export class ReleasePlan {
         : "Nothing in it yet",
       ...(parts.some((x) => x.state !== "ready" && x.state !== "live") ? ["<i>Not everything in it is finished.</i>"] : []),
       ...(shown ? ["📣 People see this version in the app.", ...this.#leftOut(this.forPeople().left)] : []),
+      ...(waiting.length ? [`⏳ New or changed, people don't see it yet: ${waiting.slice(0, 10).map(escHtml).join(", ")}${waiting.length > 10 ? ` and ${waiting.length - 10} more` : ""}.`] : []),
     ].join("\n\n");
     // The next six Thursdays: the evening before the weekend.
     const today = Date.parse(`${tehranDay(this.now())}T00:00:00Z`);
@@ -335,6 +362,7 @@ export class ReleasePlan {
       extra: keys([
         ...rows(days.map((d) => button(d === date ? `• ${showDay(d)}` : showDay(d), "t", v, d)), 3),
         [button("Another day", "od", v), button("No day", "t", v, "0")],
+        ...(this.out && waiting.length ? [[button("📣 Show the new ones too", "sp", v)]] : []),
         ...(this.out ? [[shown ? button("🙈 Hide from people", "sh", v) : button("📣 Show people", "sp", v)]] : []),
         [button("🗑 Remove the version", "r", v), button("◀ Versions", "vs")],
       ]),
@@ -445,23 +473,26 @@ export class ReleasePlan {
           await say("It changed. Read it again.");
           return show(now);
         }
-        v.shown = true;
+        const before = v.shown;
+        v.shown = now.own;
         this.#save();
         if (this.publish()) await say("People can see it now");
         else {
-          delete v.shown;
+          if (before) v.shown = before;
+          else delete v.shown;
           this.#save();
-          await say("Could not save it. Nothing is shown.");
+          await say("Could not save it. Nothing changed.");
         }
         return show(this.versionMessage(a));
       }
       if (act === "sh") {
+        const before = v.shown;
         delete v.shown;
         this.#save();
         const done = this.publish({ hiding: true });
         // Not written: the button stays "Hide".
-        if (!done) {
-          v.shown = true;
+        if (!done && before) {
+          v.shown = before;
           this.#save();
         }
         await say(done ? "Hidden" : "Could not save it. Try again.");

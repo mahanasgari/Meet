@@ -276,8 +276,14 @@ test("a shown version keeps the file up to date by itself", async () => {
   await t.press("pl:v:a:2.1");
   await t.show("2.1");
   const names = () => t.file().items.map((x) => x.name);
-  await t.press("pl:v:b:2.1"); // a part added
+  await t.press("pl:v:b:2.1"); // a part added: it waits for a new yes
+  assert.deepEqual(names(), ["Alpha"]);
+  await t.press("pl:d:2.1");
+  assert.match(t.last().text, /people don't see it yet: Beta &lt;b&gt;\./);
+  assert.ok(buttons(t.last()).some((b) => b.text === "📣 Show the new ones too"));
+  await t.show("2.1");
   assert.deepEqual(names(), ["Alpha", "Beta <b>"]);
+  assert.doesNotMatch(t.last().text, /don't see it yet/);
   await t.press("pl:t:2.1:2026-12-31");
   assert.equal(t.file().items[0].day, "2026-12-31");
   await t.press("pl:od:2.1");
@@ -297,6 +303,32 @@ test("a shown version keeps the file up to date by itself", async () => {
   t.list();
   t.plan.publish();
   assert.deepEqual(names(), ["Alpha"]);
+});
+
+test("words changed in the list later stay as they were agreed to, until a new yes", async () => {
+  const t = shop();
+  await t.press("pl:v:a:2.1");
+  await t.show("2.1");
+  const before = t.file();
+  writeFileSync(join(t.at, "items.json"), JSON.stringify({ items: PARTS.map((x) => (x.id === "a" ? { ...x, name: "Other", say: "Other words" } : x)) }));
+  t.plan.publish();
+  assert.deepEqual(t.file(), before);
+  await t.press("pl:d:2.1");
+  assert.match(t.last().text, /people don't see it yet: Other\./);
+  await t.show("2.1");
+  assert.deepEqual(t.file().items, [{ name: "Other", text: "Other words" }]);
+});
+
+test("five are shown already: a later version gets no yes", async () => {
+  const many = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, name: `Part ${i}`, text: "x", state: "ready" }));
+  const t = shop(many);
+  for (let i = 0; i < 5; i++) await t.press(`pl:v:m${i}:2.1`);
+  await t.show("2.1");
+  await t.press("pl:v:m5:2.2");
+  await t.press("pl:sp:2.2");
+  assert.match(t.last().text, /People see 5 parts already/);
+  assert.ok(!buttons(t.last()).some((b) => b.text === "Yes, show this"));
+  assert.equal(t.file().items.length, 5);
 });
 
 test("hide, and remove the version: an empty list", async () => {
@@ -347,7 +379,7 @@ test("a file that cannot be written: nothing counts as shown, and the bot says s
   mkdirSync(`${t.out}.tmp`, { recursive: true }); // in the way
   mkdirSync(t.out, { recursive: true });
   await t.show("2.1");
-  assert.equal(t.toast(), "Could not save it. Nothing is shown.");
+  assert.equal(t.toast(), "Could not save it. Nothing changed.");
   assert.ok(!t.plan.answers.versions["2.1"].shown);
 });
 

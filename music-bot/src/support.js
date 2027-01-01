@@ -250,6 +250,16 @@ export class Support {
     return { thread: this.byId(thread.id), message: this.#messages(thread.id, id - 1, 1)[0] };
   }
 
+  /** One line from the operator, also to somebody who never wrote here (the app only). */
+  notice(uid, name, text) {
+    const now = this.now();
+    this.#run("INSERT OR IGNORE INTO threads (uid, chat, name, created, updated) VALUES (?, NULL, ?, ?, ?)", uid, clip(name, 80), now, now);
+    const { id } = this.#get("SELECT id FROM threads WHERE uid = ?", uid);
+    this.#run("INSERT INTO messages (thread, admin, text, at) VALUES (?, 1, ?, ?)", id, text, now);
+    this.#run("UPDATE threads SET unread_user = unread_user + 1, updated = ? WHERE id = ?", now, id);
+    this.onReply?.(uid);
+  }
+
   /** What the app shows. [read]: the person is looking at it. */
   userView(uid, { after = 0, read = true } = {}) {
     const row = this.#get("SELECT * FROM threads WHERE uid = ?", uid);

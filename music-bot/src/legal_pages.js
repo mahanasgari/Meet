@@ -9,6 +9,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { RateLimiter } from "./invites.js";
 import { refundDays } from "./payments.js";
+import { keyOf } from "./moderation.js";
 
 export const PAGES = ["privacy", "terms", "refunds", "report"];
 export const LEGAL_PATH = /^(?:\/web)?\/(privacy|terms|refunds|report)$/;
@@ -173,10 +174,12 @@ export class ContentReports {
   constructor({ file, now = Date.now, perAddress = 10, perDay = 200, copyrightPerDay = 100, alertsPerDay = 20 }) {
     this.now = now;
     // The daily ceilings also hold when addresses can't be told apart.
-    // Copyright has its own, so a flood of other reports can't shut it out.
+    // Copyright has its own, and so have reports from inside the app, so a
+    // flood of other reports can't shut them out.
     this.byAddress = new RateLimiter(perAddress, 3_600_000);
     this.others = new RateLimiter(perDay, 86_400_000);
     this.copyright = new RateLimiter(copyrightPerDay, 86_400_000);
+    this.inApp = new RateLimiter(perDay, 86_400_000);
     this.alertsPerDay = alertsPerDay;
     this.alerts = { since: -Infinity, count: 0 };
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
@@ -187,16 +190,21 @@ export class ContentReports {
         kind TEXT NOT NULL, type TEXT NOT NULL, target TEXT NOT NULL, details TEXT NOT NULL,
         name TEXT NOT NULL, contact TEXT NOT NULL, confirmed INTEGER NOT NULL,
         closed_at INTEGER, note TEXT)`);
+    // item: the reported thing, set by the app's own routes only; key: one
+    // name for it, so that the reports of one thing stand together.
+    const have = new Set(this.db.prepare("PRAGMA table_info(content_reports)").all().map((c) => c.name));
+    for (const column of ["item", "key"]) if (!have.has(column)) this.db.exec(`ALTER TABLE content_reports ADD COLUMN ${column} TEXT`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS content_reports_open ON content_reports(key) WHERE closed_at IS NULL;`);
   }
 
   /** The new report's number, or null when there are too many. */
   add(r, { ip = "", lang = "en" } = {}) {
     const now = this.now();
-    const day = r.kind === "copyright" ? this.copyright : this.others;
+    const day = r.kind === "copyright" ? this.copyright : r.item ? this.inApp : this.others;
     if (!this.byAddress.hit(ip, now) || !day.hit("all", now)) return null;
     const out = this.db
-      .prepare("INSERT INTO content_reports (at, lang, kind, type, target, details, name, contact, confirmed) VALUES (?,?,?,?,?,?,?,?,?)")
-      .run(now, lang, r.kind, r.type, r.target, r.details, r.name, r.contact, r.confirm ? 1 : 0);
+      .prepare("INSERT INTO content_reports (at, lang, kind, type, target, details, name, contact, confirmed, item, key) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(now, lang, r.kind, r.type, r.target, r.details, r.name, r.contact, r.confirm ? 1 : 0, r.item ? JSON.stringify(r.item) : null, keyOf(r.item));
     return Number(out.lastInsertRowid);
   }
 
@@ -214,7 +222,28 @@ export class ContentReports {
     const skip = Math.max(0, Math.floor(Number(offset)) || 0);
     return this.db
       .prepare(`SELECT * FROM content_reports ORDER BY closed_at IS NOT NULL, id ${oldest ? "ASC" : "DESC"} LIMIT ? OFFSET ?`)
-      .all(n, skip);
+      .all(n, skip)
+      .map(({ item, key, ...r }) => r);
+  }
+
+  /** The open ones, the newest first. */
+  open(limit = 500) {
+    return this.db.prepare("SELECT * FROM content_reports WHERE closed_at IS NULL ORDER BY id DESC LIMIT ?").all(limit);
+  }
+
+  /** How many reported things wait: the reports of one thing count once. */
+  things() {
+    return this.db.prepare("SELECT COUNT(DISTINCT COALESCE(key, id)) AS n FROM content_reports WHERE closed_at IS NULL").get().n;
+  }
+
+  get(id) {
+    return this.db.prepare("SELECT * FROM content_reports WHERE id = ?").get(id) ?? null;
+  }
+
+  /** Closes [r] and every other open report of the same thing. */
+  closeSame(r, note) {
+    if (!r.key) return void this.close(r.id, note);
+    this.db.prepare("UPDATE content_reports SET closed_at = ?, note = ? WHERE key = ? AND closed_at IS NULL").run(this.now(), note, r.key);
   }
 
   counts() {

@@ -200,6 +200,22 @@ textarea:focus{border-color:var(--accent)}
 input[type=range]{accent-color:var(--accent);width:100%}
 .chip input{margin:0;accent-color:var(--accent)}
 button.chip:disabled{opacity:.55;cursor:default}
+.rep{margin-bottom:12px;max-width:760px;display:flex;flex-direction:column;gap:10px}
+.rep .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.rep .meta .when{margin-left:auto;color:var(--muted);font-size:12.5px}
+.rep .who{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.rep .banner{margin:0}
+.thing{background:var(--panel2);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.thing .words{font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext;text-align:start}
+.thing .name{font-weight:700;font-size:15px;overflow-wrap:anywhere;unicode-bidi:plaintext}
+.song{display:flex;gap:10px;align-items:center;min-width:0}
+.song>div:last-child{min-width:0;overflow-wrap:anywhere}
+.song>div:last-child div{text-align:left}
+.art{position:relative;width:48px;height:48px;flex:none;border-radius:8px;overflow:hidden;background:var(--line);color:var(--muted);display:flex;align-items:center;justify-content:center;font-size:20px}
+.art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.rep .acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.rep .acts .btn{white-space:normal;text-align:left}
+.btn.solid-bad{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
 </style>
 </head>
 <body>
@@ -249,7 +265,7 @@ var state = {
 };
 var PAGES = [
   ["overview", "Overview"], ["servers", "Servers"], ["users", "Users"], ["signups", "Sign-ups"], ["listening", "Listening"],
-  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["support", "Support"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["features", "Features"], ["payments", "Payments"], ["alerts", "Alerts"], ["promos", "Promos"], ["hidden", "Hidden songs"]
+  ["archive", "Archive"], ["foryou", "For you"], ["traffic", "Traffic"], ["app", "App"], ["support", "Support"], ["feedback", "Feedback"], ["explore", "Explore"], ["photos", "Photos"], ["reports", "Reports"], ["lyrics", "Lyric timing"], ["uploads", "Uploads"], ["features", "Features"], ["payments", "Payments"], ["alerts", "Alerts"], ["promos", "Promos"], ["hidden", "Hidden songs"]
 ];
 var charts = [], tables = {};
 
@@ -284,6 +300,7 @@ function load(auto) {
     state.updated = new Date();
     render();
     loadSignups();
+    if (state.page === "reports") loadReports();
     if (state.page === "support") { if (supState().want) supOpen(supState().want); else supLoad(); }
     // A receipt came in or was decided in Telegram: show it (not while a decision is open here).
     if (state.page === "payments" && state.pay && state.pay.sum && state.pay.sum.waiting !== state.data.payWaiting && !document.querySelector("#modalHost .modal")) payLoad();
@@ -1554,6 +1571,73 @@ function pageExplore() {
   return card("Public playlists", '<div id="exList">' + exploreList() + "</div>", '<a href="#explore" data-act="exreload">Reload</a>');
 }
 
+/* Reports: one card for each reported thing, with nothing but that thing. */
+var REP_KIND = { message: "Private message", words: "Words with a song", web: "Report form" };
+function repArt(url, mark) {
+  return '<div class="art" aria-hidden="true">' + mark + (url ? '<img src="' + esc(url) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">' : "") + "</div>";
+}
+function repSongArt(s) {
+  var m = /^yt_([A-Za-z0-9_-]{11})$/.exec((s && s.id) || "");
+  return m ? "https://i.ytimg.com/vi/" + m[1] + "/mqdefault.jpg" : "";
+}
+function repSong(s) {
+  return '<div class="song">' + repArt(repSongArt(s), "&#9835;") + '<div><div dir="auto">' + esc(s.title) + '</div><div class="muted" dir="auto">' + esc(s.artist) + "</div></div></div>";
+}
+function repThing(c) {
+  var s = c.show || {}, words = s.words || s.text || s.note, h = "";
+  if (s.title) h += '<div class="name" dir="auto">' + esc(s.title) + "</div>";
+  if (words) h += '<div class="words" dir="auto">' + esc(words) + "</div>";
+  if (s.song) h += repSong(s.song);
+  h += arr(c.earlier).map(function (x) { return '<div class="muted">Reported before it was changed:</div><div class="words" dir="auto">' + esc(x.words || x.text || x.note) + "</div>"; }).join("");
+  return h || '<div class="muted">Nothing to show</div>';
+}
+function repWho(c) {
+  var who = c.reporters.map(function (r) { return esc(r.by || "somebody") + (r.contact ? " (" + esc(r.contact) + ")" : ""); });
+  var why = c.reporters.filter(function (r) { return r.reason; }).map(function (r) { return esc(r.reason); });
+  return '<div class="who">Reported by ' + who.filter(function (x, i) { return who.indexOf(x) === i; }).join(", ") + "</div>" +
+    '<div class="who">Reason: ' + (why.length ? why.filter(function (x, i) { return why.indexOf(x) === i; }).join(", ") : "none given (the app does not ask for one)") + "</div>";
+}
+function repRow(c) {
+  var b = function (a, label, cls) { return '<button class="btn ' + cls + '" data-act="repask" data-a="' + a + '" data-id="' + esc(c.id) + '">' + label + "</button>"; };
+  var acts = c.actions.map(function (a) { return a === "keep" ? b(a, "Keep it", "") : b(a, "Remove it", "primary"); }).join("");
+  return '<div class="card rep"><div class="meta"><span class="badge">' + esc(REP_KIND[c.kind] || c.kind) + "</span>" +
+    '<span class="badge warn">' + fmt(c.people) + (c.people === 1 ? " person" : " people") + "</span>" +
+    (c.of ? "<span>by <b>@" + esc(c.of) + "</b></span>" : c.kind === "web" ? "" : '<span class="muted">account deleted</span>') +
+    (c.there ? "" : '<span class="badge info">no longer there</span>') +
+    '<span class="when" title="' + esc(fullTime(c.at)) + '">' + esc(rel(new Date(c.at).toISOString())) + "</span></div>" +
+    '<div class="thing">' + repThing(c) + "</div>" + repWho(c) + '<div class="acts">' + acts + "</div></div>";
+}
+function reportsList() {
+  if (!state.reports) return empty("Loading…");
+  if (state.reports.error) return empty("Failed: " + state.reports.error);
+  return state.reports.items.length ? state.reports.items.map(repRow).join("") : '<div class="card rep">' + empty("No open reports") + "</div>";
+}
+function loadReports() {
+  api("api/reports").then(function (r) { state.reports = { items: arr(r && r.items) }; })
+    .catch(function (e) { state.reports = { error: e.message, items: [] }; })
+    .then(function () { var e = $("repList"); if (e) e.innerHTML = reportsList(); });
+}
+function pageReports() {
+  if (!state.reports) setTimeout(loadReports, 0);
+  return '<div class="note" style="margin:0 0 12px">Photos are on <a href="#photos">Photos</a>, public playlists on <a href="#explore">Explore</a>.</div><div id="repList">' + reportsList() + "</div>";
+}
+var REP_ASK = {
+  keep: ["Keep it?", "The thing stays as it is and its reports are closed.", "Keep it", "primary"],
+  remove: ["Remove it?", "It goes for both of them at once. This cannot be undone.", "Remove it", "solid-bad"]
+};
+function repAsk(a, id) {
+  var q = REP_ASK[a];
+  modal("<h3>" + q[0] + "</h3><div>" + q[1] + "</div>" +
+    '<div class="row"><button class="btn" data-act="close">Cancel</button><button class="btn ' + q[3] + '" data-act="repdo" data-a="' + a + '" data-id="' + id + '">' + q[2] + "</button></div>");
+}
+function repDo(el) {
+  var a = el.getAttribute("data-a");
+  el.disabled = true;
+  api("api/reports/act", { body: { id: Number(el.getAttribute("data-id")), action: a } })
+    .then(function (r) { closeModal(); toast(r.gone ? "It was gone already. Report closed." : a === "keep" ? "Kept" : "Removed"); load(); })
+    .catch(function (e) { closeModal(); toast("Failed: " + (e.code || e.message)); loadReports(); });
+}
+
 /* Public profile photos listeners reported. */
 var PHOTO_WHY = { nudity: "nudity", violence: "hate or violence", impersonation: "pretends to be someone", other: "something else" };
 function photoRow(p) {
@@ -2424,6 +2508,8 @@ function handleAct(a) {
       .then(function () { toast("Saved"); loadSignups(); })
       .catch(function (e) { toast("Failed: " + e.message); });
   }
+  else if (act === "repask") repAsk(a.getAttribute("data-a"), Number(a.getAttribute("data-id")));
+  else if (act === "repdo") repDo(a);
   else if (act === "phreload") { state.photos = null; loadPhotos(); }
   else if (act === "phdo") {
     var pa = a.getAttribute("data-a");
@@ -2655,7 +2741,7 @@ function pageHidden() {
 }
 
 /* ========================= router & render ========================= */
-var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, support: pageSupport, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, lyrics: pageLyrics, uploads: pageUploads, features: pageFeatures, payments: pagePayments, alerts: pageAlerts, promos: pagePromos, hidden: pageHidden };
+var RENDER = { overview: pageOverview, servers: pageServers, users: pageUsers, signups: pageSignups, listening: pageListening, archive: pageArchive, foryou: pageForYou, traffic: pageTraffic, app: pageApp, support: pageSupport, feedback: pageFeedback, explore: pageExplore, photos: pagePhotos, reports: pageReports, lyrics: pageLyrics, uploads: pageUploads, features: pageFeatures, payments: pagePayments, alerts: pageAlerts, promos: pagePromos, hidden: pageHidden };
 function route() {
   var p = (location.hash || "").replace("#", "");
   state.page = RENDER[p] ? p : "overview";
@@ -2664,7 +2750,7 @@ function route() {
   window.scrollTo(0, 0);
 }
 function renderChrome() {
-  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + (p[0] === "signups" && pendingSignups() ? " (" + pendingSignups() + ")" : "") + (p[0] === "support" && D().supportWaiting ? ' <span class="badge bad">' + fmt(D().supportWaiting) + "</span>" : "") + (p[0] === "payments" && D().payWaiting ? ' <span class="badge bad">' + fmt(D().payWaiting) + "</span>" : "") + "</a>"; }).join("");
+  $("nav").innerHTML = PAGES.map(function (p) { return '<a href="#' + p[0] + '" class="' + (p[0] === state.page ? "on" : "") + '">' + p[1] + (p[0] === "signups" && pendingSignups() ? " (" + pendingSignups() + ")" : "") + (p[0] === "support" && D().supportWaiting ? ' <span class="badge bad">' + fmt(D().supportWaiting) + "</span>" : "") + (p[0] === "reports" && D().reportsWaiting ? ' <span class="badge bad">' + fmt(D().reportsWaiting) + "</span>" : "") + (p[0] === "payments" && D().payWaiting ? ' <span class="badge bad">' + fmt(D().payWaiting) + "</span>" : "") + "</a>"; }).join("");
   var nav = $("nav"), on = nav.querySelector(".on");
   if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - 40;
   $("title").textContent = (PAGES.filter(function (p) { return p[0] === state.page; })[0] || PAGES[0])[1];

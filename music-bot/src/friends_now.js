@@ -18,7 +18,7 @@ export class FriendsNow {
   /** [hosts](room, uid): that open room was made by [uid], who is in it. */
   constructor({ now = Date.now, hosts = () => false } = {}) {
     Object.assign(this, { now, hosts });
-    /** uid -> Map<device, { track, positionMs, durationMs, room, at }> */
+    /** uid -> Map<device, { track, positionMs, durationMs, room, at, begun }> */
     this.playing = new Map();
     /** uid -> invites not picked up yet */
     this.waiting = new Map();
@@ -31,9 +31,11 @@ export class FriendsNow {
   /**
    * [device] of [uid] checked in. [state]: as connect.js keeps it, [share]:
    * friends may see it, [room]: the Listen Together room it is in, [sid]:
-   * the sign-in it came with, when known.
+   * the sign-in it came with, when known. [begunAgoMs]: how long ago the app
+   * began this song, which need not be at its start; an older app says
+   * nothing, then it began as long ago as its position says.
    */
-  report(uid, device, { state, share, room, sid } = {}) {
+  report(uid, device, { state, share, room, sid, begunAgoMs } = {}) {
     const mine = this.playing.get(uid);
     if (share !== true || !state?.playing || !SONG.test(state.track?.id || "")) {
       mine?.delete(device);
@@ -48,6 +50,7 @@ export class FriendsNow {
       room: typeof room === "string" && room.length <= 40 ? room : null,
       sid: sid || null,
       at: this.now(),
+      begun: this.now() - (Number.isFinite(begunAgoMs) && begunAgoMs >= 0 ? begunAgoMs : state.positionMs || 0),
     };
     if (mine) {
       mine.delete(device);
@@ -56,8 +59,8 @@ export class FriendsNow {
     } else this.playing.set(uid, new Map([[device, entry]]));
   }
 
-  /** What [uid] plays now, as a friend sees it, or null. */
-  of(uid) {
+  /** What [uid] plays now, as a friend sees it, or null. Songs that began before [since] are left out. */
+  of(uid, since = 0) {
     const mine = this.playing.get(uid);
     if (!mine) return null;
     const now = this.now();
@@ -65,7 +68,7 @@ export class FriendsNow {
     for (const [device, e] of mine) {
       const left = e.durationMs > 0 ? e.durationMs - e.positionMs + AFTER_END_MS : UNKNOWN_LENGTH_MS;
       if (now - e.at > left) mine.delete(device);
-      else if (!last || e.at > last.at) last = e;
+      else if (e.begun >= since && (!last || e.at > last.at)) last = e;
     }
     if (!mine.size) this.playing.delete(uid);
     if (!last) return null;

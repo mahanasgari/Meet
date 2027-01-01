@@ -6,11 +6,13 @@
 //  - blocked: the blocked person's request looks sent and never arrives;
 //  - removed: they just no longer see each other.
 import { DatabaseSync } from "node:sqlite";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { FriendPrivacy } from "./friend_privacy.js";
 import { FriendSongs } from "./friend_songs.js";
 import { RateLimiter } from "./invites.js";
+import { Talks } from "./talks.js";
 
 export const MAX_FRIENDS = 500;
 const MAX_SENT = 100;
@@ -24,18 +26,23 @@ export class Friends {
   /**
    * [accounts]: the AccountStore. [enabled](uid): the feature is open to that
    * account. [photos](uid): its album ({ main, mainAt, items }) or null.
+   * [threads](uid): songs and messages are one thread for them, [on](key, uid):
+   * that switch is on for the account (reactions, online).
    * [onNews]({ uid, kind, from }): for [uid] there is a "request" or an
    * "accepted" one, or something of theirs "changed" (went away).
    */
-  constructor({ file, accounts, enabled = () => true, photos = () => null, now = Date.now, lookups = 60, onNews = null }) {
-    Object.assign(this, { accounts, enabled, photos, now, onNews });
+  constructor({ file, accounts, enabled = () => true, photos = () => null, threads = () => true, on = () => false, now = Date.now, lookups = 60, onNews = null }) {
+    Object.assign(this, { accounts, enabled, photos, on, now, onNews });
     this.lookups = new RateLimiter(lookups, 3_600_000);
     this.reporting = new RateLimiter(20, 86_400_000);
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
-    // One file at rest (no WAL): the nightly backup copies the folder as it is.
+    // A commit waits for no disk sync (home's disk is slow, and everybody would
+    // wait with it), nor for the nightly backup that reads the file. A power
+    // cut can lose the last commits, never the file. What is deleted is
+    // overwritten, see also erase().
     this.db.exec(`
-      PRAGMA journal_mode=TRUNCATE; PRAGMA busy_timeout=5000;
+      PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
       CREATE TABLE IF NOT EXISTS friends (
         uid TEXT NOT NULL, friend TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (uid, friend)) WITHOUT ROWID;
       -- shown: the sender still sees it (0 = taken back after a quiet decline).
@@ -53,8 +60,36 @@ export class Friends {
         owner TEXT NOT NULL, photo TEXT NOT NULL, reporter TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (owner, photo, reporter)) WITHOUT ROWID;`);
     this.statements = new Map();
-    this.songs = new FriendSongs({ friends: this, now });
+    this.songs = new FriendSongs({ friends: this, now, threads });
+    this.privacy = new FriendPrivacy({ friends: this, now });
+    this.talks = new Talks({ friends: this, now });
+    this.erase(); // what a stopped server left in the -wal file
   }
+
+  /**
+   * After words were deleted: the -wal file, which still has the writes from
+   * before, is worked into the database and emptied. Waits for nobody who
+   * reads (then it is tried again). [later]: within a minute, once for many.
+   */
+  erase({ later = false } = {}) {
+    const again = (ms) => (this.erasing ??= setTimeout(() => this.erase(), ms).unref());
+    if (later) return void again(60_000);
+    clearTimeout(this.erasing);
+    this.erasing = null;
+    if (!this.db.isOpen) return;
+    this.db.exec("PRAGMA busy_timeout=0");
+    try {
+      if (this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy) again(2000);
+    } finally {
+      this.db.exec("PRAGMA busy_timeout=5000");
+    }
+  }
+
+  /** A prepared statement on friends.db. */
+  sql(text) {
+    return this.#sql(text);
+  }
+
 
   #sql(text) {
     let s = this.statements.get(text);
@@ -64,6 +99,11 @@ export class Friends {
   #get = (text, ...a) => this.#sql(text).get(...a);
   #all = (text, ...a) => this.#sql(text).all(...a);
   #run = (text, ...a) => this.#sql(text).run(...a);
+
+  /** [work] as one transaction. */
+  together(work) {
+    return this.#together(work);
+  }
 
   #together(work) {
     this.db.exec("BEGIN IMMEDIATE");
@@ -140,6 +180,16 @@ export class Friends {
     return other && this.are(uid, other) ? other : null;
   }
 
+  /** What [viewer] is shown of [uid] (a friend's photos only to friends); null: account gone. */
+  card(uid, viewer) {
+    return this.#person(uid, { viewer, friend: uid !== viewer && this.are(uid, viewer) });
+  }
+
+  /** The uid behind the username [user], or null. */
+  uidOf(user) {
+    return this.#uidOf(user);
+  }
+
   #blocks(a, b) {
     return Boolean(this.#get("SELECT 1 FROM blocks WHERE uid = ? AND blocked = ?", a, b));
   }
@@ -185,6 +235,11 @@ export class Friends {
     return p && { username: p.username, name: p.name };
   }
 
+  /** The uid somebody is asked by: their username or friend link. */
+  whom({ user, code } = {}) {
+    return (code ? this.#byCode(String(code)) : this.#uidOf(user)) || null;
+  }
+
   #byCode(code) {
     if (!FRIEND_CODE.test(code || "")) return null;
     return this.#get("SELECT uid FROM links WHERE code = ?", code.toUpperCase())?.uid || null;
@@ -195,7 +250,9 @@ export class Friends {
     return {
       max: MAX_FRIENDS,
       code: this.link(uid),
-      shows: this.songs.shows(uid),
+      // chosen: the account chose who sees what (friend_privacy.js) in a way
+      // that needs its page to be seen and changed.
+      shows: { ...this.songs.shows(uid), ...(this.privacy.chosen(uid) ? { chosen: true } : {}) },
       friends: people(this.#all("SELECT friend AS id, at FROM friends WHERE uid = ?", uid), { friend: true }),
       requests: people(this.#waiting(uid)),
       sent: people(this.#all("SELECT target AS id, at FROM requests WHERE sender = ? AND shown = 1 ORDER BY at DESC", uid)),
@@ -279,6 +336,26 @@ export class Friends {
     this.#run("DELETE FROM photo_reports WHERE owner = ? AND photo = ?", owner, photo);
   }
 
+  /**
+   * One word for each list of [uid]'s friends pages. The word is another one
+   * when that list is: an app that knows the word of the list it has only
+   * reads what changed. Made of what [uid]'s own answers show, so it tells
+   * nothing more (not that somebody blocked, declined or opened quietly).
+   */
+  marks(uid) {
+    const ids = (text, ...a) => this.#all(text, ...a).map((r) => r.id);
+    const lists = {
+      people: [
+        ids("SELECT friend AS id FROM friends WHERE uid = ?", uid),
+        this.#waiting(uid).map((r) => r.id),
+        ids("SELECT target AS id FROM requests WHERE sender = ? AND shown = 1 ORDER BY target", uid),
+        ids("SELECT blocked AS id FROM blocks WHERE uid = ?", uid),
+      ],
+      songs: [this.songs.q.listed.get(uid), this.songs.unseen(uid), this.talks.reactionMark(uid)],
+    };
+    return Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, createHash("sha256").update(JSON.stringify(v)).digest("base64url").slice(0, 12)]));
+  }
+
   // --- Changing. Each returns the new list.
 
   act(uid, { action, user, code } = {}) {
@@ -293,6 +370,7 @@ export class Friends {
     if (other === uid) throw new Error("yourself");
     const was = this.onNews && this.#between(uid, other);
     this.#together(() => this[`_${action}`](uid, other));
+    if (action === "remove" || action === "block") this.erase();
     if (was) this.#tellNews(uid, other, was, this.#between(uid, other));
     return this.list(uid);
   }
@@ -370,7 +448,9 @@ export class Friends {
     for (const [a, b] of [[uid, other], [other, uid]]) {
       this.#run("DELETE FROM friends WHERE uid = ? AND friend = ?", a, b);
       this.#run("DELETE FROM songs WHERE sender = ? AND target = ?", a, b);
+      this.#run("DELETE FROM mutes WHERE uid = ? AND other = ?", a, b);
     }
+    this.privacy.part(uid, other);
   }
 
   _block(uid, other) {
@@ -397,7 +477,13 @@ export class Friends {
       this.#run("DELETE FROM faces WHERE uid = ?", uid);
       this.#run("DELETE FROM songs WHERE sender = ? OR target = ?", uid, uid);
       this.#run("DELETE FROM shows WHERE uid = ?", uid);
+      this.#run("DELETE FROM mutes WHERE uid = ? OR other = ?", uid, uid);
+      this.#run("DELETE FROM sent_marks WHERE uid = ?", uid);
+      this.#run("DELETE FROM word_reports WHERE uid = ? OR about = ?", uid, uid);
+      this.privacy.removeAll(uid);
+      this.talks.removeAll(uid);
     });
+    this.erase();
   }
 }
 

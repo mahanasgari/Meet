@@ -4810,6 +4810,15 @@ async function packYtm(status, text) {
   return { status, gz: await gzipped(text), clean: null, cleanFor: -1, interest: null };
 }
 
+/** A JSON answer for one account that may be long (a talk), gzip when the client takes it. */
+async function sendPacked(req, res, body) {
+  const text = JSON.stringify(body);
+  if (text.length < 1400 || !/\bgzip\b/.test(req.headers["accept-encoding"] || "")) return sendJson(res, 200, body);
+  const gz = await gzipped(text);
+  res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip", "Content-Length": gz.length, Vary: "Accept-Encoding" });
+  res.end(gz);
+}
+
 /** JSON reply of a packYtm answer; as it is when the client accepts gzip. */
 async function sendYtm(req, res, out, extra = {}) {
   if (blocks.size > 0 && out.cleanFor !== blocks.version) {

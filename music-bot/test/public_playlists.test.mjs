@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PublicPlaylists, MAX_PER_OWNER, isPublicId } from "../src/public_playlists.js";
+import { syncTables } from "../src/catalog_sync.js";
 
 const DAY = 864e5;
 const NOW = Date.UTC(2026, 10, 8, 12);
@@ -80,4 +81,31 @@ test("tag and text filters; hidden playlists only for owner and admin", () => {
   assert.ok(p.get(a, { admin: true }));
   assert.equal(p.note(a, "u9", "play"), false, "hidden: not counted");
   assert.equal(p.mine("o1").length, 1);
+});
+
+test("the first songs are kept beside a playlist, for friends' covers", () => {
+  const p = open();
+  const yt = (c) => ({ id: `yt_${c.repeat(11)}`, t: `T ${c}`, a: "A", u: "https://music.youtube.com/watch?v=x" });
+  const songs = (...c) => p.shown("u1")[0].songs.map((s) => s.id[3]).join("") === c.join("");
+  const tracks = [{ id: "dz_1", t: "no cover", u: "x" }, ..."abcde".split("").map(yt)];
+  const id = p.publish({ owner: "u1", ownerName: "sara", name: "Road", tag: "happy", tracks }, NOW);
+  assert.ok(songs("a", "b", "c", "d"), "the first four that have one");
+  assert.deepEqual(p.shown("u1")[0].songs[0], { id: `yt_${"a".repeat(11)}`, title: "T a", artist: "A" });
+  assert.equal(p.shown("u1")[0].songs.length, 4);
+  assert.equal(p.shown("u1")[0].tracks, undefined);
+  p.publish({ owner: "u1", ownerName: "sara", id, name: "Road", tag: "happy", tracks: [yt("z")] }, NOW + 1);
+  assert.ok(songs("z"), "renewed with the playlist");
+  // One from before they were kept: made at the first reading.
+  p.db.exec("DELETE FROM lately_covers");
+  assert.ok(songs("z"));
+  assert.equal(p.db.prepare("SELECT COUNT(*) n FROM lately_covers").get().n, 1);
+  // Changed by a server that doesn't keep them: made again, once.
+  p.db.prepare("UPDATE playlists SET tracks_json=?, updated_at=? WHERE id=?").run(JSON.stringify([yt("y")]), NOW + 2, id);
+  assert.ok(songs("y"));
+  assert.equal(p.db.prepare("SELECT COUNT(*) n FROM lately_covers").get().n, 1);
+  p.setHidden(id, true);
+  assert.deepEqual(p.shown("u1"), []);
+  p.remove(id, "u1");
+  assert.equal(p.db.prepare("SELECT COUNT(*) n FROM lately_covers").get().n, 0);
+  assert.ok(!syncTables(p.db).includes("lately_covers"), "not synced: older servers apply the rest as before");
 });

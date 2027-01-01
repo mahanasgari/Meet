@@ -208,3 +208,15 @@ test("push services are named only once notifications are on for everyone (docs/
   assert.match(step, /push service\. It gets a technical address/);
   assert.match(step, /موزیلا/);
 });
+
+test("many reports from the public form leave room for those from the app", () => {
+  const r = new ContentReports({ file: ":memory:", perAddress: 1e6, perDay: 3 });
+  const web = { kind: "other", type: "other", target: "t", details: "d", name: "", contact: "" };
+  while (r.add(web) !== null);
+  const one = { ...web, item: { k: "words", id: 1, uid: "a", show: {} } };
+  assert.ok(r.add(one));
+  while (r.add(one) !== null);
+  assert.equal(r.counts().total, 6, "they have a ceiling too");
+  assert.equal(r.things(), 4, "the reports of one thing count once");
+  assert.ok(!("item" in r.list()[0]), "the older list is as it was");
+});

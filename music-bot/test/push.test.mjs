@@ -45,7 +45,7 @@ function world({ sender = null, on = () => true, stillIn = () => true, file = ":
   }
   const signups = new SignupStore({ accounts, now, onApproved: (r) => push.happened(`s:${r.id}`, "account") });
   const friends = new Friends({
-    file: ":memory:", accounts, now,
+    file: ":memory:", accounts, now, on: () => true,
     onNews: ({ uid: to, kind, from }) => (kind === "request" ? push.happened(to, "friends", { from }) : kind === "accepted" ? push.news(to, "friends", "accepted", from) : push.changed(to)),
   });
   const friendsNow = new FriendsNow({ now });
@@ -68,7 +68,7 @@ function world({ sender = null, on = () => true, stillIn = () => true, file = ":
   const signedIn = new Map();
   const push = new Push({
     file, connect, now, jobs, log, on, stillIn, sender: sender?.({ now, jobs }) || pen, allowHost: (u) => u.hostname === "127.0.0.1",
-    sources: pushSources({ accounts, friends, support, payments, signups, now, rooms: (u) => friendsNow.invitesOf(u).filter((i) => rooms.has(i.room)), signedInSince: (u, at) => signedIn.get(u) > at }),
+    sources: pushSources({ accounts, friends, support, payments, signups, now, messagesOn: (_, app) => !app || app.build >= 120, rooms: (u) => friendsNow.invitesOf(u).filter((i) => rooms.has(i.room)), signedInSince: (u, at) => signedIn.get(u) > at }),
   });
   watchPayments(payments, push, accounts);
   const w = {
@@ -87,6 +87,17 @@ function world({ sender = null, on = () => true, stillIn = () => true, file = ":
     },
     songTo(from, to, k = 1, note = "") {
       if (friends.songs.send(uid[from], uid[to], song(k), note)) push.happened(uid[to], "songs", { from: uid[from] });
+    },
+    /** As /account/friends/talk does it. */
+    say(from, to, text) {
+      for (const x of [from, to]) friends.talks.opened(uid[x]);
+      const { item } = friends.talks.send(uid[from], uid[to], { cid: String(++said).padStart(16, "0"), text });
+      if (!friends.songs.muted(uid[to], uid[from])) push.happened(uid[to], "messages", { from: uid[from] });
+      return item.id;
+    },
+    read(who, other, id) {
+      friends.talks.read(uid[who], uid[other], id);
+      push.read(uid[who]);
     },
     ask(from, to, room = "room12345678") {
       rooms.add(room);
@@ -117,6 +128,7 @@ function world({ sender = null, on = () => true, stillIn = () => true, file = ":
     },
   };
   let sentNo = 1;
+  let said = 0;
   return w;
 }
 
@@ -825,4 +837,90 @@ test("an account's name is always the current one", () => {
   assert.equal(accounts.usernameOf("aaaaaaaaaaaa"), "second");
   accounts.data = { users: { second: { uid: "bbbbbbbbbbbb" } } }; // somebody else has it now
   assert.deepEqual([accounts.usernameOf("aaaaaaaaaaaa"), accounts.usernameOf("bbbbbbbbbbbb")], [null, "second"]);
+});
+
+test("a message: who wrote, never what; once a minute for each friend, gone when it is read", () => {
+  const w = world();
+  w.befriend("ali", "sara");
+  w.befriend("bahar", "sara");
+  w.pass(MIN);
+  const d = w.device("sara", { build: 120 });
+  const fa = w.device("sara", { build: 120, lang: "fa", fid: null, type: "none" });
+  const old = w.device("sara", { build: 113 });
+  const mute = w.device("sara", { build: 120, off: ["songs"] });
+  w.pass(MIN);
+  const hello = [d, old, mute].map((x) => x.wakes().length);
+  const woken = () => [d, old, mute].map((x, i) => x.wakes().length - hello[i]);
+  w.say("ali", "sara", "THE SECRET WORDS");
+  assert.deepEqual(woken(), [1, 0, 0], "not an app that can't show them, nor one that wants no songs");
+  const { messages } = d.ask();
+  assert.deepEqual({ ...messages, v: 0 }, { tag: "messages", v: 0, kind: "songs", title: "Ali Rezaei wrote to you", body: "Tap to read.", open: "n/friends", ring: true });
+  assert.equal(fa.raw().notices.find((n) => n.tag === "messages").title, "Ali Rezaei برایتان پیام فرستاد");
+  assert.deepEqual([old.tags(), mute.tags()].map((t) => t.includes("messages")), [false, false]);
+  // He writes on: no new sound until a minute is over. Another friend is news.
+  for (let i = 0; i < 5; i++) w.say("ali", "sara", `more ${i}`), w.pass(5 * S);
+  assert.equal(woken()[0], 1);
+  w.say("bahar", "sara", "hi");
+  w.pass(10 * S);
+  assert.equal(woken()[0], 2);
+  const both = d.ask().messages;
+  assert.deepEqual([both.title, both.body, both.ring], ["New messages from friends", "From Bahar, Ali Rezaei", true]);
+  w.pass(MIN);
+  const last = w.say("ali", "sara", "still there?");
+  w.pass(10 * S);
+  assert.equal(woken()[0], 3);
+  assert.equal(d.ask().messages.ring, true);
+  // Read on another device: it goes away here too.
+  w.read("sara", "ali", last);
+  w.read("sara", "bahar", "t1");
+  w.pass(2 * MIN);
+  assert.equal(d.wakes().at(-1).s, 0);
+  d.ask();
+  assert.ok(!d.tags().includes("messages"));
+  // Muted, and after the friendship: nothing.
+  w.friends.songs.mute(w.uid.sara, w.uid.ali, true);
+  const n = woken()[0];
+  w.say("ali", "sara", "listen");
+  w.friends.songs.mute(w.uid.sara, w.uid.ali, false);
+  w.act("sara", "block", "ali");
+  w.pass(2 * MIN);
+  assert.equal(woken()[0], n);
+  assert.ok(!d.tags().includes("messages"));
+  assert.ok(!JSON.stringify(w.sent).includes("SECRET"));
+  assert.deepEqual(w.errors, []);
+});
+
+test("a talk that is open on a screen: nobody is woken, and nothing asks at every line", () => {
+  const w = world();
+  w.befriend("ali", "sara");
+  w.pass(MIN);
+  const d = w.device("sara", { build: 120 });
+  const tablet = w.device("sara", { build: 120 });
+  w.pass(MIN);
+  // The tablet had shown an older one, and has been off since.
+  const first = w.say("ali", "sara", "0");
+  w.pass(2 * MIN);
+  tablet.ask();
+  const at = [d, tablet].map((x) => x.wakes().length);
+  w.read("sara", "ali", first);
+  let told = 0;
+  const since = {};
+  for (let i = 0; i < 200; i++) {
+    d.screen(true);
+    const id = w.say("ali", "sara", `line ${i}`);
+    w.pass(2 * S);
+    w.read("sara", "ali", id);
+    w.pass(3 * S);
+    for (const c of w.connect.take(w.uid.sara, d.device, since.seq || 0)) {
+      since.seq = c.seq;
+      if (c.cmd === "notices") told++;
+    }
+  }
+  assert.ok(told <= 20, `told ${told} times in ${200 * 5} seconds`);
+  assert.ok(d.wakes().length - at[0] <= 2 && tablet.wakes().length - at[1] <= 18, "only to take away what it shows");
+  assert.ok([...d.wakes().slice(at[0]), ...tablet.wakes().slice(at[1])].every((m) => m.s === 0), "no sound anywhere");
+  // Left unread on the screen for a while: the other one rings.
+  w.say("ali", "sara", "hello?");
+  w.pass(MIN);
+  assert.ok([d, tablet].some((x) => x.wakes().at(-1).s === 1));
 });

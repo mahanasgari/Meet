@@ -282,6 +282,35 @@ test("a mirror passes it on, and never answers by itself", async () => {
   }
 });
 
+test("messages: a closed phone is woken without a word of them, also through a mirror; the mirror itself knows nothing", async () => {
+  const TALK = "/account/friends/talk";
+  const write = (from, to, text, at = s) => at.post(TALK, { action: "send", user: to, text, cid: randomBytes(10).toString("hex") }, who[from]);
+  await befriend("ali_p", "dana_p");
+  const d = phone({ build: 120 });
+  assert.equal((await register(d, who.dana_p.token)).status, 200);
+  await until(() => wakesOf(d).length);
+  await pending(d, { woke: wakesOf(d).at(-1).data.w, front: true });
+  assert.equal((await write("ali_p", "dana_p", "too early")).status, 404);
+  assert.equal((await mirror.call("GET", TALK, undefined, who.ali_p)).status, 404);
+  await s.admin("POST", "/admin/api/features", { key: "direct_messages", audience: "everyone", minBuild: 120 });
+  for (const name of ["ali_p", "dana_p"]) assert.equal((await s.call("GET", TALK, undefined, who[name])).status, 200);
+  const n = wakesOf(d).length;
+  assert.equal((await write("ali_p", "dana_p", "A PRIVATE WORD", mirror)).status, 200);
+  await until(() => wakesOf(d).length > n);
+  const { body } = await pending(d, { woke: wakesOf(d).at(-1).data.w });
+  assert.ok(body.notices.some((x) => x.tag === "messages" && x.open === "n/friends"), JSON.stringify(body));
+  assert.ok(!JSON.stringify([body, wakes]).includes("PRIVATE"));
+  const { talk } = (await mirror.call("GET", `${TALK}?user=ali_p`, undefined, who.dana_p)).body;
+  assert.equal(talk.items.at(-1).text, "A PRIVATE WORD");
+  assert.equal((await mirror.post(TALK, { action: "read", user: "ali_p", id: talk.items.at(-1).id }, who.dana_p)).status, 200);
+  assert.ok(!(await tags(d)).includes("messages"));
+  for (const x of [s, mirror]) assert.ok(!x.log().includes("PRIVATE"));
+  const { readdirSync } = await import("node:fs");
+  assert.ok(!readdirSync(mirror.dir).includes("friends"), "a mirror keeps none of it");
+  await s.admin("POST", "/admin/api/features", { key: "direct_messages", audience: "off" });
+  await s.post("/account/friends", { action: "remove", user: "ali_p" }, who.dana_p);
+});
+
 test("the numbers for the dashboard: the operator's key only, nobody's name in them", async () => {
   assert.equal((await s.call("GET", "/admin/api/push", undefined, who.sara_p)).status, 401);
   const { status, body } = await s.admin("GET", "/admin/api/push");

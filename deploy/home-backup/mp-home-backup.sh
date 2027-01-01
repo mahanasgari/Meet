@@ -23,13 +23,21 @@
 #                            content reports. Every database in it is one
 #                            consistent file (VACUUM INTO, no -wal)
 #
-# Left out: receipt pictures (unless MP_BACKUP_RECEIPTS_MAX_MB is set), the song cache (songs are in Telegram already), chords and HD
+# Messages between friends are deleted after 90 days, or when they say so, and
+# are in no backup: they are never written into the copy (see LEFT_OUT).
+# Left out too: receipt pictures (unless MP_BACKUP_RECEIPTS_MAX_MB is set), the song cache (songs are in Telegram already), chords and HD
 # thumbnails (rebuilt), app/ and web/ (republished by scripts/release.sh)
 # and youtube_cookies.txt (a login secret).
 #
 # Restore: zstd -dc catalog-*.tar.zst | tar -x  (catalog.db + catalog.db-wal:
 #          SQLite replays the WAL on first open; keep both files together)
 #          zstd -dc data-*.tar.zst | tar -x
+#          With the server stopped, and without the *.db-wal and *.db-shm files
+#          that lay beside the lost databases: they don't belong to the copies.
+#          friends.db: nothing else to do by hand. The server sees that it is a
+#          copy and tells the apps to keep the messages they have. (Only one
+#          made by an older version of this script doesn't say so: set PRAGMA
+#          user_version=1 in it.)
 # Writes monitor/backup.json: the panel and the bot alert on a failure or
 # when the last backup is over 26 h old.
 set -Eeo pipefail
@@ -134,7 +142,46 @@ dbs=$(docker exec -i "$C" node --input-type=module - "${items[@]}" 2>&1 <<'JS'
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 const root = process.env.MP_SHARES || "/shares";
+// Tables that stay empty in the copy (null), or lose some rows (where) or the
+// words in a column. version: tells the server where the file comes from
+// (FROM_BACKUP in talks.js).
+const LEFT_OUT = {
+  "friends/friends.db": {
+    version: 1,
+    tables: { texts: null, text_words: null, talk_log: null, reactions: { where: "kind != 't'" } },
+  },
+  "legal/reports.db": {
+    tables: { content_reports: { details: "CASE type WHEN 'message' THEN '(The words are not in the backup.)' ELSE details END",
+      item: "CASE type WHEN 'message' THEN json_remove(item, '$.show') ELSE item END" } },
+  },
+};
+/** Copies [file] table by table: what is left out is not even read. */
+function copyWithout(file, out, { version = 0, tables }) {
+  const db = new DatabaseSync(out);
+  db.exec("PRAGMA busy_timeout=30000; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF");
+  db.prepare("ATTACH ? AS live").run(`${pathToFileURL(file).href}?mode=ro`);
+  db.exec("BEGIN");
+  const made = db.prepare("SELECT type, name, sql FROM live.sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type != 'table', rowid").all();
+  const name = (s) => `"${s.replaceAll('"', '""')}"`;
+  const fill = (table, { where = "1", ...columns } = {}) => {
+    const all = db.prepare(`PRAGMA live.table_info(${name(table)})`).all().map((c) => columns[c.name] ?? name(c.name));
+    db.exec(`INSERT INTO main.${name(table)} SELECT ${all.join(", ")} FROM live.${name(table)} WHERE ${where}`);
+  };
+  for (const { type, name: table, sql } of made) {
+    db.exec(sql);
+    if (type === "table" && tables[table] !== null) fill(table, tables[table]);
+  }
+  if (db.prepare("SELECT 1 FROM live.sqlite_schema WHERE name = 'sqlite_sequence'").get()) {
+    db.exec("DELETE FROM main.sqlite_sequence");
+    fill("sqlite_sequence"); // a number that was given is not given again
+  }
+  db.exec(`PRAGMA main.user_version=${version}; COMMIT; DETACH live`);
+  const { integrity_check: ok } = db.prepare("PRAGMA integrity_check").get();
+  if (ok !== "ok") throw new Error(`${out}: ${ok}`);
+  db.close();
+}
 let n = 0;
 for (const item of process.argv.slice(2)) {
   if (!statSync(join(root, item)).isDirectory()) continue;
@@ -142,10 +189,15 @@ for (const item of process.argv.slice(2)) {
     if (!f.endsWith(".db") || !existsSync(join(root, item, f))) continue;
     const out = join(root, "dbbak", "db", item, `${f}copy`);
     mkdirSync(dirname(out), { recursive: true });
+    n++;
+    const less = LEFT_OUT[join(item, f)];
+    if (less) {
+      copyWithout(join(root, item, f), out, less);
+      continue;
+    }
     const db = new DatabaseSync(join(root, item, f), { readOnly: true });
     db.exec(`PRAGMA busy_timeout=30000; VACUUM INTO '${out.replaceAll("'", "''")}'`);
     db.close();
-    n++;
   }
 }
 console.log(`copied ${n}`);

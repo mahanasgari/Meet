@@ -175,3 +175,29 @@ test("versions in order, days read and shown", () => {
   assert.equal(readDay("2026-12-27", NOW), null);
   assert.equal(showDay("2027-03-21", true), "Sun 21 Mar (1 Farvardin)");
 });
+
+test("a long list opens as groups; a choice shows in the open group", async () => {
+  const items = Array.from({ length: 130 }, (_, i) => ({ id: `p${i}`, name: `Part ${i}`, text: "x", state: "ready", group: i < 20 ? "Friends & co" : `Group ${i % 5}` }));
+  const t = make({ items });
+  await t.say("/plan");
+  const first = t.sent.at(-1);
+  assert.deepEqual(buttons(first).map((b) => b.text).slice(0, 2), ["Friends & co · 20 of 20 open", "Group 0 · 22 of 22 open"]);
+  assert.match(first.text, /130 of 130 without a version/);
+  await t.press("pl:g:0", { message_id: 101 });
+  const group = t.sent.at(-1);
+  assert.equal(buttons(group).length, 22); // 20 parts, back, versions
+  assert.match(group.text, /Friends &amp; co/);
+  await t.press("pl:v:p3:3.0", { message_id: 102 });
+  const list = t.sent.at(-1);
+  assert.equal(list.message_id, 101);
+  assert.ok(buttons(list).some((b) => b.text === "✅ Part 3 · 3.0"));
+  assert.match(list.text, /19 without a version/);
+  await t.press("pl:l", { message_id: 101 });
+  assert.ok(buttons(t.sent.at(-1)).some((b) => b.text === "Friends & co · 19 of 20 open"));
+  for (const x of items) t.plan.setVersion(x.id, "3.0");
+  const all = t.plan.versionMessage("3.0");
+  assert.ok(plain(all.text).length < 4096);
+  assert.match(all.text, /and 70 more/);
+  await t.press("pl:g:99", { message_id: 101 }); // a button of an older list
+  assert.ok(buttons(t.sent.at(-1)).some((b) => b.text.startsWith("Friends & co · all 20")));
+});

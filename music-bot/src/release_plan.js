@@ -3,7 +3,8 @@
 // with buttons. It only keeps what was chosen: nothing is published here.
 //
 // Two files in <dir>: items.json is put there by hand ({ items: [{ id, name,
-// text, state, picture }] }), answers.json is written by the bot only.
+// text, state, picture, group }] }), answers.json is written by the bot only.
+// With groups the list opens as groups: Telegram takes about 100 buttons.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { escClip, escHtml } from "./telegram_bot.js";
@@ -14,6 +15,8 @@ const ID = /^[a-z0-9_]{1,24}$/;
 export const VERSION_RE = /^\d{1,2}\.\d{1,2}(?:\.\d{1,3})?$/;
 const FIRST_VERSIONS = ["2.1", "2.2", "3.0"];
 const MAX_NOTES = 30;
+const MAX_ROWS = 90; // buttons under one message
+const MAX_NAMES = 60; // parts named in one version's message
 
 export const STATES = {
   ready: ["✅", "Finished"],
@@ -63,7 +66,7 @@ export class ReleasePlan {
   constructor({ dir, now = Date.now }) {
     this.dir = dir;
     this.now = now;
-    this.answers = { versions: {}, items: {}, lists: {}, reminded: {} };
+    this.answers = { versions: {}, items: {}, lists: {}, groups: {}, reminded: {} };
     try {
       Object.assign(this.answers, JSON.parse(readFileSync(join(dir, "answers.json"), "utf8")));
     } catch (e) {
@@ -128,22 +131,44 @@ export class ReleasePlan {
 
   // --- What the messages say ---
 
-  listMessage() {
-    const items = this.items();
-    if (!items.length) return { text: "The plan is empty.", extra: keys([]) };
+  /** The groups in the order of the list; empty when it has none. */
+  #groups = (items) => [...new Set(items.map((x) => x.group).filter(Boolean))].slice(0, MAX_ROWS);
+
+  #isOpen = (x) => x.state !== "live" && !this.answers.items[x.id]?.version && !this.answers.items[x.id]?.skip;
+
+  /** [group]: only its parts. Without it the groups, or all parts when there are none. */
+  listMessage(group) {
+    const all = this.items();
+    if (!all.length) return { text: "The plan is empty.", extra: keys([]) };
+    const groups = this.#groups(all);
+    const at = groups.indexOf(group);
+    const open = all.filter(this.#isOpen).length;
+    const versions = [button("🚀 Versions and dates", "vs")];
+    if (groups.length && at < 0) {
+      const about = (g) => {
+        const own = all.filter((x) => x.group === g);
+        const left = own.filter(this.#isOpen).length;
+        return `${g} · ${left ? `${left} of ${own.length} open` : `all ${own.length} decided`}`;
+      };
+      return {
+        text: ["<b>What is made, and which version gets it</b>", open ? `${open} of ${all.length} without a version. Choose a group.` : "Everything has a version or was left out."].join("\n"),
+        extra: keys([...groups.map((g, i) => [button(about(g).slice(0, 60), "g", i)]), versions]),
+      };
+    }
+    const items = (at < 0 ? all : all.filter((x) => x.group === group)).slice(0, MAX_ROWS);
     const line = (x) => {
       const a = this.answers.items[x.id] || {};
       return `${STATES[x.state]?.[0] || "•"} ${x.name}${a.skip ? " · not this one" : a.version ? ` · ${a.version}` : ""}`;
     };
-    const open = items.filter((x) => x.state !== "live" && !this.answers.items[x.id]?.version && !this.answers.items[x.id]?.skip).length;
+    const here = at < 0 ? open : items.filter(this.#isOpen).length;
     const used = [...new Set(items.map((x) => x.state))].filter((s) => STATES[s]);
     return {
       text: [
-        "<b>What is made, and which version gets it</b>",
+        `<b>${at < 0 ? "What is made, and which version gets it" : escHtml(group)}</b>`,
         used.map((s) => STATES[s].join(" ")).join(" · "),
-        open ? `${open} without a version. Tap one to see it.` : "Everything has a version or was left out.",
+        here ? `${here} without a version. Tap one to see it.` : "Everything has a version or was left out.",
       ].join("\n"),
-      extra: keys([...items.map((x) => [button(line(x).slice(0, 60), "i", x.id)]), [button("🚀 Versions and dates", "vs")]]),
+      extra: keys([...items.map((x) => [button(line(x).slice(0, 60), "i", x.id)]), ...(at < 0 ? [] : [[button("◀ All groups", "l")]]), versions]),
     };
   }
 
@@ -194,7 +219,9 @@ export class ReleasePlan {
     const text = [
       `🚀 <b>Version ${v}</b>`,
       date ? `Planned for ${showDay(date, true)}` : "No day yet",
-      parts.length ? parts.map((x) => `${STATES[x.state]?.[0] || "•"} ${escClip(x.name, 80)}`).join("\n") : "Nothing in it yet",
+      parts.length
+        ? [...parts.slice(0, MAX_NAMES).map((x) => `${STATES[x.state]?.[0] || "•"} ${escClip(x.name, 40)}`), ...(parts.length > MAX_NAMES ? [`and ${parts.length - MAX_NAMES} more`] : [])].join("\n")
+        : "Nothing in it yet",
       ...(parts.some((x) => x.state !== "ready" && x.state !== "live") ? ["<i>Not everything in it is finished.</i>"] : []),
     ].join("\n\n");
     // The next six Thursdays: the evening before the weekend.
@@ -218,6 +245,7 @@ export class ReleasePlan {
     const sent = await bot.send(chat, m.text, m.extra);
     if (sent?.message_id) {
       this.answers.lists[chat] = sent.message_id;
+      delete this.answers.groups[chat];
       this.#save();
     }
   }
@@ -236,7 +264,7 @@ export class ReleasePlan {
   /** The list above shows what was just chosen; it may be gone, that is fine. */
   async #refreshList(bot, chat) {
     const id = this.answers.lists[chat];
-    if (id) await this.#edit(bot, chat, { message_id: id }, this.listMessage()).catch(() => undefined);
+    if (id) await this.#edit(bot, chat, { message_id: id }, this.listMessage(this.answers.groups[chat])).catch(() => undefined);
   }
 
   async #sendCard(bot, chat, x) {
@@ -262,7 +290,17 @@ export class ReleasePlan {
     const [, act, a, b] = String(cq.data).split(":");
     const say = (text) => bot.call("answerCallbackQuery", { callback_query_id: cq.id, ...(text ? { text } : {}) }).catch(() => undefined);
     const show = (m) => this.#edit(bot, chat, cq.message, m);
+    if (act === "g") {
+      const group = this.#groups(this.items())[Number(a)];
+      this.answers.lists[chat] = cq.message.message_id;
+      if (group) this.answers.groups[chat] = group;
+      else delete this.answers.groups[chat];
+      this.#save();
+      await say();
+      return show(this.listMessage(group));
+    }
     if (act === "l" || act === "vs") {
+      delete this.answers.groups[chat];
       this.answers.lists[chat] = cq.message.message_id;
       // While the versions are on the screen, the list isn't there to refresh.
       if (act === "vs") delete this.answers.lists[chat];

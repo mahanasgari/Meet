@@ -40,6 +40,17 @@ The service is provided by {{PROVIDER_NAME}}, an individual. Contact: {{CONTACT}
 - **We do not sell your data.** We do not give it to advertisers. There are no ads today. If we add ads, we will update this page first.
 - We may have to give data to an authority when the law requires it.
 
+## Messages between friends
+
+Only you and your friend see your messages in the app. They are not end-to-end encrypted: they are stored on our server, and the person who runs it could technically read them. We do not read them, except when one of you reports a message.
+
+- We keep messages for 90 days, at most the newest 500 between two people. Your own devices can keep a copy until you sign out.
+- If you delete a message for both, its words leave our server at once, and your friend's device the next time it connects.
+- If you remove or block a friend, or delete your account, the messages between you are deleted from our server.
+- If you report a message, we get it and up to 10 things before it, with both usernames. We keep the report after the messages are deleted.
+- Messages are not in our backups. Songs you send, with their short note, are.
+- Online, Seen and "writing" are off until you turn them on, and only friends who also did can see them. We do not store when you were online or writing. For Seen we store the last message you read.
+
 ## Where it is stored
 
 Our servers are in Germany, Iran, Turkey and the United States. Data is copied between them and backed up. The operator keeps nightly backups of account and payment records.
